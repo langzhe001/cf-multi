@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CfTokens.accent (dsh mist-blue) -->
+    <color name="ic_launcher_background">#4B67B4</color>
+    <!-- CfTokens.mistTop, launch window background -->
+    <color name="launch_background">#EBF1FE</color>
+</resources>

@@ -88,13 +88,14 @@ class InMemoryAccountStore extends AccountStore {
   @override
   Future<void> update(Account account) async {
     final index = _accounts.indexWhere((a) => a.id == account.id);
-    if (index < 0) return;
+    if (index < 0 || _accounts[index] == account) return;
     _accounts[index] = account;
     notifyListeners();
   }
 
   @override
   Future<void> remove(String id) async {
+    if (!_accounts.any((a) => a.id == id)) return;
     _accounts.removeWhere((a) => a.id == id);
     if (_activeAccountId == id) _activeAccountId = null;
     _renumber();
@@ -178,6 +179,17 @@ class CfSettings {
     );
   }
 
+  @override
+  bool operator ==(Object other) =>
+      other is CfSettings &&
+      other.dashboardUrl == dashboardUrl &&
+      other.userAgentOverride == userAgentOverride &&
+      other.themeModeIndex == themeModeIndex;
+
+  @override
+  int get hashCode =>
+      Object.hash(dashboardUrl, userAgentOverride, themeModeIndex);
+
   Map<String, Object?> toJson() => <String, Object?>{
     'dashboardUrl': dashboardUrl,
     'userAgentOverride': userAgentOverride,
@@ -212,6 +224,7 @@ class InMemorySettingsStore extends SettingsStore {
 
   @override
   Future<void> update(CfSettings settings) async {
+    if (settings == _settings) return;
     _settings = settings;
     notifyListeners();
   }

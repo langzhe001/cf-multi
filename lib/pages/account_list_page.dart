@@ -51,8 +51,8 @@ class _AccountListPageState extends State<AccountListPage> {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.store,
+    return ListenableBuilder(
+      listenable: widget.store,
       builder: (context, _) {
         final all = widget.store.accounts;
         final visible = _visible(all);
@@ -73,7 +73,7 @@ class _AccountListPageState extends State<AccountListPage> {
                 IconButton(
                   tooltip: '添加账号',
                   icon: const Icon(Icons.add),
-                  onPressed: () => _showEditDialog(context),
+                  onPressed: () => _showEditDialog(),
                 ),
               ],
             ),
@@ -124,9 +124,11 @@ class _AccountListPageState extends State<AccountListPage> {
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          '拖动右侧手柄调整顺序，完成后点右上角对勾',
-                          style: Theme.of(context).textTheme.bodySmall,
+                        Expanded(
+                          child: Text(
+                            '拖动右侧手柄调整顺序，完成后点右上角对勾',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
                         ),
                       ],
                     ),
@@ -141,7 +143,7 @@ class _AccountListPageState extends State<AccountListPage> {
               ],
             ),
             floatingActionButton: FloatingActionButton.extended(
-              onPressed: () => _showEditDialog(context),
+              onPressed: () => _showEditDialog(),
               icon: const Icon(Icons.person_add_alt),
               label: const Text('添加账号'),
             ),
@@ -154,7 +156,7 @@ class _AccountListPageState extends State<AccountListPage> {
   Widget _emptyView(BuildContext context, {required bool searching}) {
     final theme = Theme.of(context);
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -179,7 +181,7 @@ class _AccountListPageState extends State<AccountListPage> {
             if (!searching) ...[
               const SizedBox(height: 20),
               FilledButton.icon(
-                onPressed: () => _showEditDialog(context),
+                onPressed: () => _showEditDialog(),
                 icon: const Icon(Icons.add),
                 label: const Text('添加账号'),
               ),
@@ -333,28 +335,45 @@ class _AccountListPageState extends State<AccountListPage> {
   }
 
   Future<void> _open(Account account) async {
-    await widget.store.setActive(account.id);
+    try {
+      await widget.store.setActive(account.id);
+    } catch (error) {
+      if (!mounted) return;
+      showCfSnackBar(context, '打开失败：$error');
+      return;
+    }
     if (!mounted) return;
     widget.onOpenAccount(account);
   }
 
   Future<void> _fastSwitch(Account account) async {
-    await widget.store.setActive(account.id);
+    try {
+      await widget.store.setActive(account.id);
+    } catch (error) {
+      if (!mounted) return;
+      showCfSnackBar(context, '切换失败：$error');
+      return;
+    }
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('已切换为当前账号：${account.name}')));
+    showCfSnackBar(context, '已切换为当前账号：${account.name}');
   }
 
   Future<void> _showAccountMenu(Account account) async {
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: AccountAvatar(account: account, size: 36),
-              title: Text(account.name),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: AccountAvatar(account: account, size: 36),
+                title: Text(
+                  account.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               subtitle: Text(account.loginState.label),
             ),
             const Divider(),
@@ -391,8 +410,9 @@ class _AccountListPageState extends State<AccountListPage> {
               ),
               onTap: () => Navigator.pop(sheetContext, 'delete'),
             ),
-            const SizedBox(height: 8),
-          ],
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );
@@ -403,7 +423,7 @@ class _AccountListPageState extends State<AccountListPage> {
       case 'switch':
         await _fastSwitch(account);
       case 'edit':
-        await _showEditDialog(context, existing: account);
+        await _showEditDialog(existing: account);
       case 'reorder':
         setState(() => _reorderMode = true);
       case 'delete':
@@ -441,149 +461,41 @@ class _AccountListPageState extends State<AccountListPage> {
       await widget.store.remove(account.id);
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('删除失败，账号记录保留：$error')));
+      showCfSnackBar(context, '删除失败，账号记录保留：$error');
       return;
     }
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('已删除账号：${account.name}')));
+    showCfSnackBar(context, '已删除账号：${account.name}');
   }
 
-  Future<void> _showEditDialog(
-    BuildContext context, {
-    Account? existing,
-  }) async {
-    final nameController = TextEditingController(text: existing?.name ?? '');
-    final emailController = TextEditingController(
-      text: existing?.emailHint ?? '',
-    );
-    final cfIdController = TextEditingController(
-      text: existing?.cfAccountId ?? '',
-    );
-    var colorValue =
+  Future<void> _showEditDialog({Account? existing}) async {
+    final initialColor =
         existing?.colorValue ??
         CfTokens.avatarChoices[widget.store.accounts.length %
             CfTokens.avatarChoices.length];
-
-    final saved = await showDialog<bool>(
+    // The dialog is its own StatefulWidget owning its controllers:
+    // disposing dialog-local controllers right after `await showDialog`
+    // races the pop animation, which can still rebuild the TextFields
+    // with disposed controllers. State.dispose is the official pairing.
+    final result = await showDialog<_EditAccountResult>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text(existing == null ? '添加账号' : '编辑账号'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: nameController,
-                  autofocus: true,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: '账号名称',
-                    hintText: '例如：主账号 / 客户 A',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: emailController,
-                  keyboardType: TextInputType.emailAddress,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: '邮箱提示（可选）',
-                    hintText: '仅用于列表识别，不保存密码',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: cfIdController,
-                  textInputAction: TextInputAction.done,
-                  decoration: const InputDecoration(
-                    labelText: 'Cloudflare Account ID（可选）',
-                    hintText: '控制台地址中的 32 位 ID',
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  '头像颜色',
-                  style: Theme.of(dialogContext).textTheme.labelMedium,
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (final choice in CfTokens.avatarChoices)
-                      InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () => setDialogState(() => colorValue = choice),
-                        child: Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: Color(choice),
-                            shape: BoxShape.circle,
-                            border: colorValue == choice
-                                ? Border.all(
-                                    color: Theme.of(dialogContext)
-                                        .colorScheme
-                                        .onSurface,
-                                    width: 2.5,
-                                  )
-                                : null,
-                          ),
-                          child: colorValue == choice
-                              ? const Icon(
-                                  Icons.check,
-                                  size: 18,
-                                  color: Colors.white,
-                                )
-                              : null,
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (nameController.text.trim().isEmpty) {
-                  ScaffoldMessenger.of(dialogContext)
-                      .showSnackBar(const SnackBar(content: Text('请填写账号名称')));
-                  return;
-                }
-                Navigator.pop(dialogContext, true);
-              },
-              child: Text(existing == null ? '添加' : '保存'),
-            ),
-          ],
-        ),
+      builder: (_) => _EditAccountDialog(
+        existing: existing,
+        initialColor: initialColor,
       ),
     );
-
-    final name = nameController.text.trim();
-    final email = emailController.text.trim();
-    final cfId = cfIdController.text.trim();
-    nameController.dispose();
-    emailController.dispose();
-    cfIdController.dispose();
-    if (saved != true || name.isEmpty) return;
-
+    if (result == null || !mounted) return;
     try {
-      await _saveAccount(existing, name, email, cfId, colorValue);
+      await _saveAccount(
+        existing,
+        result.name,
+        result.email,
+        result.cfId,
+        result.colorValue,
+      );
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('保存失败：$error')));
+      showCfSnackBar(context, '保存失败：$error');
     }
   }
 
@@ -602,9 +514,7 @@ class _AccountListPageState extends State<AccountListPage> {
         cfAccountId: cfId.isEmpty ? null : cfId,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已添加账号：${created.name}，点开即可登录')));
+      showCfSnackBar(context, '已添加账号：${created.name}，点开即可登录');
     } else {
       await widget.store.update(
         existing.copyWith(
@@ -617,5 +527,155 @@ class _AccountListPageState extends State<AccountListPage> {
         ),
       );
     }
+  }
+}
+
+
+typedef _EditAccountResult = ({
+  String name,
+  String email,
+  String cfId,
+  int colorValue,
+});
+
+class _EditAccountDialog extends StatefulWidget {
+  const _EditAccountDialog({required this.existing, required this.initialColor});
+
+  final Account? existing;
+  final int initialColor;
+
+  @override
+  State<_EditAccountDialog> createState() => _EditAccountDialogState();
+}
+
+class _EditAccountDialogState extends State<_EditAccountDialog> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _emailController;
+  late final TextEditingController _cfIdController;
+  late int _colorValue;
+  String? _nameError;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.existing?.name ?? '');
+    _emailController = TextEditingController(
+      text: widget.existing?.emailHint ?? '',
+    );
+    _cfIdController = TextEditingController(
+      text: widget.existing?.cfAccountId ?? '',
+    );
+    _colorValue = widget.initialColor;
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _emailController.dispose();
+    _cfIdController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.existing == null ? '添加账号' : '编辑账号'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _nameController,
+              autofocus: true,
+              textInputAction: TextInputAction.next,
+              decoration: InputDecoration(
+                labelText: '账号名称',
+                hintText: '例如：主账号 / 客户 A',
+                errorText: _nameError,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _emailController,
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: '邮箱提示（可选）',
+                hintText: '仅用于列表识别，不保存密码',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _cfIdController,
+              textInputAction: TextInputAction.done,
+              decoration: const InputDecoration(
+                labelText: 'Cloudflare Account ID（可选）',
+                hintText: '控制台地址中的 32 位 ID',
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text('头像颜色', style: Theme.of(context).textTheme.labelMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (final choice in CfTokens.avatarChoices)
+                  InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () => setState(() => _colorValue = choice),
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: Color(choice),
+                        shape: BoxShape.circle,
+                        border: _colorValue == choice
+                            ? Border.all(
+                                color: Theme.of(context).colorScheme.onSurface,
+                                width: 2.5,
+                              )
+                            : null,
+                      ),
+                      child: _colorValue == choice
+                          ? const Icon(
+                              Icons.check,
+                              size: 18,
+                              color: Colors.white,
+                            )
+                          : null,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final name = _nameController.text.trim();
+            if (name.isEmpty) {
+              // Inline error: a snackbar would render under the dialog
+              // barrier and never be seen.
+              setState(() => _nameError = '请填写账号名称');
+              return;
+            }
+            Navigator.pop(context, (
+              name: name,
+              email: _emailController.text.trim(),
+              cfId: _cfIdController.text.trim(),
+              colorValue: _colorValue,
+            ));
+          },
+          child: Text(widget.existing == null ? '添加' : '保存'),
+        ),
+      ],
+    );
   }
 }

@@ -11,7 +11,7 @@ class SettingsPage extends StatelessWidget {
     super.key,
     required this.settingsStore,
     this.onClearCache,
-    this.version = '0.1.0',
+    this.version = '0.1.6',
   });
 
   final SettingsStore settingsStore;
@@ -24,8 +24,8 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: settingsStore,
+    return ListenableBuilder(
+      listenable: settingsStore,
       builder: (context, _) {
         final settings = settingsStore.settings;
         return CfBackdrop(
@@ -112,17 +112,17 @@ class SettingsPage extends StatelessWidget {
                             ButtonSegment(
                               value: 0,
                               icon: Icon(Icons.phone_android_outlined),
-                              label: Text('跟随系统'),
+                              label: Text('跟随系统', maxLines: 1, overflow: TextOverflow.ellipsis),
                             ),
                             ButtonSegment(
                               value: 1,
                               icon: Icon(Icons.light_mode_outlined),
-                              label: Text('浅色'),
+                              label: Text('浅色', maxLines: 1, overflow: TextOverflow.ellipsis),
                             ),
                             ButtonSegment(
                               value: 2,
                               icon: Icon(Icons.dark_mode_outlined),
-                              label: Text('深色'),
+                              label: Text('深色', maxLines: 1, overflow: TextOverflow.ellipsis),
                             ),
                           ],
                           selected: {settings.themeModeIndex},
@@ -274,26 +274,23 @@ class SettingsPage extends StatelessWidget {
     );
     if (confirmed != true || !context.mounted) return;
     if (onClearCache == null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('缓存清理尚未接入原生层，未执行')));
+      showCfSnackBar(context, '缓存清理尚未接入原生层，未执行');
       return;
     }
     try {
       await onClearCache!();
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('缓存清理失败：$error')));
+      showCfSnackBar(context, '缓存清理失败：$error');
       return;
     }
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('网页缓存已清除')));
+    showCfSnackBar(context, '网页缓存已清除');
   }
 
   /// Edit dialog; [onSave] returns an error message to show inline, or
-  /// null on success.
+  /// null on success. The dialog widget owns its controller (disposed in
+  /// State.dispose, not raced against the pop animation).
   Future<void> _editText(
     BuildContext context, {
     required String title,
@@ -303,60 +300,113 @@ class SettingsPage extends StatelessWidget {
     TextInputType? keyboardType,
     bool allowEmpty = false,
     required String? Function(String value) onSave,
-  }) async {
-    final controller = TextEditingController(text: initial);
-    String? error;
-    await showDialog<void>(
+  }) {
+    return showDialog<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text(title),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: controller,
-                autofocus: true,
-                keyboardType: keyboardType,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: InputDecoration(hintText: hint, errorText: error),
+      builder: (_) => _EditTextDialog(
+        title: title,
+        initial: initial,
+        hint: hint,
+        helper: helper,
+        keyboardType: keyboardType,
+        allowEmpty: allowEmpty,
+        onSave: onSave,
+      ),
+    );
+  }
+}
+
+class _EditTextDialog extends StatefulWidget {
+  const _EditTextDialog({
+    required this.title,
+    required this.initial,
+    required this.hint,
+    required this.helper,
+    required this.keyboardType,
+    required this.allowEmpty,
+    required this.onSave,
+  });
+
+  final String title;
+  final String initial;
+  final String hint;
+  final String? helper;
+  final TextInputType? keyboardType;
+  final bool allowEmpty;
+  final String? Function(String value) onSave;
+
+  @override
+  State<_EditTextDialog> createState() => _EditTextDialogState();
+}
+
+class _EditTextDialogState extends State<_EditTextDialog> {
+  late final TextEditingController _controller;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initial);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              keyboardType: widget.keyboardType,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(
+                hintText: widget.hint,
+                errorText: _error,
               ),
-              if (helper != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  helper,
-                  style: Theme.of(dialogContext).textTheme.bodySmall,
-                ),
-              ],
+            ),
+            if (widget.helper != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                widget.helper!,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (!allowEmpty && controller.text.trim().isEmpty) {
-                  setDialogState(() => error = '不能为空');
-                  return;
-                }
-                final result = onSave(controller.text);
-                if (result != null) {
-                  setDialogState(() => error = result);
-                  return;
-                }
-                Navigator.pop(dialogContext);
-              },
-              child: const Text('保存'),
-            ),
           ],
         ),
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!widget.allowEmpty && _controller.text.trim().isEmpty) {
+              setState(() => _error = '不能为空');
+              return;
+            }
+            final result = widget.onSave(_controller.text);
+            if (result != null) {
+              setState(() => _error = result);
+              return;
+            }
+            Navigator.pop(context);
+          },
+          child: const Text('保存'),
+        ),
+      ],
     );
-    controller.dispose();
   }
 }
 

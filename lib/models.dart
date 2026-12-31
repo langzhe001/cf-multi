@@ -105,8 +105,14 @@ class Account {
   };
 
   factory Account.fromJson(Map<String, Object?> json) {
+    final id = json['id'] as String? ?? '';
+    if (id.isEmpty) {
+      // An empty id would key two accounts to the same WebView profile
+      // ('webview-'), breaking per-account isolation. Treat as corrupt.
+      throw const FormatException('account record has an empty id');
+    }
     return Account(
-      id: json['id'] as String? ?? '',
+      id: id,
       name: json['name'] as String? ?? '',
       colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF4B67B4,
       loginState: LoginStateLabel.fromName(json['loginState'] as String?),

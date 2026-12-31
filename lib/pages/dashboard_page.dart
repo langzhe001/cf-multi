@@ -14,8 +14,13 @@ const String kWebViewType = 'cf-multi/webview';
 /// Method channel for the currently hosted WebView.
 /// Dart -> native: goBack, goForward, reload, loadUrl {url},
 /// clearAccountData {accountId}.
-/// Native -> Dart: onUrlChanged {url}, onTitleChanged {title},
-/// onLoginState {accountId, state}, onProgress {progress 0..1}.
+/// Native -> Dart: onUrlChanged {accountId, url, canGoBack,
+/// canGoForward}, onTitleChanged {accountId, title},
+/// onLoginState {accountId, state}, onProgress {accountId, progress}.
+/// Every event carries accountId and Dart drops events for any account
+/// other than the one currently hosted: the channel is global (one
+/// handler per channel name), so a disposed/previous account's late
+/// callbacks must never write into the current account's UI.
 const String kWebViewChannel = 'cf-multi/webview';
 
 /// Dashboard host: address bar, back/forward/refresh, account switcher
@@ -49,11 +54,26 @@ class _DashboardPageState extends State<DashboardPage> {
 
   late Account _account;
   late final TextEditingController _addressController;
+  late final FocusNode _addressFocusNode;
+
+  /// URL handed to the platform view at creation time only.
+  /// creationParams are consumed once when the view is created; feeding
+  /// the live [_currentUrl] there rebuilds with params that are silently
+  /// ignored and misleads maintainers into thinking params navigate.
+  String _initialUrl = '';
   String _currentUrl = '';
   String _title = '';
-  double? _progress;
+
+  /// Progress is high-frequency: a ValueNotifier + ValueListenableBuilder
+  /// around just the progress bar keeps it from rebuilding the whole
+  /// Scaffold (official Flutter performance guidance: narrow rebuilds).
+  final ValueNotifier<double?> _progress = ValueNotifier<double?>(null);
   bool _canGoBack = false;
   bool _canGoForward = false;
+
+  /// True once onPlatformViewCreated fires for the current account's
+  /// view. View commands before that would hit a stale/absent view.
+  bool _viewReady = false;
 
   bool get _hasNativeWebView =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -62,52 +82,98 @@ class _DashboardPageState extends State<DashboardPage> {
   void initState() {
     super.initState();
     _account = widget.account;
+    _initialUrl = widget.dashboardUrl;
     _currentUrl = widget.dashboardUrl;
     _addressController = TextEditingController(text: _currentUrl);
+    _addressFocusNode = FocusNode();
     _channel.setMethodCallHandler(_onNativeCall);
+  }
+
+  @override
+  @override
+  void didUpdateWidget(DashboardPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Widget configuration is not frozen at initState: if the parent
+    // hands us a different account, run the same switch path as the
+    // in-page switcher instead of hosting a stale snapshot.
+    if (widget.account.id != _account.id) {
+      // No setState here: didUpdateWidget runs right before build, so
+      // mutating fields directly is the official pattern.
+      _applySwitch(widget.account);
+    }
   }
 
   @override
   void dispose() {
     _channel.setMethodCallHandler(null);
     _addressController.dispose();
+    _addressFocusNode.dispose();
+    _progress.dispose();
     super.dispose();
   }
 
+  void _switchTo(Account account) {
+    setState(() => _applySwitch(account));
+  }
+
+  void _applySwitch(Account account) {
+    _account = account;
+    _initialUrl = widget.dashboardUrl;
+    _currentUrl = widget.dashboardUrl;
+    _addressController.text = _currentUrl;
+    _title = '';
+    _progress.value = null;
+    _canGoBack = false;
+    _canGoForward = false;
+    _viewReady = false;
+  }
+
   Future<dynamic> _onNativeCall(MethodCall call) async {
-    final args = (call.arguments as Map?)?.cast<String, Object?>() ?? {};
+    final raw = call.arguments;
+    final args = raw is Map ? raw.cast<String, Object?>() : <String, Object?>{};
+    // Drop late callbacks from a previous account's view: the channel
+    // handler is global, so without this guard they would overwrite the
+    // current account's address bar, title and login state.
+    if (args['accountId'] != _account.id) return null;
     switch (call.method) {
       case 'onUrlChanged':
-        final url = args['url'] as String? ?? '';
-        if (!mounted) return null;
+        final url = args['url'];
+        if (!mounted || url is! String) return null;
         setState(() {
           _currentUrl = url;
-          _canGoBack = args['canGoBack'] as bool? ?? _canGoBack;
-          _canGoForward = args['canGoForward'] as bool? ?? _canGoForward;
-          if (_addressController.text != url) {
-            _addressController.text = url;
-          }
+          final back = args['canGoBack'];
+          if (back is bool) _canGoBack = back;
+          final forward = args['canGoForward'];
+          if (forward is bool) _canGoForward = forward;
         });
+        // Never stomp text the user is typing: assigning .text resets
+        // selection/composing. Only mirror navigation when unfocused.
+        if (!_addressFocusNode.hasFocus && _addressController.text != url) {
+          _addressController.text = url;
+        }
       case 'onTitleChanged':
-        if (!mounted) return null;
-        setState(() => _title = args['title'] as String? ?? '');
+        final title = args['title'];
+        if (!mounted || title is! String) return null;
+        setState(() => _title = title);
       case 'onProgress':
-        final value = (args['progress'] as num?)?.toDouble();
-        if (!mounted) return null;
-        setState(
-          () => _progress = (value == null || value >= 1)
-              ? null
-              : value.clamp(0, 1),
-        );
+        final value = args['progress'];
+        if (!mounted || value is! num) return null;
+        final progress = value.toDouble();
+        _progress.value = progress >= 1 ? null : progress.clamp(0, 1);
       case 'onLoginState':
-        final id = args['accountId'] as String?;
-        final state = LoginStateLabel.fromName(args['state'] as String?);
-        if (id != null) {
-          await widget.store.setLoginState(id, state);
-          final refreshed = widget.store.byId(_account.id);
-          if (mounted && refreshed != null) {
-            setState(() => _account = refreshed);
-          }
+        final state = LoginStateLabel.fromName(
+          args['state'] is String ? args['state'] as String : null,
+        );
+        try {
+          await widget.store.setLoginState(_account.id, state);
+        } catch (_) {
+          // Persistence failure must not escape as an uncaught async
+          // error back through the channel; the next page load retries.
+          return null;
+        }
+        final refreshed = widget.store.byId(_account.id);
+        if (mounted && refreshed != null) {
+          setState(() => _account = refreshed);
         }
     }
     return null;
@@ -120,8 +186,14 @@ class _DashboardPageState extends State<DashboardPage> {
       _notice('当前平台尚未接入原生 WebView，操作未执行');
       return false;
     }
+    if (!_viewReady && method != 'clearAccountData') {
+      _notice('WebView 尚未就绪，请稍候再试');
+      return false;
+    }
     try {
-      await _channel.invokeMethod<void>(method, args);
+      await _channel
+          .invokeMethod<void>(method, args)
+          .timeout(const Duration(seconds: 15));
       return true;
     } on MissingPluginException {
       _notice('原生 WebView 尚未注册（$kWebViewType），操作未执行');
@@ -129,13 +201,26 @@ class _DashboardPageState extends State<DashboardPage> {
     } on PlatformException catch (error) {
       _notice('操作失败：${error.message ?? error.code}');
       return false;
+    } catch (error) {
+      _notice('操作失败：$error');
+      return false;
     }
   }
 
   void _notice(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _copyCurrentUrl() async {
+    try {
+      await Clipboard.setData(ClipboardData(text: _currentUrl));
+      _notice('已复制当前地址');
+    } catch (error) {
+      _notice('复制失败：$error');
+    }
   }
 
   void _submitAddress(String raw) {
@@ -198,8 +283,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   case 'home':
                     _submitAddress(widget.dashboardUrl);
                   case 'copyUrl':
-                    Clipboard.setData(ClipboardData(text: _currentUrl));
-                    _notice('已复制当前地址');
+                    _copyCurrentUrl();
                   case 'clearData':
                     _confirmClearData();
                 }
@@ -262,6 +346,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: TextField(
                       controller: _addressController,
+                      focusNode: _addressFocusNode,
                       keyboardType: TextInputType.url,
                       textInputAction: TextInputAction.go,
                       autocorrect: false,
@@ -282,12 +367,16 @@ class _DashboardPageState extends State<DashboardPage> {
                 ],
               ),
             ),
-            if (_progress != null)
-              LinearProgressIndicator(
-                value: _progress,
-                minHeight: 2,
-                backgroundColor: Colors.transparent,
-              ),
+            ValueListenableBuilder<double?>(
+              valueListenable: _progress,
+              builder: (context, progress, _) => progress == null
+                  ? const SizedBox(height: 2)
+                  : LinearProgressIndicator(
+                      value: progress,
+                      minHeight: 2,
+                      backgroundColor: Colors.transparent,
+                    ),
+            ),
             Expanded(child: _webViewHost(context)),
           ],
         ),
@@ -328,15 +417,17 @@ class _DashboardPageState extends State<DashboardPage> {
       viewType: kWebViewType,
       creationParams: <String, Object?>{
         'accountId': _account.id,
-        'url': _currentUrl,
+        'url': _initialUrl,
         'userAgent': widget.userAgentOverride,
       },
       creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: (_) {
+        if (mounted) setState(() => _viewReady = true);
+      },
     );
   }
 
   Future<void> _showSwitcher() async {
-    final accounts = widget.store.accounts;
     final picked = await showModalBottomSheet<Account>(
       context: context,
       builder: (sheetContext) => SafeArea(
@@ -352,25 +443,31 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
             Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: accounts.length,
-                itemBuilder: (context, index) {
-                  final account = accounts[index];
-                  final isCurrent = account.id == _account.id;
-                  return ListTile(
-                    leading: AccountAvatar(account: account, size: 36),
-                    title: Text(account.name),
-                    subtitle: Text(
-                      account.emailHint ?? account.loginState.label,
-                    ),
-                    trailing: isCurrent
-                        ? Icon(
-                            Icons.check_circle,
-                            color: Theme.of(context).colorScheme.primary,
-                          )
-                        : LoginStateChip(state: account.loginState),
-                    onTap: () => Navigator.pop(sheetContext, account),
+              child: ListenableBuilder(
+                listenable: widget.store,
+                builder: (context, _) {
+                  final accounts = widget.store.accounts;
+                  return ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: accounts.length,
+                    itemBuilder: (context, index) {
+                      final account = accounts[index];
+                      final isCurrent = account.id == _account.id;
+                      return ListTile(
+                        leading: AccountAvatar(account: account, size: 36),
+                        title: Text(account.name),
+                        subtitle: Text(
+                          account.emailHint ?? account.loginState.label,
+                        ),
+                        trailing: isCurrent
+                            ? Icon(
+                                Icons.check_circle,
+                                color: Theme.of(context).colorScheme.primary,
+                              )
+                            : LoginStateChip(state: account.loginState),
+                        onTap: () => Navigator.pop(sheetContext, account),
+                      );
+                    },
                   );
                 },
               ),
@@ -381,16 +478,16 @@ class _DashboardPageState extends State<DashboardPage> {
       ),
     );
     if (picked == null || picked.id == _account.id || !mounted) return;
-    await widget.store.setActive(picked.id);
+    try {
+      await widget.store.setActive(picked.id);
+    } catch (error) {
+      _notice('切换失败：$error');
+      return;
+    }
     if (!mounted) return;
-    setState(() {
-      _account = picked;
-      _currentUrl = widget.dashboardUrl;
-      _addressController.text = _currentUrl;
-      _title = '';
-      _canGoBack = false;
-      _canGoForward = false;
-    });
+    // Re-read from the store: `picked` is a snapshot from when the sheet
+    // was built and may carry a stale login state.
+    _switchTo(widget.store.byId(picked.id) ?? picked);
     _notice('已切换到账号：${picked.name}');
   }
 
@@ -432,7 +529,12 @@ class _DashboardPageState extends State<DashboardPage> {
       cleared = await _invoke('clearAccountData', {'accountId': _account.id});
     }
     if (!cleared) return;
-    await widget.store.setLoginState(_account.id, LoginState.loggedOut);
+    try {
+      await widget.store.setLoginState(_account.id, LoginState.loggedOut);
+    } catch (error) {
+      _notice('数据已清除，但登录状态保存失败：$error');
+      return;
+    }
     final refreshed = widget.store.byId(_account.id);
     if (!mounted) return;
     if (refreshed != null) setState(() => _account = refreshed);

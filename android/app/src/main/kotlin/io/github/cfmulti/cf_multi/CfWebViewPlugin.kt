@@ -288,9 +288,9 @@ object CfWebViewPlugin {
                 }
                 webView.webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(v: WebView, p: Int) =
-                        emit("onProgress", mapOf("progress" to p / 100.0))
+                        emit("onProgress", mapOf("accountId" to accountId, "progress" to p / 100.0))
                     override fun onReceivedTitle(v: WebView, t: String?) =
-                        emit("onTitleChanged", mapOf("title" to (t ?: "")))
+                        emit("onTitleChanged", mapOf("accountId" to accountId, "title" to (t ?: "")))
                 }
                 active = this
                 webView.loadUrl(url)

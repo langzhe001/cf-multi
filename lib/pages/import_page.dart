@@ -92,6 +92,10 @@ class _ImportPageState extends State<ImportPage> {
   final _importPassController = TextEditingController();
   final _metadataController = TextEditingController();
   CookieFormat _cookieFormat = CookieFormat.auto;
+
+  /// Cached detection result, recomputed on edit/paste only — build must
+  /// not jsonDecode the whole pasted payload on every rebuild/keystroke.
+  CookieFormat? _detectedFormat;
   bool _showToken = false;
   bool _busy = false;
 
@@ -119,8 +123,7 @@ class _ImportPageState extends State<ImportPage> {
 
   void _notice(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    showCfSnackBar(context, message);
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -137,8 +140,8 @@ class _ImportPageState extends State<ImportPage> {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.store,
+    return ListenableBuilder(
+      listenable: widget.store,
       builder: (context, _) {
         final accounts = widget.store.accounts;
         final selected = _selectedAccount(accounts);
@@ -303,7 +306,11 @@ class _ImportPageState extends State<ImportPage> {
                           for (final format in CookieFormat.values)
                             ButtonSegment(
                               value: format,
-                              label: Text(format.label),
+                              label: Text(
+                                format.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                         ],
                         selected: {_cookieFormat},
@@ -326,16 +333,20 @@ class _ImportPageState extends State<ImportPage> {
                           hintText: 'JSON 数组、Netscape 导出文本，或 name=value; ...',
                           alignLabelWithHint: true,
                         ),
-                        onChanged: (_) => setState(() {}),
+                        onChanged: (value) => setState(
+                          () => _detectedFormat = value.trim().isEmpty
+                              ? null
+                              : detectCookieFormat(value),
+                        ),
                       ),
                       const SizedBox(height: 8),
                       Row(
                         children: [
                           Expanded(
                             child: Text(
-                              _cookieController.text.trim().isEmpty
+                              _detectedFormat == null
                                   ? '支持浏览器扩展导出的三种常见格式。'
-                                  : '识别为：${detectCookieFormat(_cookieController.text).label}',
+                                  : '识别为：${_detectedFormat!.label}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ),
@@ -481,21 +492,28 @@ class _ImportPageState extends State<ImportPage> {
       _notice('Token 验证尚未接入，未执行');
       return;
     }
-    await _run(() async {
-      await widget.onApplyToken!(account, token);
-      _tokenController.clear();
-      _notice('已为「${account.name}」验证并预填（未保存 Token，未登录）');
-    });
+    try {
+      await _run(() async {
+        await widget.onApplyToken!(account, token);
+        _notice('已为「${account.name}」验证并预填（未保存 Token，未登录）');
+      });
+    } finally {
+      if (mounted) _tokenController.clear();
+    }
   }
 
   Future<void> _pasteCookies() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
     final text = data?.text ?? '';
     if (text.isEmpty) {
       _notice('剪贴板里没有文本');
       return;
     }
-    setState(() => _cookieController.text = text);
+    setState(() {
+      _cookieController.text = text;
+      _detectedFormat = detectCookieFormat(text);
+    });
   }
 
   Future<void> _submitCookies(Account account) async {
@@ -515,11 +533,17 @@ class _ImportPageState extends State<ImportPage> {
       _notice('Cookie 注入尚未接入原生层，未导入');
       return;
     }
-    await _run(() async {
-      await widget.onApplyCookies!(account, raw, format);
-      _cookieController.clear();
-      _notice('已为「${account.name}」导入 Cookie（${format.label}）');
-    });
+    try {
+      await _run(() async {
+        await widget.onApplyCookies!(account, raw, format);
+        _notice('已为「${account.name}」导入 Cookie（${format.label}）');
+      });
+    } finally {
+      if (mounted) {
+        _cookieController.clear();
+        setState(() => _detectedFormat = null);
+      }
+    }
   }
 
   Future<void> _exportMetadata() async {
@@ -533,8 +557,12 @@ class _ImportPageState extends State<ImportPage> {
       return;
     }
     await _run(() async {
-      final payload = await widget.onExportMetadata!(passphrase);
-      _exportPassController.clear();
+      final String? payload;
+      try {
+        payload = await widget.onExportMetadata!(passphrase);
+      } finally {
+        if (mounted) _exportPassController.clear();
+      }
       if (payload == null || payload.isEmpty) {
         _notice('导出失败：没有生成内容');
         return;
@@ -581,11 +609,16 @@ class _ImportPageState extends State<ImportPage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    await _run(() async {
-      await widget.onImportMetadata!(payload, passphrase);
-      _metadataController.clear();
-      _importPassController.clear();
-      _notice('元数据导入完成');
-    });
+    try {
+      await _run(() async {
+        await widget.onImportMetadata!(payload, passphrase);
+        _notice('元数据导入完成');
+      });
+    } finally {
+      if (mounted) {
+        _metadataController.clear();
+        _importPassController.clear();
+      }
+    }
   }
 }

@@ -24,11 +24,11 @@ import 'theme.dart';
 /// token prefill still works.
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const _BootstrapApp());
+  runApp(const CfMultiApp());
 }
 
-class _LoadedApp {
-  const _LoadedApp({
+class LoadedApp {
+  const LoadedApp({
     required this.accountStore,
     required this.settingsStore,
     required this.bridge,
@@ -43,7 +43,7 @@ class _LoadedApp {
   final bool multiProfileSupported;
 }
 
-Future<_LoadedApp> _loadApp() async {
+Future<LoadedApp> _loadApp() async {
   final bridge = NativeBridge();
   final kv = bridge.kvStore;
   if (!await kv.isCryptoAvailable()) {
@@ -60,7 +60,7 @@ Future<_LoadedApp> _loadApp() async {
   final settingsStore = PersistentSettingsStore(kv: kv);
   await settingsStore.load();
   final multiProfileSupported = await bridge.multiProfileSupported();
-  return _LoadedApp(
+  return LoadedApp(
     accountStore: accountStore,
     settingsStore: settingsStore,
     bridge: bridge,
@@ -81,108 +81,101 @@ String _fatalMessage(Object error) => switch (error) {
   _ => '启动失败（${error.runtimeType}），已停止启动且未清除任何内容。',
 };
 
-class _BootstrapApp extends StatefulWidget {
-  const _BootstrapApp();
+/// Loads everything the home shell needs. Injectable so widget tests can
+/// drive the real root through loading -> loaded and loading -> error ->
+/// retry without touching platform channels.
+typedef AppLoader = Future<LoadedApp> Function();
+
+/// App root. Per Flutter's official app structure there is exactly ONE
+/// [MaterialApp] for the whole lifetime of the app, always in the same
+/// slot of the tree with no changing key: loading, fatal-error and home
+/// are just different `home` Scaffolds inside it.
+///
+/// v0.1.2-v0.1.5 swapped whole MaterialApps (loading app / fatal app /
+/// main app) from a root FutureBuilder. Replacing the MaterialApp
+/// replaces its Localizations/Theme/MediaQuery InheritedWidgets while
+/// dependents from the old tree are still registered, which red-screened
+/// on device with framework.dart '_dependents.isEmpty': is not true.
+class CfMultiApp extends StatefulWidget {
+  const CfMultiApp({super.key, this.loader = _loadApp});
+
+  final AppLoader loader;
 
   @override
-  State<_BootstrapApp> createState() => _BootstrapAppState();
+  State<CfMultiApp> createState() => _CfMultiAppState();
 }
 
-class _BootstrapAppState extends State<_BootstrapApp> {
-  late Future<_LoadedApp> _future;
+class _CfMultiAppState extends State<CfMultiApp> {
+  LoadedApp? _loaded;
+  Object? _error;
+
+  /// Theme mode lives above MaterialApp from the first frame (system
+  /// until settings load), so MaterialApp itself never has to be
+  /// re-created or re-parented when settings arrive or change.
+  final ValueNotifier<ThemeMode> _themeMode = ValueNotifier<ThemeMode>(
+    ThemeMode.system,
+  );
+  PersistentSettingsStore? _listenedSettings;
 
   @override
   void initState() {
     super.initState();
-    _future = _loadApp();
+    _start();
   }
 
-  void _retry() => setState(() => _future = _loadApp());
+  @override
+  void dispose() {
+    _listenedSettings?.removeListener(_syncThemeMode);
+    _themeMode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    try {
+      final loaded = await widget.loader();
+      if (!mounted) return;
+      _attachSettings(loaded.settingsStore);
+      setState(() {
+        _loaded = loaded;
+        _error = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = error);
+    }
+  }
+
+  void _retry() {
+    setState(() {
+      _loaded = null;
+      _error = null;
+    });
+    _start();
+  }
+
+  void _attachSettings(PersistentSettingsStore store) {
+    if (identical(_listenedSettings, store)) return;
+    _listenedSettings?.removeListener(_syncThemeMode);
+    _listenedSettings = store;
+    store.addListener(_syncThemeMode);
+    _syncThemeMode();
+  }
+
+  void _syncThemeMode() {
+    final store = _listenedSettings;
+    if (store == null) return;
+    _themeMode.value = switch (store.settings.themeModeIndex) {
+      1 => ThemeMode.light,
+      2 => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<_LoadedApp>(
-      future: _future,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return _FatalApp(
-            message: _fatalMessage(snapshot.error!),
-            onRetry: _retry,
-          );
-        }
-        final loaded = snapshot.data;
-        if (loaded == null) {
-          return const MaterialApp(
-            debugShowCheckedModeBanner: false,
-            home: Scaffold(body: Center(child: CircularProgressIndicator())),
-          );
-        }
-        return CfMultiApp(loaded: loaded);
-      },
-    );
-  }
-}
-
-/// Fail-closed startup screen: explains that nothing was loaded, wiped,
-/// or silently kept in memory, and offers a retry.
-class _FatalApp extends StatelessWidget {
-  const _FatalApp({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'CF Multi',
-      debugShowCheckedModeBanner: false,
-      theme: buildCfTheme(Brightness.light),
-      darkTheme: buildCfTheme(Brightness.dark),
-      locale: const Locale('zh', 'CN'),
-      supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
-      localizationsDelegates: cfLocalizationsDelegates,
-      home: Scaffold(
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(32),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.lock_outline, size: 48),
-                const SizedBox(height: 16),
-                const Text(
-                  '无法安全启动',
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 8),
-                Text(message, textAlign: TextAlign.center),
-                const SizedBox(height: 20),
-                FilledButton(onPressed: onRetry, child: const Text('重试')),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class CfMultiApp extends StatelessWidget {
-  const CfMultiApp({super.key, required this.loaded});
-
-  final _LoadedApp loaded;
-
-  @override
-  Widget build(BuildContext context) {
-    final settingsStore = loaded.settingsStore;
-    return AnimatedBuilder(
-      animation: settingsStore,
-      builder: (context, _) {
-        final themeMode = switch (settingsStore.settings.themeModeIndex) {
-          1 => ThemeMode.light,
-          2 => ThemeMode.dark,
-          _ => ThemeMode.system,
-        };
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _themeMode,
+      builder: (context, themeMode, _) {
         return MaterialApp(
           title: 'CF Multi',
           debugShowCheckedModeBanner: false,
@@ -190,13 +183,66 @@ class CfMultiApp extends StatelessWidget {
           darkTheme: buildCfTheme(Brightness.dark),
           themeMode: themeMode,
           // Declare zh-CN so CJK glyphs resolve to Simplified forms on
-          // non-Chinese system locales (same rule as dsh).
+          // non-Chinese system locales (same rule as dsh). The delegates
+          // are mandatory with a non-English locale: without them
+          // MaterialLocalizations is missing and AppBar/TextField/
+          // NavigationBar red-screen (v0.1.2 device bug).
           locale: const Locale('zh', 'CN'),
           supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
           localizationsDelegates: cfLocalizationsDelegates,
-          home: _HomeShell(loaded: loaded),
+          home: _buildHome(),
         );
       },
+    );
+  }
+
+  Widget _buildHome() {
+    final error = _error;
+    if (error != null) {
+      return _FatalPage(message: _fatalMessage(error), onRetry: _retry);
+    }
+    final loaded = _loaded;
+    if (loaded == null) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    return _HomeShell(loaded: loaded);
+  }
+}
+
+/// Fail-closed startup page (a Scaffold inside the one MaterialApp, not
+/// its own app): explains that nothing was loaded, wiped, or silently
+/// kept in memory, and offers a retry.
+class _FatalPage extends StatelessWidget {
+  const _FatalPage({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.lock_outline, size: 48),
+              const SizedBox(height: 16),
+              const Text(
+                '无法安全启动',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Text(message, textAlign: TextAlign.center),
+              const SizedBox(height: 20),
+              FilledButton(onPressed: onRetry, child: const Text('重试')),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -204,7 +250,7 @@ class CfMultiApp extends StatelessWidget {
 class _HomeShell extends StatefulWidget {
   const _HomeShell({required this.loaded});
 
-  final _LoadedApp loaded;
+  final LoadedApp loaded;
 
   @override
   State<_HomeShell> createState() => _HomeShellState();

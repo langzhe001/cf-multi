@@ -390,6 +390,11 @@ class PersistentAccountStore extends ui_store.AccountStore {
             existing.loginState == core.LoginState.loginPending)) {
       return;
     }
+    // No-op short-circuit (ChangeNotifier contract: notify only on
+    // change). Native callbacks fire on every page load; without this,
+    // unknown->unknown / loggedIn->loggedIn each paid a full encrypted
+    // save + notify + whole-list rebuild.
+    if (coreLoginStateToUi(existing.loginState) == state) return;
     final snapshot = _core.accounts;
     applyUiLoginState(
       _core,
@@ -510,6 +515,7 @@ class PersistentSettingsStore extends ui_store.SettingsStore {
 
   @override
   Future<void> update(ui_store.CfSettings settings) async {
+    if (settings == _settings) return;
     // Persist first; only then render. A failed write throws and the
     // visible settings stay at the last actually-stored values.
     await _kv.write(_settingsKey, jsonEncode(settings.toJson()));

@@ -595,3 +595,12 @@ class LoginStateChip extends StatelessWidget {
     );
   }
 }
+
+
+/// Show a snackbar, replacing any currently visible one instead of
+/// queueing behind it (rapid actions otherwise stack stale messages).
+void showCfSnackBar(BuildContext context, String message) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(message)));
+}

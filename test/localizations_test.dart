@@ -17,7 +17,7 @@ void main() {
         home: Scaffold(
           appBar: AppBar(title: const Text('CF Multi')),
           body: const TextField(),
-          bottomNavigationBar: const NavigationBar(
+          bottomNavigationBar: NavigationBar(
             destinations: [
               NavigationDestination(icon: Icon(Icons.people), label: '账号'),
               NavigationDestination(

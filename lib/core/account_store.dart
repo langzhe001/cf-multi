@@ -411,7 +411,10 @@ class AccountStore {
     _accounts
       ..clear()
       ..addAll(accounts);
-    _renumber();
+    // Pass the new order explicitly: _renumber() without it re-sorts by
+    // stale sortOrder and silently undoes the caller's reorder
+    // (path test CI runs 11-15: move/drag never swapped).
+    _renumber(List<Account>.of(accounts));
   }
 
   Future<void> save() async {

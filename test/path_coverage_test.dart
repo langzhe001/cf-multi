@@ -491,7 +491,7 @@ void main() {
     await tester.pumpAndSettle();
 
     await reveal(tester, find.text('说明'), pageScrollable(SettingsPage));
-    expect(find.text('版本 0.1.14'), findsOneWidget);
+    expect(find.text('版本 0.1.15'), findsOneWidget);
     await tester.tap(find.text('说明'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutDialog), findsOneWidget);

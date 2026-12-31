@@ -11,7 +11,7 @@ class SettingsPage extends StatefulWidget {
     super.key,
     required this.settingsStore,
     this.onClearCache,
-    this.version = '0.1.14',
+    this.version = '0.1.15',
   });
 
   final SettingsStore settingsStore;

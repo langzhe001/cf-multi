@@ -331,16 +331,21 @@ void main() {
     await openMenu('主账号改名');
     await tester.tap(inSheet('调整顺序'));
     await tester.pumpAndSettle();
-    expect(find.text('拖动右侧手柄调整顺序，完成后点右上角对勾'), findsOneWidget);
+    expect(find.text('长按右侧手柄拖动调整顺序，完成后点右上角对勾'), findsOneWidget);
     // Stepped drag: a one-shot tester.drag can release before the
     // reorder drag avatar is built and never trigger onReorder.
-    // timedDrag: the framework's own recipe for ReorderableListView;
-    // manual startGesture/moveBy never won the drag arena (CI 11/12).
-    await tester.timedDrag(
-      find.byIcon(Icons.drag_handle).first,
-      const Offset(0, 240),
-      const Duration(seconds: 1),
+    // Long-press the handle (delayed drag listener), then move well
+    // past one card height in small steps.
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byIcon(Icons.drag_handle).first),
     );
+    await tester.pump(const Duration(milliseconds: 700));
+    for (var i = 0; i < 16; i++) {
+      await gesture.moveBy(const Offset(0, 15));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     // First card dragged below the second: order really swapped.
@@ -495,7 +500,7 @@ void main() {
     await tester.pumpAndSettle();
 
     await reveal(tester, find.text('说明'), pageScrollable(SettingsPage));
-    expect(find.text('版本 0.1.12'), findsOneWidget);
+    expect(find.text('版本 0.1.13'), findsOneWidget);
     await tester.tap(find.text('说明'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutDialog), findsOneWidget);

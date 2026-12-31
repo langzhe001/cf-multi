@@ -134,7 +134,7 @@ class _AccountListPageState extends State<AccountListPage> {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '拖动右侧手柄调整顺序，完成后点右上角对勾',
+                            '长按右侧手柄拖动调整顺序，完成后点右上角对勾',
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ),
@@ -327,7 +327,11 @@ class _AccountListPageState extends State<AccountListPage> {
                 ),
               ),
               if (dragIndex != null)
-                ReorderableDragStartListener(
+                // Delayed (long-press) listener: the immediate listener
+                // loses the gesture arena to the list's own scroll
+                // recognizer, so the handle never started a drag
+                // (proven by path test, CI runs 11-13).
+                ReorderableDelayedDragStartListener(
                   index: dragIndex,
                   child: const Padding(
                     padding: EdgeInsets.all(10),

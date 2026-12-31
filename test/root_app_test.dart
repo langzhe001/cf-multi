@@ -88,7 +88,12 @@ void main() {
     expect(tester.takeException(), isNull);
 
     // Add-account dialog -> cancel.
-    await tester.tap(find.text('添加账号').last);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(FloatingActionButton),
+        matching: find.text('添加账号'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('账号名称'), findsOneWidget);
     await tester.tap(find.text('取消'));
@@ -97,7 +102,12 @@ void main() {
     expect(find.text('账号名称'), findsNothing);
 
     // Settings User-Agent dialog -> cancel.
-    await tester.tap(find.text('设置').last);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('设置'),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('User-Agent 覆盖'));
     await tester.pumpAndSettle();

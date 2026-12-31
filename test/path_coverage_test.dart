@@ -15,6 +15,7 @@ import 'package:cf_multi/models.dart';
 import 'package:cf_multi/native_bridge.dart';
 import 'package:cf_multi/pages/dashboard_page.dart';
 import 'package:cf_multi/pages/import_page.dart';
+import 'package:cf_multi/pages/settings_page.dart';
 import 'package:cf_multi/store.dart';
 import 'package:cf_multi/theme.dart';
 import 'package:flutter/foundation.dart';
@@ -70,6 +71,33 @@ Finder navTab(String label) => find.descendant(
 
 Finder inDialog(String text) =>
     find.descendant(of: find.byType(AlertDialog), matching: find.text(text));
+
+Finder inSheet(String text) =>
+    find.descendant(of: find.byType(BottomSheet), matching: find.text(text));
+
+/// The page ListView's Scrollable: ancestor of every TextField-internal
+/// Scrollable, so it is always the first in tree order. Never anchor
+/// scrollUntilVisible on a text (ListView lazy-unloads it once scrolled
+/// past cacheExtent -> StateError No element) and never use the default
+/// find.byType(Scrollable) (TextFields add more -> Too many elements).
+/// Both were CI run #9 failures.
+Finder pageScrollable(Type pageType) => find
+    .descendant(of: find.byType(pageType), matching: find.byType(Scrollable))
+    .first;
+
+/// Scroll [finder] into the viewport (building it first if lazy) and
+/// settle. scrollUntilVisible alone does nothing when the target is
+/// already built inside cacheExtent but offscreen, so follow with
+/// ensureVisible.
+Future<void> reveal(
+  WidgetTester tester,
+  Finder finder,
+  Finder scrollable,
+) async {
+  await tester.scrollUntilVisible(finder, 200, scrollable: scrollable);
+  await tester.ensureVisible(finder.first);
+  await tester.pumpAndSettle();
+}
 
 Account fixture(String id, String name, {int sortOrder = 0}) => Account(
   id: id,
@@ -229,10 +257,15 @@ void main() {
   ) async {
     await pumpRoot(tester, await seededLoaded(names: ['主账号', '客户 A']));
 
-    Future<void> openMenu() async {
-      await tester.tap(find.byTooltip('更多操作').first);
+    Future<void> openMenu([String name = '主账号']) async {
+      await tester.tap(
+        find.descendant(
+          of: find.ancestor(of: find.text(name), matching: find.byType(Card)),
+          matching: find.byTooltip('更多操作'),
+        ),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('打开控制台'), findsOneWidget);
+      expect(inSheet('打开控制台'), findsOneWidget);
     }
 
     // Barrier dismiss.
@@ -243,7 +276,7 @@ void main() {
 
     // Open (blocked dialog).
     await openMenu();
-    await tester.tap(find.text('打开控制台'));
+    await tester.tap(inSheet('打开控制台'));
     await tester.pumpAndSettle();
     expect(find.text('设备 WebView 不支持账号隔离'), findsOneWidget);
     await tester.tap(inDialog('知道了'));
@@ -251,7 +284,7 @@ void main() {
 
     // Switch.
     await openMenu();
-    await tester.tap(find.text('快速切换为当前账号'));
+    await tester.tap(inSheet('快速切换为当前账号'));
     await tester.pumpAndSettle();
     expect(find.text('当前'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
@@ -259,7 +292,7 @@ void main() {
 
     // Edit / rename.
     await openMenu();
-    await tester.tap(find.text('重命名 / 编辑'));
+    await tester.tap(inSheet('重命名 / 编辑'));
     await tester.pumpAndSettle();
     expect(inDialog('编辑账号'), findsOneWidget);
     await tester.enterText(
@@ -271,13 +304,27 @@ void main() {
     expect(find.text('主账号改名'), findsOneWidget);
 
     // Reorder mode: enter, drag, finish.
-    await openMenu();
-    await tester.tap(find.text('调整顺序'));
+    await openMenu('主账号改名');
+    await tester.tap(inSheet('调整顺序'));
     await tester.pumpAndSettle();
     expect(find.text('拖动右侧手柄调整顺序，完成后点右上角对勾'), findsOneWidget);
-    await tester.drag(find.byIcon(Icons.drag_handle).first, const Offset(0, 140));
+    // Stepped drag: a one-shot tester.drag can release before the
+    // reorder drag avatar is built and never trigger onReorder.
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byIcon(Icons.drag_handle).first),
+    );
+    for (var i = 0; i < 7; i++) {
+      await gesture.moveBy(const Offset(0, 20));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await gesture.up();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    // First card dragged below the second: order really swapped.
+    expect(
+      tester.getTopLeft(find.text('客户 A')).dy,
+      lessThan(tester.getTopLeft(find.text('主账号改名')).dy),
+    );
     await tester.tap(find.byTooltip('完成排序'));
     await tester.pumpAndSettle();
     // Both accounts survive reorder (subset-writeback regression).
@@ -285,8 +332,8 @@ void main() {
     expect(find.text('客户 A'), findsOneWidget);
 
     // Delete: cancel first.
-    await openMenu();
-    await tester.tap(find.text('删除账号').last);
+    await openMenu('主账号改名');
+    await tester.tap(inSheet('删除账号'));
     await tester.pumpAndSettle();
     expect(inDialog('删除账号'), findsOneWidget);
     await tester.tap(inDialog('取消'));
@@ -294,12 +341,14 @@ void main() {
     expect(find.text('主账号改名'), findsOneWidget);
 
     // Delete: confirm.
-    await openMenu();
-    await tester.tap(find.text('删除账号').last);
+    await openMenu('主账号改名');
+    await tester.tap(inSheet('删除账号'));
     await tester.pumpAndSettle();
     await tester.tap(inDialog('删除'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('已删除账号'), findsOneWidget);
+    expect(find.text('已删除账号：主账号改名'), findsOneWidget);
+    expect(find.text('主账号改名'), findsNothing);
+    expect(find.text('客户 A'), findsOneWidget);
     await cleanEnd(tester);
   });
 
@@ -398,15 +447,11 @@ void main() {
     await tester.tap(navTab('设置'));
     await tester.pumpAndSettle();
 
-    await tester.scrollUntilVisible(
+    await reveal(
+      tester,
       find.text('清除网页缓存'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('User-Agent 覆盖'),
-        matching: find.byType(Scrollable),
-      ),
+      pageScrollable(SettingsPage),
     );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('清除网页缓存'));
     await tester.pumpAndSettle();
     expect(inDialog('清除网页缓存'), findsOneWidget);
@@ -422,21 +467,28 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
 
-    await tester.scrollUntilVisible(
-      find.text('说明'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('清除网页缓存'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('版本 0.1.8'), findsOneWidget);
+    await reveal(tester, find.text('说明'), pageScrollable(SettingsPage));
+    expect(find.text('版本 0.1.9'), findsOneWidget);
     await tester.tap(find.text('说明'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('非 Cloudflare 官方应用'), findsWidgets);
-    await tester.tap(find.text('关闭'));
+    expect(find.byType(AboutDialog), findsOneWidget);
+    // Legalese only exists inside the dialog (the row subtitle also
+    // contains 非 Cloudflare 官方应用, which made the old assert a
+    // false positive that hid a missed tap until 关闭 threw).
+    expect(
+      find.textContaining('Cloudflare 为 Cloudflare, Inc. 的商标'),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find
+          .descendant(
+            of: find.byType(AboutDialog),
+            matching: find.byType(TextButton),
+          )
+          .last,
+    );
     await tester.pumpAndSettle();
+    expect(find.byType(AboutDialog), findsNothing);
     await cleanEnd(tester);
   });
 
@@ -475,6 +527,7 @@ void main() {
     // Token route: empty validation.
     await tester.tap(find.text('API Token 预填'));
     await tester.pumpAndSettle();
+    await reveal(tester, find.text('验证并预填'), pageScrollable(ImportPage));
     await tester.tap(find.text('验证并预填'));
     await tester.pumpAndSettle();
     expect(find.text('请先粘贴 API Token'), findsOneWidget);
@@ -482,32 +535,17 @@ void main() {
     await tester.pumpAndSettle();
 
     // Cookie route: empty validation, paste empty, paste header, detect.
-    await tester.scrollUntilVisible(
-      find.text('Cookie 导入'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('目标账号'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('Cookie 导入'), pageScrollable(ImportPage));
     await tester.tap(find.text('Cookie 导入'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(
-      find.text('导入 Cookie'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('目标账号'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('导入 Cookie'), pageScrollable(ImportPage));
     await tester.tap(find.text('导入 Cookie'));
     await tester.pumpAndSettle();
     expect(find.text('请先粘贴 Cookie 内容'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
 
+    await reveal(tester, find.text('从剪贴板粘贴'), pageScrollable(ImportPage));
     await tester.tap(find.text('从剪贴板粘贴'));
     await tester.pumpAndSettle();
     expect(find.text('剪贴板里没有文本'), findsOneWidget);
@@ -532,41 +570,17 @@ void main() {
     }
 
     // Metadata route: short passphrase, empty payload.
-    await tester.scrollUntilVisible(
-      find.text('元数据导入 / 导出'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('目标账号'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('元数据导入 / 导出'), pageScrollable(ImportPage));
     await tester.tap(find.text('元数据导入 / 导出'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(
-      find.text('加密导出并复制'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('目标账号'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('加密导出并复制'), pageScrollable(ImportPage));
     await tester.tap(find.text('加密导出并复制'));
     await tester.pumpAndSettle();
     expect(find.text('导出口令至少 12 位'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
 
-    await tester.scrollUntilVisible(
-      find.text('解密并导入'),
-      200,
-      scrollable: find.ancestor(
-        of: find.text('目标账号'),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('解密并导入'), pageScrollable(ImportPage));
     await tester.tap(find.text('解密并导入'));
     await tester.pumpAndSettle();
     expect(find.text('请先粘贴待导入的元数据'), findsOneWidget);
@@ -616,7 +630,14 @@ void main() {
     // Dropdown switch target account.
     await tester.tap(find.byType(DropdownButton<String>));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('客户 A').last);
+    await tester.tap(
+      find
+          .descendant(
+            of: find.byType(DropdownMenuItem<String>),
+            matching: find.text('客户 A'),
+          )
+          .last,
+    );
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('打开控制台登录'));
@@ -642,12 +663,10 @@ void main() {
     await tester.pumpAndSettle();
 
     // Cookie: type header, debounce detect, submit.
-    await tester.scrollUntilVisible(find.text('Cookie 导入'), 200);
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('Cookie 导入'), pageScrollable(ImportPage));
     await tester.tap(find.text('Cookie 导入'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('导入 Cookie'), 200);
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('导入 Cookie'), pageScrollable(ImportPage));
     await tester.enterText(
       find.widgetWithText(TextField, 'Cookie 内容'),
       'x=y; z=w',
@@ -662,12 +681,10 @@ void main() {
     await tester.pumpAndSettle();
 
     // Metadata export + import confirm cancel, then confirm.
-    await tester.scrollUntilVisible(find.text('元数据导入 / 导出'), 200);
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('元数据导入 / 导出'), pageScrollable(ImportPage));
     await tester.tap(find.text('元数据导入 / 导出'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('加密导出并复制'), 200);
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('加密导出并复制'), pageScrollable(ImportPage));
     await tester.enterText(
       find.widgetWithText(TextField, '导出口令'),
       'long-passphrase-1',
@@ -679,8 +696,7 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
 
-    await tester.scrollUntilVisible(find.text('解密并导入'), 200);
-    await tester.pumpAndSettle();
+    await reveal(tester, find.text('解密并导入'), pageScrollable(ImportPage));
     await tester.enterText(
       find.widgetWithText(TextField, '待导入的元数据'),
       'PAYLOAD',
@@ -813,13 +829,13 @@ void main() {
     await tester.tap(find.byTooltip('切换账号'));
     await tester.pumpAndSettle();
     expect(find.text('切换账号'), findsWidgets);
-    await tester.tap(find.text('主账号').last);
+    await tester.tap(inSheet('主账号'));
     await tester.pumpAndSettle();
     expect(find.textContaining('已切换到账号'), findsNothing);
 
     await tester.tap(find.byTooltip('切换账号'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('客户 A').last);
+    await tester.tap(inSheet('客户 A'));
     await tester.pumpAndSettle();
     expect(find.textContaining('已切换到账号：客户 A'), findsOneWidget);
     expect(store.activeAccountId, 'a2');

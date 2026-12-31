@@ -140,6 +140,7 @@ class _FatalApp extends StatelessWidget {
       darkTheme: buildCfTheme(Brightness.dark),
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+      localizationsDelegates: cfLocalizationsDelegates,
       home: Scaffold(
         body: Center(
           child: Padding(
@@ -192,6 +193,7 @@ class CfMultiApp extends StatelessWidget {
           // non-Chinese system locales (same rule as dsh).
           locale: const Locale('zh', 'CN'),
           supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+          localizationsDelegates: cfLocalizationsDelegates,
           home: _HomeShell(loaded: loaded),
         );
       },

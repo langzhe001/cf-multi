@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'models.dart';
 
@@ -8,6 +9,17 @@ import 'models.dart';
 /// deep-ink text, one restrained accent, five-step radius ladder,
 /// 16dp page gutter, system sans with only 400/600 weights.
 /// See docs/ui-style.md for the对照 note.
+/// Localization delegates every MaterialApp in this app must install:
+/// the app declares locale zh-CN, and without these delegates
+/// MaterialLocalizations is missing and AppBar/TextField/NavigationBar
+/// red-screen at runtime (v0.1.2 device bug). Guarded by
+/// test/localizations_test.dart.
+const List<LocalizationsDelegate<dynamic>> cfLocalizationsDelegates = [
+  GlobalMaterialLocalizations.delegate,
+  GlobalWidgetsLocalizations.delegate,
+  GlobalCupertinoLocalizations.delegate,
+];
+
 abstract final class CfTokens {
   // Light: morning mist.
   static const mistTop = Color(0xFFEBF1FE);

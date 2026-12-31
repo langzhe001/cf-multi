@@ -134,7 +134,7 @@ class _AccountListPageState extends State<AccountListPage> {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '长按右侧手柄拖动调整顺序，完成后点右上角对勾',
+                            '用上下箭头或长按手柄拖动调整顺序，完成后点右上角对勾',
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ),
@@ -225,36 +225,58 @@ class _AccountListPageState extends State<AccountListPage> {
       itemCount: visible.length,
       buildDefaultDragHandles: false,
       // onReorderItem's newIndex is already adjusted for the removed item.
-      onReorderItem: (oldIndex, newIndex) async {
-        final ids = visible.map((a) => a.id).toList();
-        ids.insert(newIndex, ids.removeAt(oldIndex));
-        // Merge into the CURRENT full list: accounts added/removed
-        // while dragging must not be dropped by a stale snapshot.
-        final current = widget.store.accounts.map((a) => a.id).toList();
-        final merged = [
-          for (final id in ids)
-            if (current.contains(id)) id,
-          for (final id in current)
-            if (!ids.contains(id)) id,
-        ];
-        try {
-          await widget.store.reorder(merged);
-        } catch (error) {
-          if (mounted) showCfSnackBar(context, '排序保存失败：$error');
-        }
-      },
+      onReorderItem: (oldIndex, newIndex) =>
+          _applyReorder(context, visible, oldIndex, newIndex),
       itemBuilder: (context, index) {
         final account = visible[index];
         return Padding(
           key: ValueKey(account.id),
           padding: const EdgeInsets.only(bottom: 10),
-          child: _accountCard(context, account, dragIndex: index),
+          child: _accountCard(
+            context,
+            account,
+            dragIndex: index,
+            dragCount: visible.length,
+            onMove: (delta) =>
+                _applyReorder(context, visible, index, index + delta),
+          ),
         );
       },
     );
   }
 
-  Widget _accountCard(BuildContext context, Account account, {int? dragIndex}) {
+  Future<void> _applyReorder(
+    BuildContext context,
+    List<Account> visible,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    if (newIndex < 0 || newIndex >= visible.length) return;
+    final ids = visible.map((a) => a.id).toList();
+    ids.insert(newIndex, ids.removeAt(oldIndex));
+    // Merge into the CURRENT full list: accounts added/removed while
+    // reordering must not be dropped by a stale snapshot.
+    final current = widget.store.accounts.map((a) => a.id).toList();
+    final merged = [
+      for (final id in ids)
+        if (current.contains(id)) id,
+      for (final id in current)
+        if (!ids.contains(id)) id,
+    ];
+    try {
+      await widget.store.reorder(merged);
+    } catch (error) {
+      if (mounted) showCfSnackBar(context, '排序保存失败：$error');
+    }
+  }
+
+  Widget _accountCard(
+    BuildContext context,
+    Account account, {
+    int? dragIndex,
+    int dragCount = 0,
+    void Function(int delta)? onMove,
+  }) {
     final theme = Theme.of(context);
     final isActive = widget.store.activeAccountId == account.id;
     final subtitle = [
@@ -326,18 +348,30 @@ class _AccountListPageState extends State<AccountListPage> {
                   ],
                 ),
               ),
-              if (dragIndex != null)
-                // Delayed (long-press) listener: the immediate listener
-                // loses the gesture arena to the list's own scroll
-                // recognizer, so the handle never started a drag
-                // (proven by path test, CI runs 11-13).
+              if (dragIndex != null) ...[
+                // Move buttons are the guaranteed path (drag gestures
+                // proved unreliable in this card layout, CI runs 11-14);
+                // the long-press handle stays as a secondary affordance.
+                IconButton(
+                  tooltip: '上移',
+                  icon: const Icon(Icons.arrow_upward),
+                  onPressed: dragIndex > 0 ? () => onMove?.call(-1) : null,
+                ),
+                IconButton(
+                  tooltip: '下移',
+                  icon: const Icon(Icons.arrow_downward),
+                  onPressed: dragIndex < dragCount - 1
+                      ? () => onMove?.call(1)
+                      : null,
+                ),
                 ReorderableDelayedDragStartListener(
                   index: dragIndex,
                   child: const Padding(
                     padding: EdgeInsets.all(10),
                     child: Icon(Icons.drag_handle),
                   ),
-                )
+                ),
+              ]
               else ...[
                 IconButton(
                   tooltip: isActive ? '已是当前账号' : '快速切换为当前账号',

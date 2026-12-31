@@ -107,6 +107,29 @@ Account fixture(String id, String name, {int sortOrder = 0}) => Account(
   createdAt: DateTime(2026),
 );
 
+/// Mock the Dart->native `cf-multi/webview` channel as succeeding and
+/// record method names. Without a mock, invokeMethod gets an empty
+/// reply and throws MissingPluginException (it does not return null):
+/// delete-account and clear-cache confirm paths then take their
+/// failure branch and the success snackbar never appears (run #10).
+List<String> mockNativeWebview(WidgetTester tester) {
+  final calls = <String>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    const MethodChannel('cf-multi/webview'),
+    (call) async {
+      calls.add(call.method);
+      return true;
+    },
+  );
+  addTearDown(
+    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('cf-multi/webview'),
+      null,
+    ),
+  );
+  return calls;
+}
+
 Widget pageHost(Widget page, {Brightness brightness = Brightness.light}) {
   return MaterialApp(
     locale: const Locale('zh', 'CN'),
@@ -255,6 +278,7 @@ void main() {
   testWidgets('account menu: every item, delete cancel and confirm', (
     tester,
   ) async {
+    final nativeCalls = mockNativeWebview(tester);
     await pumpRoot(tester, await seededLoaded(names: ['主账号', '客户 A']));
 
     Future<void> openMenu([String name = '主账号']) async {
@@ -339,6 +363,7 @@ void main() {
     await tester.tap(inDialog('取消'));
     await tester.pumpAndSettle();
     expect(find.text('主账号改名'), findsOneWidget);
+    expect(nativeCalls, isNot(contains('deleteProfile')));
 
     // Delete: confirm.
     await openMenu('主账号改名');
@@ -346,6 +371,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(inDialog('删除'));
     await tester.pumpAndSettle();
+    expect(nativeCalls, contains('deleteProfile'));
     expect(find.text('已删除账号：主账号改名'), findsOneWidget);
     expect(find.text('主账号改名'), findsNothing);
     expect(find.text('客户 A'), findsOneWidget);
@@ -443,6 +469,7 @@ void main() {
   testWidgets('settings: clear cache cancel/confirm, about dialog', (
     tester,
   ) async {
+    final nativeCalls = mockNativeWebview(tester);
     await pumpRoot(tester, await seededLoaded(names: ['主账号']));
     await tester.tap(navTab('设置'));
     await tester.pumpAndSettle();
@@ -457,18 +484,19 @@ void main() {
     expect(inDialog('清除网页缓存'), findsOneWidget);
     await tester.tap(inDialog('取消'));
     await tester.pumpAndSettle();
+    expect(nativeCalls, isNot(contains('clearCache')));
 
     await tester.tap(find.text('清除网页缓存'));
     await tester.pumpAndSettle();
     await tester.tap(inDialog('清除'));
     await tester.pumpAndSettle();
-    // Native channel unmocked in tests replies null = success path.
+    expect(nativeCalls, contains('clearCache'));
     expect(find.text('网页缓存已清除'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
 
     await reveal(tester, find.text('说明'), pageScrollable(SettingsPage));
-    expect(find.text('版本 0.1.9'), findsOneWidget);
+    expect(find.text('版本 0.1.10'), findsOneWidget);
     await tester.tap(find.text('说明'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutDialog), findsOneWidget);
@@ -480,12 +508,10 @@ void main() {
       findsOneWidget,
     );
     await tester.tap(
-      find
-          .descendant(
-            of: find.byType(AboutDialog),
-            matching: find.byType(TextButton),
-          )
-          .last,
+      find.descendant(
+        of: find.byType(AboutDialog),
+        matching: find.text('关闭'),
+      ),
     );
     await tester.pumpAndSettle();
     expect(find.byType(AboutDialog), findsNothing);
@@ -840,6 +866,10 @@ void main() {
     expect(find.textContaining('已切换到账号：客户 A'), findsOneWidget);
     expect(store.activeAccountId, 'a2');
     await cleanEnd(tester);
+    // Reset inside the body: _verifyInvariants runs before addTearDown,
+    // so a tearDown-only reset fails the test with 'foundation debug
+    // variable was changed by the test' (run #10, both dashboard cases).
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('dashboard native callbacks + system back walks history', (
@@ -897,6 +927,10 @@ void main() {
     await nativeCall('onLoginState', {'accountId': 'a1', 'state': 'loggedIn'});
     expect(store.byId('a1')!.loginState, LoginState.loggedIn);
     await cleanEnd(tester);
+    // Reset inside the body: _verifyInvariants runs before addTearDown,
+    // so a tearDown-only reset fails the test with 'foundation debug
+    // variable was changed by the test' (run #10, both dashboard cases).
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('small screen, landscape, large text, dark theme', (

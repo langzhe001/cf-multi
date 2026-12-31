@@ -88,8 +88,45 @@ jobs:
         run: |
           set -o pipefail
           if ! flutter test 2>&1 | tee /tmp/test.log; then
-            grep -E "\[E\]|Error|error:|failed|Exception" /tmp/test.log | head -30 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
-            tail -20 /tmp/test.log | while IFS= read -r line; do echo "::error::TAIL ${line//%/%25}"; done
+            # Annotations are the only failure detail readable via the API, so
+            # extract the lines that identify each failure: failing test names,
+            # EXCEPTION section head + exception type/message, Expected/Actual,
+            # and test file:line refs. Per-category caps keep every category
+            # present within the 30-line / 300-char annotation budget.
+            python3 - <<'PY'
+          import re
+          lines = open('/tmp/test.log', encoding='utf-8', errors='replace').read().splitlines()
+          caps = {'fail': 4, 'exc': 10, 'expect': 8, 'where': 8}
+          buckets = {k: [] for k in caps}
+          def add(bucket, raw):
+              line = raw.strip().replace('%', '%25')[:300]
+              if line and line not in buckets[bucket] and len(buckets[bucket]) < caps[bucket]:
+                  buckets[bucket].append(line)
+          for i, raw in enumerate(lines):
+              line = raw.strip()
+              if '[E]' in line:
+                  add('fail', line)
+              if 'EXCEPTION CAUGHT' in line:
+                  add('exc', line)
+                  nxt = [l for l in lines[i + 1:i + 5] if l.strip()]
+                  for l in nxt[:2]:
+                      add('exc', l)
+              elif re.search(r'\b\w*(Exception|Error|TestFailure)\b|assertion.*thrown', line):
+                  add('exc', line)
+              if line.startswith(('Expected:', 'Actual:', 'Which:')):
+                  add('expect', line)
+              if re.search(r'test/[A-Za-z0-9_/]*_test\.dart:\d+', line):
+                  add('where', line)
+          out = []
+          for b in ('fail', 'exc', 'expect', 'where'):
+              for l in buckets[b]:
+                  if l not in out:
+                      out.append(l)
+          if not out:
+              out = [l.strip().replace('%', '%25')[:300] for l in lines[-20:] if l.strip()]
+          for l in out[:30]:
+              print('::error::' + l)
+          PY
             exit 1
           fi
 

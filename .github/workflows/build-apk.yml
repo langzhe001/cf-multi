@@ -103,7 +103,7 @@ jobs:
             exit 1
           fi
           echo "APKs under build/:"
-          find build -name '*.apk' -exec ls -la {} +
+          find . -name '*.apk' -not -path './.git/*' -exec ls -la {} +
 
       - name: Rename and checksum
         id: assets

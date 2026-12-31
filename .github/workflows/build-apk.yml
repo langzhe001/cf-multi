@@ -89,14 +89,21 @@ jobs:
       - name: Kotlin unit tests
         run: cd android && ./gradlew :app:testDebugUnitTest
 
+      # Build via Gradle directly, not `flutter build apk`: run #1 showed
+      # the Flutter tool finishing assembleDebug (84.6s) then failing to
+      # find the APK under build/ with this no-flavor AGP 9 layout, while
+      # the sibling's flavored build works. Gradle's own output + a glob
+      # over the whole build tree is the proven path here.
       - name: Build debug APK
         run: |
           set -o pipefail
-          if ! flutter build apk --debug 2>&1 | tee /tmp/build.log; then
+          if ! (cd android && ./gradlew :app:assembleDebug) 2>&1 | tee /tmp/build.log; then
             grep -E "e: file|error:|FAILED|What went wrong|Execution failed|Unresolved|not found|No such" /tmp/build.log | head -30 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
             tail -30 /tmp/build.log | while IFS= read -r line; do echo "::error::TAIL ${line//%/%25}"; done
             exit 1
           fi
+          echo "APKs under build/:"
+          find build -name '*.apk' -exec ls -la {} +
 
       - name: Rename and checksum
         id: assets
@@ -104,10 +111,12 @@ jobs:
           VERSION_NAME: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          out=build/app/outputs/flutter-apk
+          # Glob the whole build tree, never a hardcoded output path/name
+          # (both change with build type and plugin layout).
+          src=$(find build -name '*-debug.apk' | head -1)
+          test -n "$src"
+          out=$(dirname "$src")
           ls -la "$out"
-          # Glob, never a hardcoded output name (it changes with build type).
-          src=$(ls "$out"/*-debug.apk | head -1)
           apk="cf-multi-$VERSION_NAME-debug.apk"
           mv "$src" "$out/$apk"
           (cd "$out" && sha256sum "$apk" > SHA256SUMS && cat SHA256SUMS)

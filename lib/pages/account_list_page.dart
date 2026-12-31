@@ -654,7 +654,13 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          // Drop focus before popping (see settings dialog): autofocused
+          // TextField teardown races the pop and trips
+          // '_dependents.isEmpty' on device (v0.1.6).
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            Navigator.pop(context);
+          },
           child: const Text('取消'),
         ),
         FilledButton(
@@ -666,6 +672,7 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
               setState(() => _nameError = '请填写账号名称');
               return;
             }
+            FocusScope.of(context).unfocus();
             Navigator.pop(context, (
               name: name,
               email: _emailController.text.trim(),

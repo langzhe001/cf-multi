@@ -11,7 +11,7 @@ class SettingsPage extends StatelessWidget {
     super.key,
     required this.settingsStore,
     this.onClearCache,
-    this.version = '0.1.6',
+    this.version = '0.1.7',
   });
 
   final SettingsStore settingsStore;
@@ -387,7 +387,13 @@ class _EditTextDialogState extends State<_EditTextDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          // Drop focus before popping: an autofocused TextField whose
+          // FocusNode is still attached while the dialog tree tears down
+          // trips framework '_dependents.isEmpty' on device (v0.1.6).
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            Navigator.pop(context);
+          },
           child: const Text('取消'),
         ),
         FilledButton(
@@ -401,6 +407,7 @@ class _EditTextDialogState extends State<_EditTextDialog> {
               setState(() => _error = result);
               return;
             }
+            FocusScope.of(context).unfocus();
             Navigator.pop(context);
           },
           child: const Text('保存'),

@@ -1,7 +1,7 @@
 name: cf_multi
 description: Cloudflare 多账号隔离 WebView 控制台
 publish_to: none
-version: 0.1.6+7
+version: 0.1.7+8
 environment:
   sdk: ^3.13.4
 dependencies:

@@ -6,12 +6,12 @@ import '../theme.dart';
 /// Grouped, configurable settings in dsh geometry: 16 gutter, group cards
 /// radius-lg, 32dp identity icon discs, 15/1.4 row titles, hairline
 /// dividers inset to the text start (60dp).
-class SettingsPage extends StatelessWidget {
+class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
     required this.settingsStore,
     this.onClearCache,
-    this.version = '0.1.7',
+    this.version = '0.1.8',
   });
 
   final SettingsStore settingsStore;
@@ -21,6 +21,15 @@ class SettingsPage extends StatelessWidget {
   final Future<void> Function()? onClearCache;
 
   final String version;
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  bool _clearing = false;
+
+  SettingsStore get settingsStore => widget.settingsStore;
 
   @override
   Widget build(BuildContext context) {
@@ -49,15 +58,23 @@ class SettingsPage extends StatelessWidget {
                       initial: settings.dashboardUrl,
                       hint: 'https://dash.cloudflare.com/',
                       keyboardType: TextInputType.url,
-                      onSave: (value) {
+                      onSave: (value) async {
                         final url = value.trim();
                         if (url.isEmpty) return '地址不能为空';
                         if (!isAllowedDashboardUrl(url)) {
                           return '只允许 https 的 cloudflare.com 域名地址';
                         }
-                        settingsStore.update(
-                          settings.copyWith(dashboardUrl: url),
-                        );
+                        try {
+                          // Read fresh settings: the dialog may have been
+                          // open while another setting changed.
+                          await settingsStore.update(
+                            settingsStore.settings.copyWith(
+                              dashboardUrl: url,
+                            ),
+                          );
+                        } catch (error) {
+                          return '保存失败：$error';
+                        }
                         return null;
                       },
                     ),
@@ -77,10 +94,21 @@ class SettingsPage extends StatelessWidget {
                       hint: '留空使用默认值',
                       helper: '修改后需重新打开账号页面生效。部分登录验证对 UA 敏感，非必要不要改。',
                       allowEmpty: true,
-                      onSave: (value) {
-                        settingsStore.update(
-                          settings.copyWith(userAgentOverride: value.trim()),
-                        );
+                      onSave: (value) async {
+                        // UA goes into a native header: strip CR/LF so a
+                        // pasted value cannot smuggle extra headers.
+                        final ua = value
+                            .replaceAll(RegExp(r'[\r\n]'), ' ')
+                            .trim();
+                        try {
+                          await settingsStore.update(
+                            settingsStore.settings.copyWith(
+                              userAgentOverride: ua,
+                            ),
+                          );
+                        } catch (error) {
+                          return '保存失败：$error';
+                        }
                         return null;
                       },
                     ),
@@ -126,12 +154,22 @@ class SettingsPage extends StatelessWidget {
                             ),
                           ],
                           selected: {settings.themeModeIndex},
-                          onSelectionChanged: (selection) =>
-                              settingsStore.update(
-                                settings.copyWith(
+                          onSelectionChanged: (selection) async {
+                            try {
+                              await settingsStore.update(
+                                settingsStore.settings.copyWith(
                                   themeModeIndex: selection.first,
                                 ),
-                              ),
+                              );
+                            } catch (error) {
+                              if (context.mounted) {
+                                showCfSnackBar(
+                                  context,
+                                  '主题保存失败：$error',
+                                );
+                              }
+                            }
+                          },
                         ),
                       ],
                     ),
@@ -187,7 +225,7 @@ class SettingsPage extends StatelessWidget {
                     title: 'CF Multi',
                     subtitle: 'Cloudflare 多账号隔离控制台',
                     trailing: Text(
-                      '版本 $version',
+                      '版本 ${widget.version}',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
@@ -200,7 +238,7 @@ class SettingsPage extends StatelessWidget {
                     onTap: () => showAboutDialog(
                       context: context,
                       applicationName: 'CF Multi',
-                      applicationVersion: version,
+                      applicationVersion: widget.version,
                       applicationLegalese: '非 Cloudflare 官方应用。Cloudflare 为 Cloudflare, Inc. 的商标。',
                     ),
                   ),
@@ -255,6 +293,7 @@ class SettingsPage extends StatelessWidget {
   }
 
   Future<void> _clearCache(BuildContext context) async {
+    if (_clearing) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -273,12 +312,21 @@ class SettingsPage extends StatelessWidget {
       ),
     );
     if (confirmed != true || !context.mounted) return;
-    if (onClearCache == null) {
+    _clearing = true;
+    try {
+      await _clearCacheConfirmed(context);
+    } finally {
+      _clearing = false;
+    }
+  }
+
+  Future<void> _clearCacheConfirmed(BuildContext context) async {
+    if (widget.onClearCache == null) {
       showCfSnackBar(context, '缓存清理尚未接入原生层，未执行');
       return;
     }
     try {
-      await onClearCache!();
+      await widget.onClearCache!();
     } catch (error) {
       if (!context.mounted) return;
       showCfSnackBar(context, '缓存清理失败：$error');
@@ -299,7 +347,7 @@ class SettingsPage extends StatelessWidget {
     String? helper,
     TextInputType? keyboardType,
     bool allowEmpty = false,
-    required String? Function(String value) onSave,
+    required Future<String?> Function(String value) onSave,
   }) {
     return showDialog<void>(
       context: context,
@@ -333,7 +381,7 @@ class _EditTextDialog extends StatefulWidget {
   final String? helper;
   final TextInputType? keyboardType;
   final bool allowEmpty;
-  final String? Function(String value) onSave;
+  final Future<String?> Function(String value) onSave;
 
   @override
   State<_EditTextDialog> createState() => _EditTextDialogState();
@@ -357,7 +405,14 @@ class _EditTextDialogState extends State<_EditTextDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
+    // PopScope covers EVERY exit (barrier tap, system back), not just
+    // the buttons: drop focus before the route tears down, or the
+    // autofocused field trips '_dependents.isEmpty' (v0.1.6 device).
+    return PopScope(
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) FocusScope.of(context).unfocus();
+      },
+      child: AlertDialog(
       title: Text(widget.title),
       content: SingleChildScrollView(
         child: Column(
@@ -370,6 +425,8 @@ class _EditTextDialogState extends State<_EditTextDialog> {
               keyboardType: widget.keyboardType,
               autocorrect: false,
               enableSuggestions: false,
+              smartDashesType: SmartDashesType.disabled,
+              smartQuotesType: SmartQuotesType.disabled,
               decoration: InputDecoration(
                 hintText: widget.hint,
                 errorText: _error,
@@ -397,12 +454,13 @@ class _EditTextDialogState extends State<_EditTextDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () {
+          onPressed: () async {
             if (!widget.allowEmpty && _controller.text.trim().isEmpty) {
               setState(() => _error = '不能为空');
               return;
             }
-            final result = widget.onSave(_controller.text);
+            final result = await widget.onSave(_controller.text);
+            if (!mounted) return;
             if (result != null) {
               setState(() => _error = result);
               return;
@@ -413,6 +471,7 @@ class _EditTextDialogState extends State<_EditTextDialog> {
           child: const Text('保存'),
         ),
       ],
+      ),
     );
   }
 }

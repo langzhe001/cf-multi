@@ -1,12 +1,11 @@
-// Regression gate for the v0.1.5 device red screen:
-// framework.dart Failed assertion '_dependents.isEmpty': is not true.
-//
-// Root cause was swapping whole MaterialApps (loading / fatal / main)
-// from a root FutureBuilder, replacing Localizations/Theme/MediaQuery
-// InheritedWidgets while dependents were still registered. The root is
-// now one MaterialApp for the app's lifetime; these tests pump the real
-// root through loading -> loaded and loading -> error -> retry -> loaded
-// and assert no exception and exactly one MaterialApp throughout.
+// Root-structure regression tests. NOTE (postmortem 2026-12-31): the
+// v0.1.5/v0.1.6 '_dependents.isEmpty' device red screens were NOT
+// caused by swapping MaterialApps — that was a misdiagnosis. The cause
+// was autofocused dialog TextFields popping without unfocus (see the
+// cancel-path test below and test/path_coverage_test.dart). These
+// tests keep the single-MaterialApp structure honest; they would have
+// passed before and after that refactor and must not be cited as the
+// red-screen gate.
 import 'dart:async';
 
 import 'package:cf_multi/core/account_store.dart' as core;

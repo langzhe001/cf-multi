@@ -105,22 +105,29 @@ class Account {
   };
 
   factory Account.fromJson(Map<String, Object?> json) {
-    final id = json['id'] as String? ?? '';
+    final rawId = json['id'];
+    final id = rawId is String ? rawId : '';
     if (id.isEmpty) {
       // An empty id would key two accounts to the same WebView profile
       // ('webview-'), breaking per-account isolation. Treat as corrupt.
       throw const FormatException('account record has an empty id');
     }
+    String? str(Object? v) => v is String ? v : null;
+    final rawColor = json['colorValue'];
+    var color = rawColor is num ? rawColor.toInt() : 0xFF4B67B4;
+    // A transparent avatar (alpha 0) renders invisible; force opaque.
+    if ((color >> 24) & 0xFF == 0) color |= 0xFF000000;
+    final rawSort = json['sortOrder'];
     return Account(
       id: id,
-      name: json['name'] as String? ?? '',
-      colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFF4B67B4,
-      loginState: LoginStateLabel.fromName(json['loginState'] as String?),
-      sortOrder: (json['sortOrder'] as num?)?.toInt() ?? 0,
-      emailHint: json['emailHint'] as String?,
-      cfAccountId: json['cfAccountId'] as String?,
+      name: str(json['name']) ?? '',
+      colorValue: color,
+      loginState: LoginStateLabel.fromName(str(json['loginState'])),
+      sortOrder: rawSort is num ? rawSort.toInt() : 0,
+      emailHint: str(json['emailHint']),
+      cfAccountId: str(json['cfAccountId']),
       createdAt:
-          DateTime.tryParse(json['createdAt'] as String? ?? '') ??
+          DateTime.tryParse(str(json['createdAt']) ?? '') ??
           DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
     );
   }
@@ -150,5 +157,6 @@ class Account {
   );
 
   @override
-  String toString() => 'Account($id, $name, ${loginState.name})';
+  // No account name: toString ends up in logs/error text.
+  String toString() => 'Account($id, ${loginState.name})';
 }

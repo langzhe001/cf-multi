@@ -92,10 +92,12 @@ typedef AppLoader = Future<LoadedApp> Function();
 /// are just different `home` Scaffolds inside it.
 ///
 /// v0.1.2-v0.1.5 swapped whole MaterialApps (loading app / fatal app /
-/// main app) from a root FutureBuilder. Replacing the MaterialApp
-/// replaces its Localizations/Theme/MediaQuery InheritedWidgets while
-/// dependents from the old tree are still registered, which red-screened
-/// on device with framework.dart '_dependents.isEmpty': is not true.
+/// main app) from a root FutureBuilder; the loading app had no theme,
+/// locale or delegates, and swapping destroyed Navigator/focus state.
+/// (The '_dependents.isEmpty' device red screens of v0.1.5/v0.1.6 were
+/// NOT caused by this: they were autofocused dialog TextFields popping
+/// without unfocus — see docs/postmortem-2026-12-31.md. Single root is
+/// kept because it is the correct structure, not as that fix.)
 class CfMultiApp extends StatefulWidget {
   const CfMultiApp({super.key, this.loader = _loadApp});
 
@@ -130,17 +132,22 @@ class _CfMultiAppState extends State<CfMultiApp> {
     super.dispose();
   }
 
+  int _loadGeneration = 0;
+
   Future<void> _start() async {
+    final generation = ++_loadGeneration;
     try {
       final loaded = await widget.loader();
-      if (!mounted) return;
+      // A newer retry superseded this load; drop the stale result
+      // instead of leaking its store/bridge over the fresh one.
+      if (!mounted || generation != _loadGeneration) return;
       _attachSettings(loaded.settingsStore);
       setState(() {
         _loaded = loaded;
         _error = null;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() => _error = error);
     }
   }
@@ -179,8 +186,8 @@ class _CfMultiAppState extends State<CfMultiApp> {
         return MaterialApp(
           title: 'CF Multi',
           debugShowCheckedModeBanner: false,
-          theme: buildCfTheme(Brightness.light),
-          darkTheme: buildCfTheme(Brightness.dark),
+          theme: cfLightTheme,
+          darkTheme: cfDarkTheme,
           themeMode: themeMode,
           // Declare zh-CN so CJK glyphs resolve to Simplified forms on
           // non-Chinese system locales (same rule as dsh). The delegates
@@ -258,6 +265,7 @@ class _HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<_HomeShell> {
   int _tab = 0;
+  bool _dashboardOpen = false;
 
   void _openDashboard(Account account) {
     if (!widget.loaded.multiProfileSupported) {
@@ -284,19 +292,23 @@ class _HomeShellState extends State<_HomeShell> {
       );
       return;
     }
+    if (_dashboardOpen) return;
+    _dashboardOpen = true;
     final settings = widget.loaded.settingsStore.settings;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DashboardPage(
-          store: widget.loaded.accountStore,
-          account: account,
-          dashboardUrl: settings.dashboardUrl,
-          userAgentOverride: settings.userAgentOverride,
-          onClearAccountData: (account) =>
-              widget.loaded.bridge.clearAccountData(account.id),
-        ),
-      ),
-    );
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => DashboardPage(
+              store: widget.loaded.accountStore,
+              account: account,
+              dashboardUrl: settings.dashboardUrl,
+              userAgentOverride: settings.userAgentOverride,
+              onClearAccountData: (account) =>
+                  widget.loaded.bridge.clearAccountData(account.id),
+            ),
+          ),
+        )
+        .whenComplete(() => _dashboardOpen = false);
   }
 
   @override
@@ -313,6 +325,7 @@ class _HomeShellState extends State<_HomeShell> {
       ),
       ImportPage(
         store: loaded.accountStore,
+        isActive: _tab == 1,
         onWebLogin: _openDashboard,
         onApplyToken: loaded.handlers.applyToken,
         onApplyCookies: loaded.handlers.applyCookies,
@@ -330,7 +343,13 @@ class _HomeShellState extends State<_HomeShell> {
       body: IndexedStack(index: _tab, children: pages),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (index) => setState(() => _tab = index),
+        onDestinationSelected: (index) {
+          // IndexedStack keeps hidden pages alive; a focused field on
+          // the page being left would keep the keyboard up over the
+          // next tab. Drop focus on every tab switch.
+          FocusScope.of(context).unfocus();
+          setState(() => _tab = index);
+        },
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.people_outline),

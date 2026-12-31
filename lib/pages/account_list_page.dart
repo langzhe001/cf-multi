@@ -32,6 +32,7 @@ class _AccountListPageState extends State<AccountListPage> {
   final _searchController = TextEditingController();
   String _query = '';
   bool _reorderMode = false;
+  bool _opening = false;
 
   @override
   void dispose() {
@@ -57,6 +58,13 @@ class _AccountListPageState extends State<AccountListPage> {
         final all = widget.store.accounts;
         final visible = _visible(all);
         final searching = _query.trim().isNotEmpty;
+        // Reorder is only meaningful on the full, unfiltered list with
+        // at least two accounts. Gating here (not just at entry points)
+        // also covers accounts being deleted while reorder mode is on:
+        // dragging a filtered subset must never write back as the full
+        // order and drop the unmatched accounts.
+        final effectiveReorder =
+            _reorderMode && all.length > 1 && !searching;
         return CfBackdrop(
           child: Scaffold(
             backgroundColor: Colors.transparent,
@@ -65,8 +73,8 @@ class _AccountListPageState extends State<AccountListPage> {
               actions: [
                 if (all.length > 1 && !searching)
                   IconButton(
-                    tooltip: _reorderMode ? '完成排序' : '调整顺序',
-                    icon: Icon(_reorderMode ? Icons.check : Icons.swap_vert),
+                    tooltip: effectiveReorder ? '完成排序' : '调整顺序',
+                    icon: Icon(effectiveReorder ? Icons.check : Icons.swap_vert),
                     onPressed: () =>
                         setState(() => _reorderMode = !_reorderMode),
                   ),
@@ -108,7 +116,7 @@ class _AccountListPageState extends State<AccountListPage> {
                     ),
                   ),
                 ),
-                if (_reorderMode)
+                if (effectiveReorder)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(
                       CfTokens.gutter,
@@ -136,7 +144,7 @@ class _AccountListPageState extends State<AccountListPage> {
                 Expanded(
                   child: visible.isEmpty
                       ? _emptyView(context, searching: searching)
-                      : _reorderMode
+                      : effectiveReorder
                       ? _reorderList(context, visible)
                       : _accountList(context, visible),
                 ),
@@ -217,10 +225,23 @@ class _AccountListPageState extends State<AccountListPage> {
       itemCount: visible.length,
       buildDefaultDragHandles: false,
       // onReorderItem's newIndex is already adjusted for the removed item.
-      onReorderItem: (oldIndex, newIndex) {
+      onReorderItem: (oldIndex, newIndex) async {
         final ids = visible.map((a) => a.id).toList();
         ids.insert(newIndex, ids.removeAt(oldIndex));
-        widget.store.reorder(ids);
+        // Merge into the CURRENT full list: accounts added/removed
+        // while dragging must not be dropped by a stale snapshot.
+        final current = widget.store.accounts.map((a) => a.id).toList();
+        final merged = [
+          for (final id in ids)
+            if (current.contains(id)) id,
+          for (final id in current)
+            if (!ids.contains(id)) id,
+        ];
+        try {
+          await widget.store.reorder(merged);
+        } catch (error) {
+          if (mounted) showCfSnackBar(context, '排序保存失败：$error');
+        }
       },
       itemBuilder: (context, index) {
         final account = visible[index];
@@ -237,8 +258,9 @@ class _AccountListPageState extends State<AccountListPage> {
     final theme = Theme.of(context);
     final isActive = widget.store.activeAccountId == account.id;
     final subtitle = [
-      if (account.emailHint != null) account.emailHint!,
-      if (account.cfAccountId != null) 'ID ${account.cfAccountId}',
+      if (account.emailHint?.trim().isNotEmpty ?? false) account.emailHint!,
+      if (account.cfAccountId?.trim().isNotEmpty ?? false)
+        'ID ${account.cfAccountId}',
     ].join(' · ');
     return Card(
       child: InkWell(
@@ -335,15 +357,25 @@ class _AccountListPageState extends State<AccountListPage> {
   }
 
   Future<void> _open(Account account) async {
+    if (_opening) return;
+    // Snapshot may be stale (deleted while the menu was open).
+    final current = widget.store.byId(account.id);
+    if (current == null) {
+      showCfSnackBar(context, '该账号已被删除');
+      return;
+    }
+    _opening = true;
     try {
-      await widget.store.setActive(account.id);
+      await widget.store.setActive(current.id);
     } catch (error) {
       if (!mounted) return;
       showCfSnackBar(context, '打开失败：$error');
       return;
+    } finally {
+      _opening = false;
     }
     if (!mounted) return;
-    widget.onOpenAccount(account);
+    widget.onOpenAccount(current);
   }
 
   Future<void> _fastSwitch(Account account) async {
@@ -392,11 +424,13 @@ class _AccountListPageState extends State<AccountListPage> {
               title: const Text('重命名 / 编辑'),
               onTap: () => Navigator.pop(sheetContext, 'edit'),
             ),
-            ListTile(
-              leading: const Icon(Icons.swap_vert),
-              title: const Text('调整顺序'),
-              onTap: () => Navigator.pop(sheetContext, 'reorder'),
-            ),
+            if (widget.store.accounts.length > 1 &&
+                _query.trim().isEmpty)
+              ListTile(
+                leading: const Icon(Icons.swap_vert),
+                title: const Text('调整顺序'),
+                onTap: () => Navigator.pop(sheetContext, 'reorder'),
+              ),
             ListTile(
               leading: Icon(
                 Icons.delete_outline,
@@ -516,8 +550,12 @@ class _AccountListPageState extends State<AccountListPage> {
       if (!mounted) return;
       showCfSnackBar(context, '已添加账号：${created.name}，点开即可登录');
     } else {
+      // Base the edit on the store's current record so a background
+      // login-state/sort change is not overwritten by the dialog's
+      // stale snapshot.
+      final base = widget.store.byId(existing.id) ?? existing;
       await widget.store.update(
-        existing.copyWith(
+        base.copyWith(
           name: name,
           colorValue: colorValue,
           emailHint: email.isEmpty ? null : email,
@@ -578,7 +616,14 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
+    // PopScope covers EVERY exit (barrier tap, system back), not just
+    // the buttons: drop focus before the route tears down, or the
+    // autofocused field trips '_dependents.isEmpty' (v0.1.6 device).
+    return PopScope(
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) FocusScope.of(context).unfocus();
+      },
+      child: AlertDialog(
       title: Text(widget.existing == null ? '添加账号' : '编辑账号'),
       content: SingleChildScrollView(
         child: Column(
@@ -588,6 +633,9 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
             TextField(
               controller: _nameController,
               autofocus: true,
+              autocorrect: false,
+              smartDashesType: SmartDashesType.disabled,
+              smartQuotesType: SmartQuotesType.disabled,
               textInputAction: TextInputAction.next,
               decoration: InputDecoration(
                 labelText: '账号名称',
@@ -683,6 +731,7 @@ class _EditAccountDialogState extends State<_EditAccountDialog> {
           child: Text(widget.existing == null ? '添加' : '保存'),
         ),
       ],
+      ),
     );
   }
 }

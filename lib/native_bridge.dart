@@ -51,7 +51,7 @@ class NativeBridge {
 
   /// Encrypted KV over `cf-multi/native`, for core [core.AccountStore],
   /// settings, and UI state. Throws (fail closed) when crypto is missing.
-  ChannelKvStore get kvStore => ChannelKvStore(
+  late final ChannelKvStore kvStore = ChannelKvStore(
     invoke: (method, args) =>
         _nativeChannel.invokeMethod<Object?>(method, args),
   );
@@ -240,6 +240,19 @@ class PersistentAccountStore extends ui_store.AccountStore {
   final core.KvStore _kv;
   String? _activeAccountId;
 
+  /// Serializes mutations. Each mutation snapshots, edits, awaits an
+  /// encrypted save and rolls back on failure; two overlapping
+  /// mutations (native login-state callback vs user delete) would
+  /// snapshot each other's uncommitted edits and a rollback would
+  /// erase the other. All public mutations run through this queue.
+  Future<void> _mutationQueue = Future<void>.value();
+
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final result = _mutationQueue.then((_) => action());
+    _mutationQueue = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
   static const String _uiStateKey = 'ui-state.v1';
 
   /// Load core accounts + active-account id. Throws on crypto/corrupt
@@ -289,6 +302,20 @@ class PersistentAccountStore extends ui_store.AccountStore {
     required int colorValue,
     String? emailHint,
     String? cfAccountId,
+  }) => _enqueue(
+    () => _add(
+      name: name,
+      colorValue: colorValue,
+      emailHint: emailHint,
+      cfAccountId: cfAccountId,
+    ),
+  );
+
+  Future<ui.Account> _add({
+    required String name,
+    required int colorValue,
+    String? emailHint,
+    String? cfAccountId,
   }) async {
     final snapshot = _core.accounts;
     final created = _core.add(
@@ -302,7 +329,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
   }
 
   @override
-  Future<void> update(ui.Account account) async {
+  Future<void> update(ui.Account account) => _enqueue(() => _update(account));
+
+  Future<void> _update(ui.Account account) async {
     final existing = _core.getById(account.id);
     if (existing == null) return;
     if (account.name.trim().isEmpty) {
@@ -322,7 +351,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
   }
 
   @override
-  Future<void> remove(String id) async {
+  Future<void> remove(String id) => _enqueue(() => _remove(id));
+
+  Future<void> _remove(String id) async {
     final snapshot = _core.accounts;
     final previousActive = _activeAccountId;
     if (!_core.delete(id)) return;
@@ -339,7 +370,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
   }
 
   @override
-  Future<void> reorder(List<String> orderedIds) async {
+  Future<void> reorder(List<String> orderedIds) => _enqueue(() => _reorder(orderedIds));
+
+  Future<void> _reorder(List<String> orderedIds) async {
     final byId = {for (final a in _core.accounts) a.id: a};
     final ordered = <core.Account>[
       for (final id in orderedIds)
@@ -353,7 +386,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
   }
 
   @override
-  Future<void> setActive(String? id) async {
+  Future<void> setActive(String? id) => _enqueue(() => _setActive(id));
+
+  Future<void> _setActive(String? id) async {
     final next = (id != null && _core.getById(id) != null) ? id : null;
     if (_activeAccountId == next) return;
     final previous = _activeAccountId;
@@ -379,7 +414,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
   /// login — it uses [markLoginPending] / [applyTokenPrefill] instead,
   /// which can never produce `loggedIn`.
   @override
-  Future<void> setLoginState(String id, ui.LoginState state) async {
+  Future<void> setLoginState(String id, ui.LoginState state) => _enqueue(() => _setLoginState(id, state));
+
+  Future<void> _setLoginState(String id, ui.LoginState state) async {
     final existing = _core.getById(id);
     if (existing == null) return;
     // Native "unknown" means "no evidence either way" (it fires on every
@@ -412,6 +449,11 @@ class PersistentAccountStore extends ui_store.AccountStore {
   Future<void> markLoginPending(
     String id, {
     core.CredentialKind? credentialKind,
+  }) => _enqueue(() => _markLoginPending(id, credentialKind: credentialKind));
+
+  Future<void> _markLoginPending(
+    String id, {
+    core.CredentialKind? credentialKind,
   }) async {
     final existing = _core.getById(id);
     if (existing == null) {
@@ -438,6 +480,18 @@ class PersistentAccountStore extends ui_store.AccountStore {
   /// untouched: a verified API token is not a dashboard login, and it
   /// also does not invalidate an already-verified dashboard session.
   Future<void> applyTokenPrefill(
+    String id, {
+    String? email,
+    String? cloudflareAccountId,
+  }) => _enqueue(
+    () => _applyTokenPrefill(
+      id,
+      email: email,
+      cloudflareAccountId: cloudflareAccountId,
+    ),
+  );
+
+  Future<void> _applyTokenPrefill(
     String id, {
     String? email,
     String? cloudflareAccountId,
@@ -469,7 +523,9 @@ class PersistentAccountStore extends ui_store.AccountStore {
 
   /// Wholesale replace from a metadata import, then persist. Active id
   /// is dropped if it no longer exists.
-  Future<void> replaceAllFromImport(List<core.Account> accounts) async {
+  Future<void> replaceAllFromImport(List<core.Account> accounts) => _enqueue(() => _replaceAllFromImport(accounts));
+
+  Future<void> _replaceAllFromImport(List<core.Account> accounts) async {
     final snapshot = _core.accounts;
     final previousActive = _activeAccountId;
     _core.replaceAll(accounts);
@@ -513,8 +569,18 @@ class PersistentSettingsStore extends ui_store.SettingsStore {
   @override
   ui_store.CfSettings get settings => _settings;
 
+  Future<void> _updateQueue = Future<void>.value();
+
   @override
-  Future<void> update(ui_store.CfSettings settings) async {
+  Future<void> update(ui_store.CfSettings settings) {
+    // Serialize: a slow earlier write must not land after a newer one
+    // and resurrect stale settings in memory vs disk.
+    final result = _updateQueue.then((_) => _update(settings));
+    _updateQueue = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<void> _update(ui_store.CfSettings settings) async {
     if (settings == _settings) return;
     // Persist first; only then render. A failed write throws and the
     // visible settings stay at the last actually-stored values.
@@ -666,6 +732,14 @@ class CfImportHandlers {
     for (final id in removedIds) {
       await _bridge.deleteProfile(id);
     }
-    await _store.replaceAllFromImport(accounts);
+    try {
+      await _store.replaceAllFromImport(accounts);
+    } catch (error) {
+      // Profile deletion already happened and is irreversible; say so
+      // instead of implying the import simply did not run.
+      throw StateError(
+        '导入落盘失败（$error）。注意：不在导入清单里的账号，其隔离浏览器空间已先行删除，无法恢复；账号清单本身未被替换。',
+      );
+    }
   }
 }

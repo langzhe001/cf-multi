@@ -252,6 +252,11 @@ TextTheme _textTheme(ColorScheme scheme) {
   );
 }
 
+/// Cached theme instances: rebuilding ThemeData on every root build
+/// invalidates every Theme dependent in the tree for no change.
+final ThemeData cfLightTheme = buildCfTheme(Brightness.light);
+final ThemeData cfDarkTheme = buildCfTheme(Brightness.dark);
+
 ThemeData buildCfTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
   final scheme = dark ? _darkScheme() : _lightScheme();
@@ -600,7 +605,13 @@ class LoginStateChip extends StatelessWidget {
 /// Show a snackbar, replacing any currently visible one instead of
 /// queueing behind it (rapid actions otherwise stack stale messages).
 void showCfSnackBar(BuildContext context, String message) {
+  if (!context.mounted) return;
+  // Account names / error text are interpolated into messages; cap the
+  // length so a pathological name cannot fill the screen.
+  final text = message.length > 140
+      ? '${message.substring(0, 140)}…'
+      : message;
   ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(message)));
+    ..showSnackBar(SnackBar(content: Text(text)));
 }

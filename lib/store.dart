@@ -104,12 +104,15 @@ class InMemoryAccountStore extends AccountStore {
 
   @override
   Future<void> reorder(List<String> orderedIds) async {
+    // Same contract as the persistent store: never drop accounts the
+    // caller forgot to list, never duplicate on repeated ids.
     final byIdMap = {for (final a in _accounts) a.id: a};
     _accounts
       ..clear()
       ..addAll([
         for (final id in orderedIds)
-          if (byIdMap[id] != null) byIdMap[id]!,
+          if (byIdMap[id] != null) byIdMap.remove(id)!,
+        ...byIdMap.values,
       ]);
     _renumber();
     notifyListeners();
@@ -196,11 +199,22 @@ class CfSettings {
     'themeModeIndex': themeModeIndex,
   };
 
-  factory CfSettings.fromJson(Map<String, Object?> json) => CfSettings(
-    dashboardUrl: _sanitizeDashboardUrl(json['dashboardUrl'] as String?),
-    userAgentOverride: json['userAgentOverride'] as String? ?? '',
-    themeModeIndex: (json['themeModeIndex'] as num?)?.toInt() ?? 0,
-  );
+  factory CfSettings.fromJson(Map<String, Object?> json) {
+    // Stored data is untrusted input: wrong field types must degrade
+    // to defaults, not throw TypeError past the fatal-screen mapping.
+    final url = json['dashboardUrl'];
+    final ua = json['userAgentOverride'];
+    final theme = json['themeModeIndex'];
+    return CfSettings(
+      dashboardUrl: _sanitizeDashboardUrl(url is String ? url : null),
+      userAgentOverride: ua is String
+          ? ua.replaceAll(RegExp(r'[\r\n]'), ' ').trim()
+          : '',
+      // Clamp: an out-of-range index leaves SegmentedButton with no
+      // matching segment (debug assert).
+      themeModeIndex: theme is num ? theme.toInt().clamp(0, 2) : 0,
+    );
+  }
 
   static String _sanitizeDashboardUrl(String? url) =>
       (url != null && isAllowedDashboardUrl(url))

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -34,7 +35,11 @@ CookieFormat detectCookieFormat(String raw) {
   }
   for (final line in text.split('\n')) {
     final trimmed = line.trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
+    // '#HttpOnly_' prefixed lines are Netscape data rows, not comments.
+    if (trimmed.isEmpty ||
+        (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) {
+      continue;
+    }
     if (trimmed.split('\t').length >= 7) return CookieFormat.netscape;
     break;
   }
@@ -64,6 +69,7 @@ class ImportPage extends StatefulWidget {
   const ImportPage({
     super.key,
     required this.store,
+    this.isActive = true,
     this.onWebLogin,
     this.onApplyToken,
     this.onApplyCookies,
@@ -72,6 +78,11 @@ class ImportPage extends StatefulWidget {
   });
 
   final AccountStore store;
+
+  /// False when another tab is showing (IndexedStack keeps this page
+  /// alive). Leaving the tab clears secret inputs: they must not sit
+  /// in a hidden page indefinitely.
+  final bool isActive;
   final WebLoginHandler? onWebLogin;
   final TokenHandler? onApplyToken;
   final CookieHandler? onApplyCookies;
@@ -98,9 +109,29 @@ class _ImportPageState extends State<ImportPage> {
   CookieFormat? _detectedFormat;
   bool _showToken = false;
   bool _busy = false;
+  Timer? _detectDebounce;
+  bool _fallbackNoticeShown = false;
+
+  @override
+  void didUpdateWidget(ImportPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      _clearSecrets();
+    }
+  }
+
+  void _clearSecrets() {
+    _tokenController.clear();
+    _cookieController.clear();
+    _exportPassController.clear();
+    _importPassController.clear();
+    _showToken = false;
+    _detectedFormat = null;
+  }
 
   @override
   void dispose() {
+    _detectDebounce?.cancel();
     _tokenController.dispose();
     _cookieController.dispose();
     _exportPassController.dispose();
@@ -145,6 +176,21 @@ class _ImportPageState extends State<ImportPage> {
       builder: (context, _) {
         final accounts = widget.store.accounts;
         final selected = _selectedAccount(accounts);
+        // If the previously selected account was deleted, selection
+        // silently falls back — importing into the wrong account's
+        // isolated space is exactly what must not happen quietly.
+        if (_selectedAccountId != null &&
+            accounts.every((a) => a.id != _selectedAccountId) &&
+            selected != null &&
+            !_fallbackNoticeShown) {
+          _fallbackNoticeShown = true;
+          final fallbackName = selected.name;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            setState(() => _selectedAccountId = null);
+            _notice('原目标账号已被删除，已切换为「$fallbackName」，请确认后再导入');
+          });
+        }
         return CfBackdrop(
           child: Scaffold(
             backgroundColor: Colors.transparent,
@@ -206,8 +252,10 @@ class _ImportPageState extends State<ImportPage> {
                                       ),
                                     ),
                                 ],
-                                onChanged: (id) =>
-                                    setState(() => _selectedAccountId = id),
+                                onChanged: (id) => setState(() {
+                                      _selectedAccountId = id;
+                                      _fallbackNoticeShown = false;
+                                    }),
                               ),
                             ),
                           ),
@@ -237,7 +285,11 @@ class _ImportPageState extends State<ImportPage> {
                                   _notice('WebView 登录尚未接入原生层');
                                   return;
                                 }
-                                widget.onWebLogin!(selected);
+                                try {
+                                  widget.onWebLogin!(selected);
+                                } catch (error) {
+                                  _notice('打开失败：$error');
+                                }
                               },
                         icon: const Icon(Icons.login),
                         label: const Text('打开控制台登录'),
@@ -257,9 +309,13 @@ class _ImportPageState extends State<ImportPage> {
                     children: [
                       TextField(
                         controller: _tokenController,
+                        enabled: !_busy,
                         obscureText: !_showToken,
                         autocorrect: false,
                         enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        enableIMEPersonalizedLearning: false,
                         decoration: InputDecoration(
                           labelText: 'API Token',
                           hintText: '粘贴 Token，不要带 Bearer 前缀',
@@ -320,10 +376,14 @@ class _ImportPageState extends State<ImportPage> {
                       const SizedBox(height: 12),
                       TextField(
                         controller: _cookieController,
+                        enabled: !_busy,
                         minLines: 4,
                         maxLines: 8,
                         autocorrect: false,
                         enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        enableIMEPersonalizedLearning: false,
                         style: const TextStyle(
                           fontSize: 13,
                           fontFamily: 'monospace',
@@ -333,11 +393,26 @@ class _ImportPageState extends State<ImportPage> {
                           hintText: 'JSON 数组、Netscape 导出文本，或 name=value; ...',
                           alignLabelWithHint: true,
                         ),
-                        onChanged: (value) => setState(
-                          () => _detectedFormat = value.trim().isEmpty
-                              ? null
-                              : detectCookieFormat(value),
-                        ),
+                        onChanged: (value) {
+                          // Debounce: detection jsonDecodes the whole
+                          // paste; per-keystroke on a large export janks.
+                          _detectDebounce?.cancel();
+                          if (value.trim().isEmpty) {
+                            setState(() => _detectedFormat = null);
+                            return;
+                          }
+                          _detectDebounce = Timer(
+                            const Duration(milliseconds: 300),
+                            () {
+                              if (mounted) {
+                                setState(
+                                  () => _detectedFormat =
+                                      detectCookieFormat(value),
+                                );
+                              }
+                            },
+                          );
+                        },
                       ),
                       const SizedBox(height: 8),
                       Row(
@@ -351,7 +426,7 @@ class _ImportPageState extends State<ImportPage> {
                             ),
                           ),
                           TextButton.icon(
-                            onPressed: _pasteCookies,
+                            onPressed: _busy ? null : _pasteCookies,
                             icon: const Icon(Icons.content_paste, size: 16),
                             label: const Text('从剪贴板粘贴'),
                           ),
@@ -385,9 +460,13 @@ class _ImportPageState extends State<ImportPage> {
                       const SizedBox(height: 12),
                       TextField(
                         controller: _exportPassController,
+                        enabled: !_busy,
                         obscureText: true,
                         autocorrect: false,
                         enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        enableIMEPersonalizedLearning: false,
                         decoration: const InputDecoration(
                           labelText: '导出口令',
                           hintText: '至少 12 位，请自行妥善保管',
@@ -402,10 +481,14 @@ class _ImportPageState extends State<ImportPage> {
                       const SizedBox(height: 20),
                       TextField(
                         controller: _metadataController,
+                        enabled: !_busy,
                         minLines: 3,
                         maxLines: 6,
                         autocorrect: false,
                         enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        enableIMEPersonalizedLearning: false,
                         style: const TextStyle(
                           fontSize: 13,
                           fontFamily: 'monospace',
@@ -419,9 +502,13 @@ class _ImportPageState extends State<ImportPage> {
                       const SizedBox(height: 12),
                       TextField(
                         controller: _importPassController,
+                        enabled: !_busy,
                         obscureText: true,
                         autocorrect: false,
                         enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        enableIMEPersonalizedLearning: false,
                         decoration: const InputDecoration(
                           labelText: '导入口令',
                           hintText: '导出时设置的口令',
@@ -469,7 +556,14 @@ class _ImportPageState extends State<ImportPage> {
               title: Text(title),
               subtitle: Text(subtitle),
               trailing: Icon(open ? Icons.expand_less : Icons.expand_more),
-              onTap: () => setState(() => _openRoute = open ? -1 : index),
+              onTap: () {
+                // Collapsing unmounts the focused field's subtree;
+                // drop focus first (same teardown class as the
+                // dialog '_dependents.isEmpty' device red screen).
+                FocusScope.of(context).unfocus();
+                if (open || index != 1) _showToken = false;
+                setState(() => _openRoute = open ? -1 : index);
+              },
             ),
             if (open)
               Padding(
@@ -490,6 +584,7 @@ class _ImportPageState extends State<ImportPage> {
     }
     if (widget.onApplyToken == null) {
       _notice('Token 验证尚未接入，未执行');
+      _tokenController.clear();
       return;
     }
     try {
@@ -498,7 +593,13 @@ class _ImportPageState extends State<ImportPage> {
         _notice('已为「${account.name}」验证并预填（未保存 Token，未登录）');
       });
     } finally {
-      if (mounted) _tokenController.clear();
+      if (mounted) {
+        // Only clear what was submitted; never eat newer input.
+        if (_tokenController.text.trim() == token) {
+          _tokenController.clear();
+        }
+        setState(() => _showToken = false);
+      }
     }
   }
 
@@ -539,7 +640,7 @@ class _ImportPageState extends State<ImportPage> {
         _notice('已为「${account.name}」导入 Cookie（${format.label}）');
       });
     } finally {
-      if (mounted) {
+      if (mounted && _cookieController.text.trim() == raw) {
         _cookieController.clear();
         setState(() => _detectedFormat = null);
       }
@@ -548,12 +649,13 @@ class _ImportPageState extends State<ImportPage> {
 
   Future<void> _exportMetadata() async {
     final passphrase = _exportPassController.text;
-    if (passphrase.length < 12) {
+    if (passphrase.length < 12 || passphrase.trim().isEmpty) {
       _notice('导出口令至少 12 位');
       return;
     }
     if (widget.onExportMetadata == null) {
       _notice('元数据导出尚未接入持久化层');
+      _exportPassController.clear();
       return;
     }
     await _run(() async {
@@ -585,6 +687,7 @@ class _ImportPageState extends State<ImportPage> {
     }
     if (widget.onImportMetadata == null) {
       _notice('元数据导入尚未接入持久化层');
+      _importPassController.clear();
       return;
     }
     final confirmed = await showDialog<bool>(
@@ -608,7 +711,11 @@ class _ImportPageState extends State<ImportPage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted) {
+      // Cancelled: passphrase does not linger; payload stays for retry.
+      if (mounted) _importPassController.clear();
+      return;
+    }
     try {
       await _run(() async {
         await widget.onImportMetadata!(payload, passphrase);

@@ -74,11 +74,24 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
+      # Surface failures as annotations so the error is readable from the
+      # API/step list without opening full logs (same pattern as build).
       - name: Flutter analyze
-        run: flutter analyze
+        run: |
+          set -o pipefail
+          if ! flutter analyze 2>&1 | tee /tmp/analyze.log; then
+            grep -E "error|warning|info" /tmp/analyze.log | head -30 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+            exit 1
+          fi
 
       - name: Flutter test
-        run: flutter test
+        run: |
+          set -o pipefail
+          if ! flutter test 2>&1 | tee /tmp/test.log; then
+            grep -E "\[E\]|Error|error:|failed|Exception" /tmp/test.log | head -30 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+            tail -20 /tmp/test.log | while IFS= read -r line; do echo "::error::TAIL ${line//%/%25}"; done
+            exit 1
+          fi
 
       - name: Write local properties
         run: printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties

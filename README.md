@@ -28,3 +28,9 @@ Robolectric tests, assembleDebug, apksigner verify, size report, artifact.
 Local: `./gradlew :app:testDebugUnitTest :app:assembleDebug` (JDK 17).
 
 图标：云形轮廓基于 thesvg.org 的 Cloudflare 图标（CC0-1.0，https://thesvg.org/icon/cloudflare）修改，配雾蓝渐变底与三色账号点。本应用为非官方应用，与 Cloudflare, Inc. 无关联。
+
+## 签名正式包
+
+CI 支持与原生 GitHub 客户端仓同名 Secrets：`KEYSTORE_BASE64`、`KEYSTORE_SHA256`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。注意 Secrets 跨仓不自动共享，需在本仓 Settings → Secrets and variables → Actions 自行添加同名五项。有密钥时出签名 release 包（apksigner verify + SHA256SUMS），无密钥回退 debug 包并在日志明示。密钥值不入仓、不入日志。
+
+警告：签名包与此前 debug 包签名不同，不能覆盖安装，需先卸载旧包再装签名包；卸载会清掉应用数据（账号列表与各账号登录态），请先用元数据导出备份账号清单，登录态需重新登录/导入。

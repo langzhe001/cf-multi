@@ -117,7 +117,7 @@ class DashboardPoolTest {
         val h = harness()
         val a1 = h.pool.obtain("a", "https://dash.cloudflare.com/")!!
         h.pool.obtain("b", "https://dash.cloudflare.com/")
-        val a2 = h.pool.obtain("a", "https://dash.cloudflare.com/")
+        val a2 = h.pool.obtain("a", "https://dash.cloudflare.com/")!!
 
         assertSame(a1, a2)
         assertSame(a1.webView, a2.webView)

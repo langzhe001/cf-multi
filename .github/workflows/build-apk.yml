@@ -12,7 +12,7 @@ env:
   GRADLE_OPTS: -Xmx2560m -XX:MaxMetaspaceSize=768m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
 jobs:
   apk:
-    name: Build debug APK
+    name: Build APK (signed release if keystore secret set, else debug)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -67,15 +67,38 @@ jobs:
                           print(tc.get("classname"), tc.get("name"), (fail.get("message") or "")[:200])
           PYEOF
               grep -E "^e: |error:" /tmp/test.log | head -6; grep -A4 "What went wrong" /tmp/test.log; grep -E "FAILED" /tmp/test.log | head -3; } | head -10 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
-      - name: Assemble debug APK
+      - name: Decode keystore (if secret set)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_SHA256: ${{ secrets.KEYSTORE_SHA256 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            if [ -n "$KEYSTORE_SHA256" ]; then
+              echo "$KEYSTORE_SHA256  $RUNNER_TEMP/release.keystore" | sha256sum -c - || { echo "keystore checksum mismatch"; exit 1; }
+            fi
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "HAS_KEYSTORE=true" >> "$GITHUB_ENV"
+            echo "signing: release keystore present, building signed release APK"
+          else
+            echo "HAS_KEYSTORE=false" >> "$GITHUB_ENV"
+            echo "::warning::no KEYSTORE_BASE64 secret in this repo; building DEBUG-signed APK (not a formal release)"
+          fi
+      - name: Assemble APK (release signed / debug fallback)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -o pipefail
-          if ! gradle :app:assembleDebug 2>&1 | tee /tmp/build.log; then
+          if [ "$HAS_KEYSTORE" = "true" ]; then TASK=assembleRelease; else TASK=assembleDebug; fi
+          echo "gradle task: $TASK"
+          if ! gradle :app:$TASK 2>&1 | tee /tmp/build.log; then
             for attempt in 1 2 3 4 5; do
               grep -qE "was not found in any of the following sources|Could not resolve" /tmp/build.log || break
               echo "transient resolution failure, retry $attempt"
               sleep $((attempt * 20))
-              gradle :app:assembleDebug 2>&1 | tee /tmp/build.log && break
+              gradle :app:$TASK 2>&1 | tee /tmp/build.log && break
             done
             if grep -q "BUILD SUCCESSFUL" /tmp/build.log; then
               find . -name '*.apk' -not -path './.git/*' -exec ls -la {} +; exit 0
@@ -87,8 +110,9 @@ jobs:
         env: { VERSION_NAME: "${{ steps.ver.outputs.version }}" }
         run: |
           set -euo pipefail
-          src=$(find app/build -name '*-debug.apk' | head -1); test -n "$src"
-          out=$(dirname "$src"); apk="cf-multi-$VERSION_NAME-debug.apk"
+          src=$(find app/build -name '*.apk' | head -1); test -n "$src"
+          out=$(dirname "$src")
+          if [ "$HAS_KEYSTORE" = "true" ]; then apk="cf-multi-$VERSION_NAME.apk"; else apk="cf-multi-$VERSION_NAME-debug.apk"; fi
           mv "$src" "$out/$apk"; (cd "$out" && sha256sum "$apk" > SHA256SUMS && cat SHA256SUMS)
           size=$(stat -c%s "$out/$apk"); echo "APK size bytes=$size MB=$(python3 -c "print(round($size/1048576,2))")"
           echo "apk=$apk" >> "$GITHUB_OUTPUT"; echo "out=$out" >> "$GITHUB_OUTPUT"
@@ -99,7 +123,7 @@ jobs:
           "$apksigner" verify --verbose --min-sdk-version 23 "$OUT/$APK"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cf-multi-debug-apk-${{ steps.ver.outputs.version }}
+          name: cf-multi-apk-${{ steps.ver.outputs.version }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS

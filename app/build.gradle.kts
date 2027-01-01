@@ -9,17 +9,34 @@ android {
         applicationId = "io.github.cfmulti.cf_multi" // same package: install-over Flutter v0.1.15
         minSdk = 23
         targetSdk = 36
-        versionCode = 47 // > 16 (v0.1.15+16)
-        versionName = "0.3.2"
+        versionCode = 48 // > 16 (v0.1.15+16)
+        versionName = "0.3.3"
+    }
+    signingConfigs {
+        // Release signing via CI secrets (same variable names as the
+        // native GitHub client repo): KEYSTORE_PATH points at the
+        // decoded keystore in the runner temp dir; passwords/alias come
+        // from secrets env only, never from the repo or logs.
+        create("release") {
+            val ksPath = System.getenv("KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
     buildTypes {
         release {
-            // No signing keystore shipped; debug-signed until owner supplies
-            // signing secrets. Do not publish as-is. R8 on for size.
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            // Signed only when CI provides the keystore; otherwise the
+            // workflow falls back to a clearly-labelled debug build.
+            if (!System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug { isMinifyEnabled = false }
     }

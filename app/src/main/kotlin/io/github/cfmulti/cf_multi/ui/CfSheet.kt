@@ -172,7 +172,7 @@ class CfSheet(
             tag = TAG_SCROLL
             isVerticalScrollBarEnabled = true
             isScrollbarFadingEnabled = true
-            fillViewport = true
+            isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(rowsColumn, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,

@@ -460,7 +460,7 @@ object CfDialogs {
             addView(CappedScrollView(activity,
                 (activity.resources.displayMetrics.heightPixels * 0.68f)
                     .toInt()).apply {
-                fillViewport = true
+                isFillViewport = true
                 addView(content)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -525,7 +525,7 @@ object CfDialogs {
             addView(CappedScrollView(activity,
                 (activity.resources.displayMetrics.heightPixels * 0.78f)
                     .toInt()).apply {
-                fillViewport = true
+                isFillViewport = true
                 addView(content)
             })
         }

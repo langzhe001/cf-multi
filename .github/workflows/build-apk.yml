@@ -44,12 +44,12 @@ jobs:
         run: |
           set -o pipefail
           if ! gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log; then
-            grep -E "FAILED|AssertionError|expected|e: file|What went wrong|Could not|^> " /tmp/test.log | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
+            { grep -E "FAILED|AssertionError|expected|e: file|Could not" /tmp/test.log; grep -A4 "What went wrong" /tmp/test.log; } | head -40 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
       - name: Assemble debug APK
         run: |
           set -o pipefail
           if ! gradle :app:assembleDebug 2>&1 | tee /tmp/build.log; then
-            grep -E "e: file|error:|FAILED|What went wrong|Unresolved|Could not|^> " /tmp/build.log | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
+            { grep -E "e: file|error:|FAILED|Unresolved|Could not" /tmp/build.log; grep -A4 "What went wrong" /tmp/build.log; } | head -40 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
           find . -name '*.apk' -not -path './.git/*' -exec ls -la {} +
       - name: Rename, checksum, size report
         id: assets

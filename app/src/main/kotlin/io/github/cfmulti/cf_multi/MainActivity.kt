@@ -1,0 +1,677 @@
+package io.github.cfmulti.cf_multi
+
+import android.app.Activity
+import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.CfSettings
+import io.github.cfmulti.cf_multi.core.CredentialKind
+import io.github.cfmulti.cf_multi.core.CryptoOperationException
+import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
+import io.github.cfmulti.cf_multi.core.EncryptedFileKvStore
+import io.github.cfmulti.cf_multi.core.IsoTime
+import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.core.PassphraseEnvelope
+import io.github.cfmulti.cf_multi.core.PersistentAccountStore
+import io.github.cfmulti.cf_multi.core.SettingsStore
+import io.github.cfmulti.cf_multi.importing.CookieEntry
+import io.github.cfmulti.cf_multi.importing.ImportAccountRef
+import io.github.cfmulti.cf_multi.importing.ImportAccountStore
+import io.github.cfmulti.cf_multi.importing.ImportPage
+import io.github.cfmulti.cf_multi.importing.MetadataAccount
+import io.github.cfmulti.cf_multi.importing.PassphraseCrypto
+import io.github.cfmulti.cf_multi.importing.ProfileCookieSink
+import io.github.cfmulti.cf_multi.ui.AccountGateway
+import io.github.cfmulti.cf_multi.ui.AccountListPage
+import io.github.cfmulti.cf_multi.ui.AccountUi
+import io.github.cfmulti.cf_multi.ui.CfDialogs
+import io.github.cfmulti.cf_multi.ui.CfTheme
+import io.github.cfmulti.cf_multi.ui.CfWidgets
+import io.github.cfmulti.cf_multi.ui.SettingsGateway
+import io.github.cfmulti.cf_multi.ui.SettingsPage
+import io.github.cfmulti.cf_multi.ui.SettingsUi
+import io.github.cfmulti.cf_multi.web.DashboardAccountStore
+import io.github.cfmulti.cf_multi.web.DashboardPage
+import io.github.cfmulti.cf_multi.web.ImportCookie
+import io.github.cfmulti.cf_multi.web.ProfileWebView
+
+/**
+ * INTERFACES addendum — cross-shard contracts as actually wired here
+ * (all direct calls, no reflection):
+ *
+ * core (shard A):
+ *   PersistentAccountStore(kv).load() / .accounts / .byId(id) /
+ *     .activeAccountId / .search(q) / .add(name,colorValue,emailHint,
+ *     cfAccountId) / .update(Account) / .remove(id) /
+ *     .reorder(orderedIds) / .setActive(id?) /
+ *     .setLoginState(id, UiLoginState) / .applyTokenPrefill(...) /
+ *     .markLoginPending(id, CredentialKind) / .replaceAllFromImport(...)
+ *   SettingsStore(kv).load() / .settings: CfSettings / .update(CfSettings)
+ *   Account(id,label,email,cloudflareAccountId,tags,credentialKind,
+ *     colorValue,loginState,sortOrder,createdAtMillis,updatedAtMillis,...)
+ *     with UI aliases name/emailHint/cfAccountId/displayColorValue.
+ *   PassphraseEnvelope.encrypt(plaintext, passphrase) /
+ *     .decrypt(envelope, passphrase)
+ *
+ * web (shard C):
+ *   DashboardPage(activity, store: DashboardAccountStore, onBack,
+ *     onSwitchAccount, initialAccountId, dashboardUrl,
+ *     userAgentOverride, extraAllowedHosts, dark, onLoginStateChanged)
+ *     : View, fun handleSystemBack(): Boolean, fun destroy()
+ *   ProfileWebView.isMultiProfileSupported() /
+ *     .deleteProfile(context, accountId): Boolean /
+ *     .clearCache(context, accountIds) /
+ *     .importCookies(context, accountId, List<ImportCookie>): Int /
+ *     .processPendingDeletes(context)  (once at startup)
+ *
+ * importing (shard D):
+ *   ImportPage(activity, store: ImportAccountStore, onDone,
+ *     onOpenLogin: (accountId) -> Unit, profileSink: ProfileCookieSink,
+ *     passphraseCrypto: PassphraseCrypto) : View,
+ *     fun refresh(), fun clearSecrets()
+ *
+ * ui (shard B, this file): single-activity page swapping over
+ * Page{ACCOUNTS,DASHBOARD,IMPORT,SETTINGS}; pages stay alive across tab
+ * switches (IndexedStack parity), the dashboard is created fresh per
+ * open and destroyed on leave (pushed-route parity), leaving the import
+ * tab clears its secret fields, and every tab switch drops focus /
+ * hides the keyboard. Startup is fail-closed: crypto unavailable or
+ * stored data unreadable shows the fatal page instead of silently
+ * falling back to in-memory state (lib/main.dart parity).
+ */
+enum class Page { ACCOUNTS, DASHBOARD, IMPORT, SETTINGS }
+
+class MainActivity : Activity() {
+
+    /**
+     * Everything the shell needs, adapted from the real shards in
+     * [buildProductionDependencies]. Tests inject fakes through
+     * [dependenciesOverride] so the real Activity can be pumped in
+     * Robolectric without Android Keystore / WebView profiles.
+     */
+    class Dependencies(
+        val accountGateway: AccountGateway,
+        val settingsGateway: SettingsGateway,
+        val multiProfileSupported: () -> Boolean,
+        val deleteProfile: (accountId: String) -> Unit,
+        val clearCache: () -> Unit,
+        val dashboardFactory: (accountId: String) -> View,
+        val importFactory: () -> View,
+        val version: String,
+    )
+
+    private var deps: Dependencies? = null
+    private var currentPage: Page = Page.ACCOUNTS
+    private var root: FrameLayout? = null
+    private var pageHost: FrameLayout? = null
+    private var bottomBar: LinearLayout? = null
+    private var accountPage: AccountListPage? = null
+    private var settingsPage: SettingsPage? = null
+    private var importPage: View? = null
+    private var dashboardPage: View? = null
+    private var dashboardOpen: Boolean = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        start()
+    }
+
+    private fun start() {
+        val built = try {
+            dependenciesOverride?.invoke(this) ?: buildProductionDependencies()
+        } catch (e: Exception) {
+            showFatal(fatalMessage(e))
+            return
+        }
+        deps = built
+        buildShell()
+        show(Page.ACCOUNTS)
+    }
+
+    /** Sanitized fatal copy (main.dart _fatalMessage): raw exception
+     *  text can embed stored payload snippets, so only known-safe
+     *  messages pass through. */
+    private fun fatalMessage(error: Exception): String = when (error) {
+        is CryptoUnavailableException -> error.message ?: "原生加密不可用。"
+        is CryptoOperationException -> error.message ?: "原生加密操作失败。"
+        is IllegalArgumentException ->
+            "本地保存的数据损坏或无法解密。为避免覆盖原有数据，" +
+                "已停止启动且未清除任何内容。"
+        else -> "启动失败（${error.javaClass.simpleName}），" +
+            "已停止启动且未清除任何内容。"
+    }
+
+    private fun showFatal(message: String) {
+        val p = palette()
+        val backdrop = CfWidgets.backdrop(this, p)
+        backdrop.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(CfTheme.dp(this@MainActivity, 32),
+                CfTheme.dp(this@MainActivity, 32),
+                CfTheme.dp(this@MainActivity, 32),
+                CfTheme.dp(this@MainActivity, 32))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+            addView(CfWidgets.icon(this@MainActivity, R.drawable.ic_lock,
+                p.onSurfaceVariant, 48))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(
+                1, CfTheme.dp(this@MainActivity, 16)))
+            addView(CfTheme.text(this@MainActivity, "无法安全启动", 20f,
+                semibold = true, color = p.onSurface))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(
+                1, CfTheme.dp(this@MainActivity, 8)))
+            addView(CfTheme.text(this@MainActivity, message, 14f,
+                color = p.onSurfaceVariant).apply {
+                gravity = Gravity.CENTER
+            })
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(
+                1, CfTheme.dp(this@MainActivity, 20)))
+            addView(CfWidgets.primaryButton(this@MainActivity, p, "重试") {
+                start()
+            })
+        })
+        setContentView(backdrop)
+        applySystemBars(p)
+    }
+
+    // ---- shell -------------------------------------------------------
+
+    private fun isDark(): Boolean {
+        val mode = deps?.settingsGateway?.settings()?.themeModeIndex ?: 0
+        return when (mode) {
+            1 -> false
+            2 -> true
+            else -> (resources.configuration.uiMode and
+                Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    private fun palette(): CfTheme.Palette = CfTheme.palette(isDark())
+
+    private fun buildShell() {
+        val d = deps ?: return
+        val p = palette()
+        val backdrop = CfWidgets.backdrop(this, p)
+        root = backdrop
+        pageHost = FrameLayout(this)
+        backdrop.addView(pageHost, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT))
+
+        accountPage = AccountListPage(
+            activity = this,
+            gateway = d.accountGateway,
+            paletteProvider = { palette() },
+            onOpenAccount = { account -> openDashboard(account.id) },
+            onDeleteAccountData = { account -> d.deleteProfile(account.id) },
+        )
+        settingsPage = SettingsPage(
+            activity = this,
+            gateway = d.settingsGateway,
+            paletteProvider = { palette() },
+            onThemeModeChanged = { applyTheme() },
+            onClearCache = { d.clearCache() },
+            version = d.version,
+        )
+        pageHost?.addView(accountPage, matchParent())
+        pageHost?.addView(settingsPage, matchParent())
+        importPage?.let { pageHost?.addView(it, matchParent()) }
+        dashboardPage?.let { pageHost?.addView(it, matchParent()) }
+
+        bottomBar = buildBottomBar(p)
+        backdrop.addView(bottomBar)
+        setContentView(backdrop)
+        applySystemBars(p)
+    }
+
+    private fun matchParent() = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT)
+
+    /** Floating capsule bottom bar: 账号 / 导入 / 设置. */
+    private fun buildBottomBar(p: CfTheme.Palette): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            tag = TAG_BOTTOM_BAR
+            background = CfTheme.rounded(p.navFill, 28f, this@MainActivity,
+                p.hairline)
+            setPadding(CfTheme.dp(this@MainActivity, 6),
+                CfTheme.dp(this@MainActivity, 6),
+                CfTheme.dp(this@MainActivity, 6),
+                CfTheme.dp(this@MainActivity, 6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                marginStart = CfTheme.dp(this@MainActivity, CfTheme.GUTTER)
+                marginEnd = CfTheme.dp(this@MainActivity, CfTheme.GUTTER)
+                bottomMargin = CfTheme.dp(this@MainActivity, 16)
+            }
+            elevation = CfTheme.dp(this@MainActivity, 6).toFloat()
+        }
+        val items = listOf(
+            Triple(Page.ACCOUNTS, R.drawable.ic_people, "账号"),
+            Triple(Page.IMPORT, R.drawable.ic_download, "导入"),
+            Triple(Page.SETTINGS, R.drawable.ic_settings, "设置"),
+        )
+        items.forEach { (page, iconRes, label) ->
+            val selected = currentPage == page
+            bar.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                tag = "nav-${page.name.lowercase()}"
+                contentDescription = label
+                isClickable = true
+                isFocusable = true
+                if (selected) {
+                    background = CfTheme.rounded(p.primaryContainer, 22f,
+                        this@MainActivity)
+                }
+                foreground = CfWidgets.ripple(this@MainActivity, p, 22f)
+                setPadding(0, CfTheme.dp(this@MainActivity, 7), 0,
+                    CfTheme.dp(this@MainActivity, 7))
+                val fg = if (selected) p.onPrimaryContainer
+                    else p.onSurfaceVariant
+                addView(CfWidgets.icon(this@MainActivity, iconRes, fg, 22))
+                addView(CfTheme.text(this@MainActivity, label, 12f,
+                    semibold = selected,
+                    color = if (selected) p.onSurface
+                        else p.onSurfaceVariant).apply {
+                    setPadding(0, CfTheme.dp(this@MainActivity, 2), 0, 0)
+                })
+                setOnClickListener { show(page) }
+            }, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        return bar
+    }
+
+    private fun refreshBottomBar() {
+        val backdrop = root ?: return
+        bottomBar?.let { backdrop.removeView(it) }
+        bottomBar = buildBottomBar(palette())
+        backdrop.addView(bottomBar)
+        bottomBar?.visibility =
+            if (currentPage == Page.DASHBOARD) View.GONE else View.VISIBLE
+    }
+
+    private fun applySystemBars(p: CfTheme.Palette) {
+        window.statusBarColor = p.gradientTop
+        window.navigationBarColor = p.gradientBottom
+        if (Build.VERSION.SDK_INT >= 30) {
+            val appearance = if (p.dark) 0
+                else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.decorView.windowInsetsController
+                ?.setSystemBarsAppearance(appearance,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                if (p.dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        }
+    }
+
+    /** Theme changed in settings: re-palette the whole shell. Import /
+     *  dashboard pages capture their palette at construction, so they
+     *  are dropped and rebuilt on next show (dashboard is never visible
+     *  while settings is). */
+    private fun applyTheme() {
+        (importPage as? ImportPage)?.clearSecrets()
+        importPage?.let { pageHost?.removeView(it) }
+        importPage = null
+        destroyDashboard()
+        val savedQuery = accountPage?.searchQuery ?: ""
+        buildShell()
+        accountPage?.searchQuery = savedQuery
+        show(currentPage)
+    }
+
+    // ---- navigation ----------------------------------------------------
+
+    fun show(page: Page, accountId: String? = null) {
+        val d = deps ?: return
+        if (page == Page.DASHBOARD) {
+            val id = accountId ?: d.accountGateway.activeAccountId()
+                ?: d.accountGateway.accounts().firstOrNull()?.id
+            if (id != null) openDashboard(id)
+            return
+        }
+        if (currentPage == Page.IMPORT && page != Page.IMPORT) {
+            (importPage as? ImportPage)?.clearSecrets()
+        }
+        // Drop focus on every tab switch so the keyboard cannot stay up
+        // over the next tab (main.dart onDestinationSelected).
+        currentFocus?.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+
+        currentPage = page
+        if (page == Page.IMPORT && importPage == null) {
+            importPage = d.importFactory()
+            pageHost?.addView(importPage, matchParent())
+        }
+        accountPage?.visibility =
+            if (page == Page.ACCOUNTS) View.VISIBLE else View.GONE
+        importPage?.visibility =
+            if (page == Page.IMPORT) View.VISIBLE else View.GONE
+        settingsPage?.visibility =
+            if (page == Page.SETTINGS) View.VISIBLE else View.GONE
+        dashboardPage?.visibility = View.GONE
+        when (page) {
+            Page.ACCOUNTS -> accountPage?.refresh()
+            Page.IMPORT -> (importPage as? ImportPage)?.refresh()
+            Page.SETTINGS -> settingsPage?.refresh()
+            Page.DASHBOARD -> Unit
+        }
+        refreshBottomBar()
+    }
+
+    private fun openDashboard(accountId: String) {
+        val d = deps ?: return
+        if (!d.multiProfileSupported()) {
+            // Fail closed: without MULTI_PROFILE there is no per-account
+            // isolation, so the dashboard must not open in a shared
+            // profile (main.dart _openDashboard, exact copy).
+            val p = palette()
+            CfDialogs.show(this, p, "设备 WebView 不支持账号隔离",
+                CfTheme.text(this,
+                    "当前 Android System WebView 不支持 MULTI_PROFILE，" +
+                        "无法为每个账号提供隔离的登录空间。为避免账号串话，" +
+                        "已阻止打开控制台，也不会导入 Cookie。\n\n" +
+                        "请更新 Android System WebView 后重试；" +
+                        "在此之前仍可使用「导入」页的 API Token 预填。",
+                    14f, color = p.onSurface),
+                listOf(CfDialogs.Action("知道了", primary = true) {
+                    it.dismiss()
+                }))
+            return
+        }
+        if (dashboardOpen) return
+        dashboardOpen = true
+        destroyDashboard()
+        val page = d.dashboardFactory(accountId)
+        dashboardPage = page
+        pageHost?.addView(page, matchParent())
+        accountPage?.visibility = View.GONE
+        importPage?.visibility = View.GONE
+        settingsPage?.visibility = View.GONE
+        page.visibility = View.VISIBLE
+        currentPage = Page.DASHBOARD
+        refreshBottomBar()
+    }
+
+    private fun closeDashboard() {
+        destroyDashboard()
+        dashboardOpen = false
+        show(Page.ACCOUNTS)
+    }
+
+    private fun destroyDashboard() {
+        (dashboardPage as? DashboardPage)?.destroy()
+        dashboardPage?.let { pageHost?.removeView(it) }
+        dashboardPage = null
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (currentPage == Page.DASHBOARD) {
+            val handled = (dashboardPage as? DashboardPage)
+                ?.handleSystemBack() ?: false
+            if (!handled) closeDashboard()
+            return
+        }
+        if (currentPage != Page.ACCOUNTS) {
+            show(Page.ACCOUNTS)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        destroyDashboard()
+        (importPage as? ImportPage)?.clearSecrets()
+        super.onDestroy()
+    }
+
+    // ---- production wiring ---------------------------------------------
+
+    private fun buildProductionDependencies(): Dependencies {
+        val kv = EncryptedFileKvStore(applicationContext)
+        val accountStore = PersistentAccountStore(kv)
+        val settingsStore = SettingsStore(kv)
+        accountStore.load()
+        settingsStore.load()
+        // Cold-start sweep of queued profile deletes, before any profile
+        // loads (ProfileWebView contract).
+        ProfileWebView.processPendingDeletes(applicationContext)
+
+        val accountGateway = object : AccountGateway {
+            override fun accounts(): List<AccountUi> =
+                accountStore.accounts.map { it.toUi() }
+            override fun byId(id: String): AccountUi? =
+                accountStore.byId(id)?.toUi()
+            override fun activeAccountId(): String? =
+                accountStore.activeAccountId
+            override fun add(name: String, colorValue: Int,
+                             emailHint: String?,
+                             cfAccountId: String?): AccountUi =
+                accountStore.add(name, colorValue, emailHint, cfAccountId)
+                    .toUi()
+            override fun update(account: AccountUi) {
+                val base = accountStore.byId(account.id) ?: return
+                accountStore.update(base.copy(
+                    label = account.name,
+                    email = account.emailHint,
+                    cloudflareAccountId = account.cfAccountId,
+                    colorValue = account.colorValue,
+                ))
+            }
+            override fun delete(id: String) = accountStore.remove(id)
+            override fun reorder(orderedIds: List<String>) =
+                accountStore.reorder(orderedIds)
+            override fun setActive(id: String?) = accountStore.setActive(id)
+            override fun search(query: String): List<AccountUi> =
+                accountStore.search(query).map { it.toUi() }
+        }
+
+        val settingsGateway = object : SettingsGateway {
+            override fun settings(): SettingsUi =
+                settingsStore.settings.let {
+                    SettingsUi(it.dashboardUrl, it.userAgentOverride,
+                        it.themeModeIndex)
+                }
+            override fun update(settings: SettingsUi) {
+                settingsStore.update(CfSettings(
+                    dashboardUrl = settings.dashboardUrl,
+                    userAgentOverride = settings.userAgentOverride,
+                    themeModeIndex = settings.themeModeIndex,
+                ))
+            }
+        }
+
+        val dashboardStore = object : DashboardAccountStore {
+            override fun accounts(): List<Account> = accountStore.accounts
+            override fun byId(id: String): Account? = accountStore.byId(id)
+            override fun activeAccountId(): String? =
+                accountStore.activeAccountId
+            override fun setActive(id: String?) = accountStore.setActive(id)
+            override fun setLoginState(id: String, state: LoginState) {
+                // Core guard: probe UNKNOWN never downgrades a verified
+                // or pending login (native_bridge.dart parity).
+                accountStore.setLoginState(id, state.toUiState())
+            }
+        }
+
+        val importStore = object : ImportAccountStore {
+            override fun accounts(): List<ImportAccountRef> =
+                accountStore.accounts.map {
+                    ImportAccountRef(it.id, it.label, it.loginState.label)
+                }
+            override fun activeAccountId(): String? =
+                accountStore.activeAccountId
+            override fun applyTokenPrefill(accountId: String,
+                                           email: String?,
+                                           cloudflareAccountId: String?) =
+                accountStore.applyTokenPrefill(accountId, email,
+                    cloudflareAccountId)
+            override fun markLoginPending(accountId: String,
+                                          credentialKind: String) =
+                accountStore.markLoginPending(accountId,
+                    CredentialKind.fromWireName(credentialKind))
+            override fun metadataAccounts(): List<MetadataAccount> =
+                accountStore.coreAccounts.map { a ->
+                    MetadataAccount(
+                        id = a.id, label = a.label, email = a.email,
+                        cloudflareAccountId = a.cloudflareAccountId,
+                        tags = a.tags,
+                        credentialKind = a.credentialKind.wireName,
+                        colorValue = a.colorValue?.let {
+                            it.toLong() and 0xFFFFFFFFL
+                        },
+                        loginState = a.loginState.wireName,
+                        sortOrder = a.sortOrder,
+                        createdAt = IsoTime.formatUtc(a.createdAtMillis),
+                        updatedAt = IsoTime.formatUtc(a.updatedAtMillis),
+                        lastVerifiedAt = a.lastVerifiedAtMillis?.let {
+                            IsoTime.formatUtc(it)
+                        },
+                    )
+                }
+            override fun replaceAllFromImport(
+                accounts: List<MetadataAccount>) {
+                accountStore.replaceAllFromImport(accounts.map { m ->
+                    Account(
+                        id = m.id, label = m.label, email = m.email,
+                        cloudflareAccountId = m.cloudflareAccountId,
+                        tags = m.tags,
+                        credentialKind =
+                            CredentialKind.fromWireName(m.credentialKind),
+                        colorValue = m.colorValue?.toInt(),
+                        loginState = LoginState.fromWireName(m.loginState),
+                        sortOrder = m.sortOrder,
+                        createdAtMillis =
+                            IsoTime.parseToMillis(m.createdAt) ?: 0L,
+                        updatedAtMillis =
+                            IsoTime.parseToMillis(m.updatedAt) ?: 0L,
+                        lastVerifiedAtMillis =
+                            m.lastVerifiedAt?.let { IsoTime.parseToMillis(it) },
+                    )
+                })
+            }
+        }
+
+        val profileSink = object : ProfileCookieSink {
+            override fun multiProfileSupported(): Boolean =
+                ProfileWebView.isMultiProfileSupported()
+            override fun importCookies(accountId: String,
+                                       cookies: List<CookieEntry>) {
+                val written = ProfileWebView.importCookies(
+                    applicationContext, accountId,
+                    cookies.map {
+                        ImportCookie(it.name, it.value, it.domain, it.path,
+                            it.httpOnly, it.expiresAtMs)
+                    })
+                if (written == 0) {
+                    // Nothing matched *.cloudflare.com: surface failure,
+                    // never claim success (NO_COOKIES_IMPORTED parity).
+                    throw IllegalStateException(
+                        "没有 Cookie 写入隔离空间（域名不匹配），导入未生效。")
+                }
+            }
+            override fun deleteProfile(accountId: String) {
+                check(ProfileWebView.deleteProfile(applicationContext,
+                    accountId)) { "profile delete failed" }
+            }
+        }
+
+        val passphraseCrypto = object : PassphraseCrypto {
+            override fun encrypt(plaintext: String,
+                                 passphrase: String): String =
+                PassphraseEnvelope.encrypt(plaintext, passphrase)
+            override fun decrypt(envelope: String,
+                                 passphrase: String): String =
+                PassphraseEnvelope.decrypt(envelope, passphrase)
+        }
+
+        return Dependencies(
+            accountGateway = accountGateway,
+            settingsGateway = settingsGateway,
+            multiProfileSupported = {
+                ProfileWebView.isMultiProfileSupported()
+            },
+            deleteProfile = { accountId ->
+                check(ProfileWebView.deleteProfile(applicationContext,
+                    accountId)) { "profile delete failed" }
+            },
+            clearCache = {
+                ProfileWebView.clearCache(applicationContext,
+                    accountStore.accounts.map { it.id })
+            },
+            dashboardFactory = { accountId ->
+                val settings = settingsStore.settings
+                DashboardPage(
+                    activity = this,
+                    accountStore = dashboardStore,
+                    onBack = { closeDashboard() },
+                    onSwitchAccount = { accountPage?.refresh() },
+                    initialAccountId = accountId,
+                    dashboardUrl = settings.dashboardUrl,
+                    userAgentOverride = settings.userAgentOverride,
+                    dark = isDark(),
+                    onLoginStateChanged = { _, _ -> accountPage?.refresh() },
+                )
+            },
+            importFactory = {
+                ImportPage(
+                    activity = this,
+                    accountStore = importStore,
+                    onDone = {
+                        accountPage?.refresh()
+                        show(Page.ACCOUNTS)
+                    },
+                    onOpenLogin = { accountId -> openDashboard(accountId) },
+                    profileSink = profileSink,
+                    passphraseCrypto = passphraseCrypto,
+                )
+            },
+            version = try {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0).versionName
+                    ?: "0.2.0"
+            } catch (e: Exception) {
+                "0.2.0"
+            },
+        )
+    }
+
+    private fun Account.toUi(): AccountUi = AccountUi(
+        id = id,
+        name = label,
+        colorValue = displayColorValue,
+        loginState = loginState,
+        sortOrder = sortOrder,
+        emailHint = email,
+        cfAccountId = cloudflareAccountId,
+    )
+
+    companion object {
+        const val TAG_BOTTOM_BAR = "bottom-bar"
+
+        /** Test seam (Robolectric): replaces production wiring. */
+        @Volatile
+        var dependenciesOverride: ((MainActivity) -> Dependencies)? = null
+    }
+}

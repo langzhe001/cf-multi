@@ -1,36 +1,5 @@
-# Dart / Flutter tool state
-.dart_tool/
-.packages
+.gradle/
 build/
-pubspec.lock.orig
-
-# Android / Gradle (wrapper jar + scripts are generated in CI from the
-# pinned Gradle version; only gradle-wrapper.properties is committed,
-# same convention as the sibling project)
-android/.gradle/
-android/.kotlin/
-android/captures/
-android/gradlew
-android/gradlew.bat
-android/gradle/wrapper/gradle-wrapper.jar
-android/local.properties
-android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
-android/.cxx/
-*.iml
-.idea/
-
-# Signing material never enters git. Release signing is the owner's step
-# (see README.md); no keystore is generated or shipped by this project.
-key.properties
-**/*.keystore
-**/*.jks
-**/*.p12
-**/*.pem
-
-# Build outputs
+app/build/
+local.properties
 *.apk
-*.aab
-
-# Local scratch
-*.log
-.DS_Store

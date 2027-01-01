@@ -1,0 +1,189 @@
+package io.github.cfmulti.cf_multi.ui
+
+import android.view.View
+import android.widget.TextView
+import io.github.cfmulti.cf_multi.MainActivity
+import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+
+/** Real MainActivity pumped with injected fakes (Keystore/WebView
+ *  profiles are unavailable under Robolectric; production wiring is the
+ *  same shell over the real shards). Not run locally; CI runs it. */
+@RunWith(RobolectricTestRunner::class)
+class UiMainActivityTest {
+
+    private lateinit var accounts: FakeAccountGateway
+    private lateinit var settings: FakeSettingsGateway
+    private var multiProfile = true
+    private var dashboardCreates = 0
+    private var importCreates = 0
+    private val deletedProfiles = mutableListOf<String>()
+
+    @Before
+    fun setUp() {
+        accounts = FakeAccountGateway()
+        settings = FakeSettingsGateway()
+        multiProfile = true
+        dashboardCreates = 0
+        importCreates = 0
+        deletedProfiles.clear()
+        MainActivity.dependenciesOverride = { activity ->
+            MainActivity.Dependencies(
+                accountGateway = accounts,
+                settingsGateway = settings,
+                multiProfileSupported = { multiProfile },
+                deleteProfile = { deletedProfiles.add(it) },
+                clearCache = {},
+                dashboardFactory = { accountId ->
+                    dashboardCreates++
+                    TextView(activity).apply {
+                        text = "控制台 $accountId"
+                        tag = "fake-dashboard"
+                    }
+                },
+                importFactory = {
+                    importCreates++
+                    TextView(activity).apply {
+                        text = "导入页"
+                        tag = "fake-import"
+                    }
+                },
+                version = "0.2.0",
+            )
+        }
+    }
+
+    @After
+    fun tearDown() {
+        MainActivity.dependenciesOverride = null
+    }
+
+    private fun launch(): MainActivity {
+        val activity = Robolectric.buildActivity(MainActivity::class.java)
+            .setup().get()
+        UiTestSupport.layout(activity.window.decorView)
+        return activity
+    }
+
+    private fun decor(activity: MainActivity): View =
+        activity.window.decorView
+
+    @Test
+    fun bottomBarSwitchesTabsAndKeepsPagesAlive() {
+        accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        assertNotNull(UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR))
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+        assertNull(UiTestSupport.findByTag(root, "fake-import"))
+
+        UiTestSupport.findByTag(root, "nav-import")?.performClick()
+        UiTestSupport.layout(root)
+        val import = UiTestSupport.findByTag(root, "fake-import")
+        assertNotNull(import)
+        assertEquals(View.VISIBLE, import!!.visibility)
+        assertEquals(1, importCreates)
+
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        UiTestSupport.layout(root)
+        assertNotNull(UiTestSupport.findText(root, "控制台地址"))
+        assertEquals(View.GONE, import.visibility)
+
+        UiTestSupport.findByTag(root, "nav-accounts")?.performClick()
+        UiTestSupport.layout(root)
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+        // Import page was kept alive, not recreated.
+        UiTestSupport.findByTag(root, "nav-import")?.performClick()
+        assertEquals(1, importCreates)
+    }
+
+    @Test
+    fun openAccountShowsDashboardHidesBarBackReturns() {
+        val a = accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        assertTrue(UiTestSupport.clickText(root, "主账号"))
+        UiTestSupport.layout(root)
+        val dashboard = UiTestSupport.findByTag(root, "fake-dashboard")
+        assertNotNull(dashboard)
+        assertEquals(View.VISIBLE, dashboard!!.visibility)
+        assertEquals(a.id, accounts.activeAccountId())
+        assertEquals(View.GONE,
+            UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
+                ?.visibility)
+
+        @Suppress("DEPRECATION")
+        activity.onBackPressed()
+        UiTestSupport.layout(root)
+        assertNull(UiTestSupport.findByTag(root, "fake-dashboard"))
+        assertEquals(View.VISIBLE,
+            UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
+                ?.visibility)
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+    }
+
+    @Test
+    fun unsupportedMultiProfileBlocksDashboardFailClosed() {
+        accounts.seed("主账号")
+        multiProfile = false
+        val activity = launch()
+        val root = decor(activity)
+        assertTrue(UiTestSupport.clickText(root, "主账号"))
+        assertEquals(0, dashboardCreates)
+        val dialog = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(dialog, "设备 WebView 不支持账号隔离"))
+        assertNotNull(UiTestSupport.findTextContaining(dialog, "已阻止打开控制台"))
+        assertTrue(UiTestSupport.clickText(dialog, "知道了"))
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+    }
+
+    @Test
+    fun themeChangeRebuildsShellOnSettingsPage() {
+        accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        UiTestSupport.layout(root)
+        UiTestSupport.findByTag(root, "segment-2")?.performClick()
+        UiTestSupport.layout(decor(activity))
+        assertEquals(2, settings.settings().themeModeIndex)
+        // Still on settings after the re-palette rebuild.
+        assertNotNull(UiTestSupport.findText(decor(activity), "控制台地址"))
+        UiTestSupport.findByTag(decor(activity), "nav-accounts")
+            ?.performClick()
+        UiTestSupport.layout(decor(activity))
+        assertNotNull(UiTestSupport.findText(decor(activity), "主账号"))
+    }
+
+    @Test
+    fun fatalStartupPageAndRetry() {
+        MainActivity.dependenciesOverride = {
+            throw CryptoUnavailableException(
+                "原生加密（Android Keystore）不可用，无法安全读取/保存账号数据。" +
+                    "已停止启动，不会用明文或内存模式假装保存。")
+        }
+        val activity = launch()
+        var root = decor(activity)
+        assertNotNull(UiTestSupport.findText(root, "无法安全启动"))
+        assertNotNull(UiTestSupport.findTextContaining(root, "不会用明文或内存模式假装保存"))
+        assertNull(UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR))
+
+        // Retry with working wiring (setUp's override shape).
+        setUp()
+        accounts.seed("主账号")
+        assertTrue(UiTestSupport.clickText(root, "重试"))
+        root = decor(activity)
+        UiTestSupport.layout(root)
+        assertNotNull(UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR))
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+    }
+}

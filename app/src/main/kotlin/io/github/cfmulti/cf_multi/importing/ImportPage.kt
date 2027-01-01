@@ -1,0 +1,870 @@
+package io.github.cfmulti.cf_multi.importing
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.Executors
+
+/**
+ * Import page view: WebView 登录 / API Token·Global Key 预填 /
+ * Cookie 导入 / 元数据导入导出（加密口令）. Pure Kotlin Views port of
+ * Flutter lib/pages/import_page.dart; user-visible copy is copied exactly
+ * (additions, from docs/import-research.md: the Google/passkey WebView
+ * warning and the Global API Key route + full-access warning).
+ *
+ * Constructor contract for the coordinator / MainActivity:
+ * ```
+ * ImportPage(
+ *     activity: Activity,
+ *     accountStore: ImportAccountStore,   // adapter over core.AccountStore
+ *     onDone: () -> Unit,                 // after a successful import route
+ *     onOpenLogin: (accountId: String) -> Unit, // open dashboard login flow
+ *     profileSink: ProfileCookieSink? = null,   // web.ProfileWebView adapter
+ *     passphraseCrypto: PassphraseCrypto? = null, // core.PassphraseEnvelope
+ * )
+ * ```
+ * Without a sink/crypto the affected route explains it is not wired yet
+ * instead of pretending to succeed (source behavior). Secrets typed here
+ * are never stored beyond the text fields and are cleared on submit and
+ * on detach. Call [refresh] when the account list may have changed and
+ * [clearSecrets] when the page is hidden (source isActive=false rule).
+ */
+class ImportPage(
+    private val activity: Activity,
+    private val accountStore: ImportAccountStore,
+    private val onDone: () -> Unit,
+    private val onOpenLogin: (accountId: String) -> Unit,
+    private val profileSink: ProfileCookieSink? = null,
+    private val passphraseCrypto: PassphraseCrypto? = null,
+    httpGet: TokenHttpGet = CloudflareApiHttpClient,
+) : ScrollView(activity) {
+
+    private val handlers: ImportHandlers? =
+        if (profileSink != null && passphraseCrypto != null) {
+            ImportHandlers(accountStore, profileSink, passphraseCrypto, httpGet)
+        } else null
+
+    private val dark: Boolean =
+        (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    // Mist-blue tokens (lib/theme.dart CfTokens), self-contained so this
+    // shard does not guess shard B's helper signatures.
+    private val ink = if (dark) 0xFFE8EAF2.toInt() else 0xFF1E232E.toInt()
+    private val inkMuted = if (dark) 0xFFB9BECB.toInt() else 0xFF4F5562.toInt()
+    private val cardBg = if (dark) 0xFF1D212B.toInt() else 0xFFFBFCFF.toInt()
+    private val fieldBg = if (dark) 0xFF262B38.toInt() else 0xFFF0F4FD.toInt()
+    private val accent = 0xFF4B67B4.toInt()
+
+    private var selectedAccountId: String? = null
+    private var fallbackNoticeShown = false
+    private var openRoute = 0
+    private var busy = false
+    private var cookieFormat = CookieFormat.AUTO
+    private var detectedFormat: CookieFormat? = null
+    private var credentialKind = ApiCredentialKind.API_TOKEN
+    private var showToken = false
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var detectRunnable: Runnable? = null
+
+    private lateinit var root: LinearLayout
+    private var tokenField: EditText? = null
+    private var globalEmailField: EditText? = null
+    private var cookieField: EditText? = null
+    private var exportPassField: EditText? = null
+    private var importPassField: EditText? = null
+    private var metadataField: EditText? = null
+    private var detectedLabel: TextView? = null
+
+    init {
+        isFillViewport = true
+        setBackgroundColor(if (dark) 0xFF14171F.toInt() else 0xFFF0F4FD.toInt())
+        rebuild()
+    }
+
+    override fun onDetachedFromWindow() {
+        clearSecrets()
+        super.onDetachedFromWindow()
+    }
+
+    /** Re-read the account list and re-render (call when shown again). */
+    fun refresh() {
+        rebuild()
+    }
+
+    /** Leaving the tab clears secret inputs (source isActive rule). */
+    fun clearSecrets() {
+        tokenField?.setText("")
+        globalEmailField?.setText("")
+        cookieField?.setText("")
+        exportPassField?.setText("")
+        importPassField?.setText("")
+        showToken = false
+        detectedFormat = null
+    }
+
+    // --- account selection ---------------------------------------------------
+
+    private fun selectedAccount(accounts: List<ImportAccountRef>): ImportAccountRef? {
+        if (accounts.isEmpty()) return null
+        accounts.firstOrNull { it.id == selectedAccountId }?.let { return it }
+        val activeId = accountStore.activeAccountId()
+        accounts.firstOrNull { it.id == activeId }?.let { return it }
+        return accounts.first()
+    }
+
+    // --- rendering -------------------------------------------------------------
+
+    private fun rebuild() {
+        // Preserve in-progress secret input across expand/collapse renders.
+        val saved = mapOf(
+            "token" to (tokenField?.text?.toString() ?: ""),
+            "email" to (globalEmailField?.text?.toString() ?: ""),
+            "cookie" to (cookieField?.text?.toString() ?: ""),
+            "exportPass" to (exportPassField?.text?.toString() ?: ""),
+            "importPass" to (importPassField?.text?.toString() ?: ""),
+            "metadata" to (metadataField?.text?.toString() ?: ""),
+        )
+        removeAllViews()
+        root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(32))
+        }
+        addView(root, LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val accounts = accountStore.accounts()
+        val selected = selectedAccount(accounts)
+        // If the previously selected account was deleted, selection falls
+        // back with a notice — importing into the wrong account's
+        // isolated space must not happen quietly.
+        if (selectedAccountId != null &&
+            accounts.none { it.id == selectedAccountId } &&
+            selected != null && !fallbackNoticeShown
+        ) {
+            fallbackNoticeShown = true
+            val fallbackName = selected.name
+            mainHandler.post {
+                selectedAccountId = null
+                notice("原目标账号已被删除，已切换为「$fallbackName」，请确认后再导入")
+            }
+        }
+
+        root.addView(pageTitle("导入"))
+        root.addView(sectionHeader("目标账号", "下面的登录方式都会写入所选账号的隔离空间。"))
+        root.addView(accountPickerCard(accounts, selected))
+        root.addView(sectionHeader("登录方式", null))
+        root.addView(webLoginCard(selected))
+        root.addView(tokenCard(selected, saved))
+        root.addView(cookieCard(selected, saved))
+        root.addView(metadataCard(saved))
+    }
+
+    private fun accountPickerCard(
+        accounts: List<ImportAccountRef>,
+        selected: ImportAccountRef?,
+    ): View {
+        val card = card()
+        if (accounts.isEmpty() || selected == null) {
+            card.setPadding(dp(16), dp(14), dp(16), dp(14))
+            card.addView(titleText("还没有账号"))
+            card.addView(bodyText("先在「账号」页添加一个账号，再回来导入。"))
+        } else {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                isClickable = true
+                setOnClickListener {
+                    val names = accounts.map {
+                        "${it.name}（${it.loginStateLabel}）"
+                    }.toTypedArray()
+                    AlertDialog.Builder(activity)
+                        .setTitle("目标账号")
+                        .setItems(names) { _, which ->
+                            selectedAccountId = accounts[which].id
+                            fallbackNoticeShown = false
+                            rebuild()
+                        }
+                        .show()
+                }
+            }
+            row.addView(avatarDisc(selected.name))
+            row.addView(TextView(activity).apply {
+                text = selected.name
+                textSize = 16f
+                setTextColor(ink)
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    leftMargin = dp(10)
+                }
+            })
+            row.addView(chip(selected.loginStateLabel))
+            row.addView(TextView(activity).apply {
+                text = "▾"
+                setTextColor(inkMuted)
+                setPadding(dp(8), 0, 0, 0)
+            })
+            card.addView(row)
+        }
+        return gutterWrap(card)
+    }
+
+    private fun webLoginCard(selected: ImportAccountRef?): View =
+        routeCard(0, "WebView 登录", "在隔离的内置浏览器里登录 Cloudflare 控制台") { body ->
+            body.addView(bodyText(
+                "推荐方式。登录状态只保存在该账号自己的空间里，与其他账号互不影响；遇到验证时按页面提示完成即可。",
+            ))
+            body.addView(bodyText(
+                "注意：Google 登录在内置浏览器中会被 Google 拦截（disallowed_useragent），" +
+                    "passkey / 安全密钥二次验证在内置浏览器中也无法完成；这类账号请改用 Cookie 导入，" +
+                    "或先为账号设置密码再用邮箱密码登录。",
+            ))
+            body.addView(spacer(12))
+            body.addView(primaryButton("打开控制台登录", selected != null && !busy) {
+                val account = selected ?: return@primaryButton
+                try {
+                    onOpenLogin(account.id)
+                } catch (error: Exception) {
+                    notice("打开失败：$error")
+                }
+            })
+        }
+
+    private fun tokenCard(
+        selected: ImportAccountRef?,
+        saved: Map<String, String>,
+    ): View = routeCard(
+        1, "API Token 预填",
+        "验证 Token 并预填邮箱 / Account ID，不保存 Token、不等于登录",
+    ) { body ->
+        body.addView(segmented(
+            listOf("API Token", "Global API Key"),
+            if (credentialKind == ApiCredentialKind.API_TOKEN) 0 else 1,
+        ) { index ->
+            credentialKind = if (index == 0) {
+                ApiCredentialKind.API_TOKEN
+            } else ApiCredentialKind.GLOBAL_KEY
+            showToken = false
+            rebuild()
+        })
+        body.addView(spacer(12))
+        if (credentialKind == ApiCredentialKind.GLOBAL_KEY) {
+            globalEmailField = field(
+                label = "账号邮箱",
+                hint = "Global API Key 对应的 Cloudflare 账号邮箱",
+                secret = false,
+                initial = saved["email"] ?: "",
+            )
+            body.addView(globalEmailField)
+            body.addView(spacer(8))
+        }
+        tokenField = field(
+            label = if (credentialKind == ApiCredentialKind.API_TOKEN) {
+                "API Token"
+            } else "Global API Key",
+            hint = if (credentialKind == ApiCredentialKind.API_TOKEN) {
+                "粘贴 Token，不要带 Bearer 前缀"
+            } else "粘贴 Global API Key，不要带任何前缀",
+            secret = !showToken,
+            initial = saved["token"] ?: "",
+        )
+        body.addView(tokenField)
+        body.addView(textButton(if (showToken) "隐藏" else "显示") {
+            showToken = !showToken
+            rebuild()
+        })
+        body.addView(bodyText(
+            if (credentialKind == ApiCredentialKind.API_TOKEN) {
+                "Token 只在内存中用于本次验证，验证后立即清除，不落盘、不等于 Dashboard 登录；" +
+                    "登录仍需 WebView 登录或 Cookie 导入。请使用权限最小的 Token。"
+            } else {
+                "Global API Key 拥有账号全部权限且无法限权，风险远高于 API Token；" +
+                    "能用权限最小的 API Token 就不要用它。它同样只在内存中用于本次验证，验证后立即清除，" +
+                    "不落盘、不等于 Dashboard 登录；登录仍需 WebView 登录或 Cookie 导入。"
+            },
+        ))
+        body.addView(spacer(12))
+        body.addView(primaryButton("验证并预填", selected != null && !busy) {
+            if (selected != null) submitToken(selected)
+        })
+    }
+
+    private fun cookieCard(
+        selected: ImportAccountRef?,
+        saved: Map<String, String>,
+    ): View = routeCard(
+        2, "Cookie 导入", "粘贴 JSON / Netscape / Header 格式的 Cookie",
+    ) { body ->
+        body.addView(segmented(
+            CookieFormat.entries.map { it.label },
+            CookieFormat.entries.indexOf(cookieFormat),
+        ) { index ->
+            cookieFormat = CookieFormat.entries[index]
+            rebuild()
+        })
+        body.addView(spacer(12))
+        cookieField = field(
+            label = "Cookie 内容",
+            hint = "JSON 数组、Netscape 导出文本，或 name=value; ...",
+            secret = false,
+            initial = saved["cookie"] ?: "",
+            minLines = 4,
+            maxLines = 8,
+            monospace = true,
+        )
+        cookieField?.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                // Debounce: detection parses the whole paste; per-keystroke
+                // on a large export janks.
+                detectRunnable?.let { mainHandler.removeCallbacks(it) }
+                val value = s?.toString() ?: ""
+                if (value.trim().isEmpty()) {
+                    detectedFormat = null
+                    return
+                }
+                val runnable = Runnable {
+                    // Update only the label: rebuilding would drop focus
+                    // and cursor position mid-paste.
+                    detectedFormat = detectCookieFormat(value)
+                    detectedLabel?.text = detectedFormat?.let { "识别为：${it.label}" }
+                        ?: "支持浏览器扩展导出的三种常见格式。"
+                }
+                detectRunnable = runnable
+                mainHandler.postDelayed(runnable, 300)
+            }
+        })
+        body.addView(cookieField)
+        body.addView(spacer(8))
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        detectedLabel = TextView(activity).apply {
+            text = detectedFormat?.let { "识别为：${it.label}" }
+                ?: "支持浏览器扩展导出的三种常见格式。"
+            textSize = 13f
+            setTextColor(inkMuted)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        row.addView(detectedLabel)
+        row.addView(textButton("从剪贴板粘贴") { pasteCookies() })
+        body.addView(row)
+        body.addView(spacer(4))
+        body.addView(primaryButton("导入 Cookie", selected != null && !busy) {
+            if (selected != null) submitCookies(selected)
+        })
+    }
+
+    private fun metadataCard(saved: Map<String, String>): View = routeCard(
+        3, "元数据导入 / 导出", "账号清单加密备份，口令保护，不含登录凭据",
+    ) { body ->
+        body.addView(bodyText(
+            "导出内容只有账号名称、颜色、邮箱提示与 Account ID，不包含 Cookie、Token 或密码。文件用你设置的口令加密。",
+        ))
+        body.addView(spacer(12))
+        exportPassField = field(
+            label = "导出口令",
+            hint = "至少 12 位，请自行妥善保管",
+            secret = true,
+            initial = saved["exportPass"] ?: "",
+        )
+        body.addView(exportPassField)
+        body.addView(spacer(12))
+        body.addView(outlineButton("加密导出并复制", !busy) { exportMetadata() })
+        body.addView(spacer(20))
+        metadataField = field(
+            label = "待导入的元数据",
+            hint = "粘贴之前导出的加密文本",
+            secret = false,
+            initial = saved["metadata"] ?: "",
+            minLines = 3,
+            maxLines = 6,
+            monospace = true,
+        )
+        body.addView(metadataField)
+        body.addView(spacer(12))
+        importPassField = field(
+            label = "导入口令",
+            hint = "导出时设置的口令",
+            secret = true,
+            initial = saved["importPass"] ?: "",
+        )
+        body.addView(importPassField)
+        body.addView(spacer(12))
+        body.addView(primaryButton("解密并导入", !busy) { importMetadata() })
+    }
+
+    // --- actions -----------------------------------------------------------------
+
+    private fun notice(message: String) {
+        // Account names / error text are interpolated; cap the length.
+        val text = if (message.length > 140) message.substring(0, 140) + "…" else message
+        Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
+    }
+
+    private fun runAsync(action: () -> String?, after: () -> Unit = {}) {
+        if (busy) return
+        busy = true
+        rebuild()
+        executor.execute {
+            var message: String? = null
+            var failure: Exception? = null
+            try {
+                message = action()
+            } catch (e: Exception) {
+                failure = e
+            }
+            mainHandler.post {
+                busy = false
+                after()
+                rebuild()
+                when {
+                    failure != null -> notice("操作失败：${failure.message ?: failure}")
+                    message != null -> notice(message)
+                }
+            }
+        }
+    }
+
+    private fun submitToken(account: ImportAccountRef) {
+        val token = tokenField?.text?.toString()?.trim() ?: ""
+        if (token.isEmpty()) {
+            notice(
+                if (credentialKind == ApiCredentialKind.API_TOKEN) {
+                    "请先粘贴 API Token"
+                } else "请先粘贴 Global API Key",
+            )
+            return
+        }
+        val email = globalEmailField?.text?.toString()?.trim() ?: ""
+        if (credentialKind == ApiCredentialKind.GLOBAL_KEY && email.isEmpty()) {
+            notice("请先填写账号邮箱")
+            return
+        }
+        val h = handlers
+        if (h == null) {
+            notice("Token 验证尚未接入，未执行")
+            tokenField?.setText("")
+            return
+        }
+        val kind = credentialKind
+        runAsync(
+            action = {
+                if (kind == ApiCredentialKind.API_TOKEN) {
+                    h.applyToken(account.id, token)
+                } else {
+                    h.applyGlobalKey(account.id, email, token)
+                }
+                "已为「${account.name}」验证并预填（未保存 Token，未登录）"
+            },
+            after = {
+                // Only clear what was submitted; never eat newer input.
+                if (tokenField?.text?.toString()?.trim() == token) {
+                    tokenField?.setText("")
+                }
+                showToken = false
+                onDone()
+            },
+        )
+    }
+
+    private fun pasteCookies() {
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE)
+            as ClipboardManager
+        val text = clipboard.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(activity)?.toString() ?: ""
+        if (text.isEmpty()) {
+            notice("剪贴板里没有文本")
+            return
+        }
+        cookieField?.setText(text)
+        detectedFormat = detectCookieFormat(text)
+        rebuild()
+    }
+
+    private fun submitCookies(account: ImportAccountRef) {
+        val raw = cookieField?.text?.toString()?.trim() ?: ""
+        if (raw.isEmpty()) {
+            notice("请先粘贴 Cookie 内容")
+            return
+        }
+        val format = if (cookieFormat == CookieFormat.AUTO) {
+            detectCookieFormat(raw)
+        } else cookieFormat
+        if (format == CookieFormat.AUTO) {
+            notice("无法识别 Cookie 格式，请手动选择格式后重试")
+            return
+        }
+        val h = handlers
+        if (h == null) {
+            notice("Cookie 注入尚未接入原生层，未导入")
+            return
+        }
+        runAsync(
+            action = {
+                h.applyCookies(account.id, raw, format)
+                "已为「${account.name}」导入 Cookie（${format.label}）"
+            },
+            after = {
+                if (cookieField?.text?.toString()?.trim() == raw) {
+                    cookieField?.setText("")
+                    detectedFormat = null
+                }
+                onDone()
+            },
+        )
+    }
+
+    private fun exportMetadata() {
+        val passphrase = exportPassField?.text?.toString() ?: ""
+        if (passphrase.length < 12 || passphrase.trim().isEmpty()) {
+            notice("导出口令至少 12 位")
+            return
+        }
+        val h = handlers
+        if (h == null) {
+            notice("元数据导出尚未接入持久化层")
+            exportPassField?.setText("")
+            return
+        }
+        runAsync(
+            action = {
+                val payload = h.exportMetadataEncrypted(passphrase)
+                if (payload.isEmpty()) {
+                    "导出失败：没有生成内容"
+                } else {
+                    mainHandler.post {
+                        val clipboard = activity.getSystemService(
+                            Context.CLIPBOARD_SERVICE,
+                        ) as ClipboardManager
+                        clipboard.setPrimaryClip(
+                            ClipData.newPlainText("cf-multi metadata", payload),
+                        )
+                    }
+                    "加密元数据已复制到剪贴板"
+                }
+            },
+            after = { exportPassField?.setText("") },
+        )
+    }
+
+    private fun importMetadata() {
+        val payload = metadataField?.text?.toString()?.trim() ?: ""
+        val passphrase = importPassField?.text?.toString() ?: ""
+        if (payload.isEmpty()) {
+            notice("请先粘贴待导入的元数据")
+            return
+        }
+        if (passphrase.isEmpty()) {
+            notice("请输入导入口令")
+            return
+        }
+        val h = handlers
+        if (h == null) {
+            notice("元数据导入尚未接入持久化层")
+            importPassField?.setText("")
+            return
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("导入将替换全部账号")
+            .setMessage(
+                "导入是整表替换：现有账号清单会被导入内容取代，" +
+                    "不在导入清单里的账号，其隔离浏览器空间（含 Cookie）会被删除。" +
+                    "同 ID 账号保留原有登录空间。确定继续吗？",
+            )
+            .setNegativeButton("取消") { _, _ ->
+                // Cancelled: passphrase does not linger; payload stays.
+                importPassField?.setText("")
+            }
+            .setPositiveButton("确定导入") { _, _ ->
+                runAsync(
+                    action = {
+                        h.importMetadataEncrypted(payload, passphrase)
+                        "元数据导入完成"
+                    },
+                    after = {
+                        metadataField?.setText("")
+                        importPassField?.setText("")
+                        selectedAccountId = null
+                        onDone()
+                    },
+                )
+            }
+            .show()
+    }
+
+    // --- small view helpers -------------------------------------------------------
+
+    private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
+
+    private fun pageTitle(text: String): View = TextView(activity).apply {
+        this.text = text
+        textSize = 22f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setTextColor(ink)
+        setPadding(dp(16), dp(16), dp(16), 0)
+    }
+
+    private fun sectionHeader(title: String, subtitle: String?): View =
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(24), dp(16), dp(8))
+            addView(TextView(activity).apply {
+                text = title
+                textSize = 13f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(inkMuted)
+            })
+            if (subtitle != null) {
+                addView(TextView(activity).apply {
+                    text = subtitle
+                    textSize = 13f
+                    setTextColor(inkMuted)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+        }
+
+    private fun card(): LinearLayout = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(cardBg)
+        }
+    }
+
+    private fun gutterWrap(view: View): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), 0, dp(16), dp(10))
+        addView(view, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+    }
+
+    private fun routeCard(
+        index: Int,
+        title: String,
+        subtitle: String,
+        body: (LinearLayout) -> Unit,
+    ): View {
+        val open = openRoute == index
+        val card = card()
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            isClickable = true
+            setOnClickListener {
+                clearFocus()
+                if (open || index != 1) showToken = false
+                openRoute = if (open) -1 else index
+                rebuild()
+            }
+        }
+        val texts = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        texts.addView(titleText(title))
+        texts.addView(TextView(activity).apply {
+            text = subtitle
+            textSize = 13f
+            setTextColor(inkMuted)
+        })
+        header.addView(texts)
+        header.addView(TextView(activity).apply {
+            text = if (open) "▴" else "▾"
+            setTextColor(inkMuted)
+        })
+        card.addView(header)
+        if (open) {
+            val bodyLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, dp(16), dp(16))
+            }
+            body(bodyLayout)
+            card.addView(bodyLayout)
+        }
+        return gutterWrap(card)
+    }
+
+    private fun titleText(text: String): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 16f
+        setTextColor(ink)
+    }
+
+    private fun bodyText(text: String): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(inkMuted)
+        setPadding(0, dp(4), 0, 0)
+    }
+
+    private fun spacer(heightDp: Int): View = View(activity).apply {
+        layoutParams = LinearLayout.LayoutParams(1, dp(heightDp))
+    }
+
+    private fun avatarDisc(name: String): View = TextView(activity).apply {
+        text = name.trim().take(1)
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(accent)
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+    }
+
+    private fun chip(label: String): View = TextView(activity).apply {
+        text = label
+        textSize = 12f
+        setTextColor(inkMuted)
+        setPadding(dp(8), dp(2), dp(8), dp(2))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(999).toFloat()
+            setColor(fieldBg)
+        }
+    }
+
+    private fun segmented(
+        labels: List<String>,
+        selectedIndex: Int,
+        onSelect: (Int) -> Unit,
+    ): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(fieldBg)
+            }
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        labels.forEachIndexed { i, label ->
+            row.addView(TextView(activity).apply {
+                text = label
+                textSize = 13f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setTextColor(if (i == selectedIndex) Color.WHITE else inkMuted)
+                if (i == selectedIndex) {
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(9).toFloat()
+                        setColor(accent)
+                    }
+                }
+                isClickable = true
+                setOnClickListener { onSelect(i) }
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            })
+        }
+        return row
+    }
+
+    private fun field(
+        label: String,
+        hint: String,
+        secret: Boolean,
+        initial: String,
+        minLines: Int = 1,
+        maxLines: Int = 1,
+        monospace: Boolean = false,
+    ): EditText = EditText(activity).apply {
+        this.hint = "$label · $hint"
+        setText(initial)
+        setSelection(text.length)
+        textSize = if (monospace) 13f else 15f
+        if (monospace) typeface = Typeface.MONOSPACE
+        setTextColor(ink)
+        setHintTextColor(inkMuted)
+        isEnabled = !busy
+        this.minLines = minLines
+        this.maxLines = maxLines
+        gravity = if (minLines > 1) Gravity.TOP else Gravity.CENTER_VERTICAL
+        inputType = when {
+            secret -> InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            minLines > 1 -> InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            else -> InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        // No autocorrect / personalized learning for secret material.
+        privateImeOptions = "nm"
+        background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(fieldBg)
+        }
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
+    private fun primaryButton(
+        label: String,
+        enabled: Boolean,
+        onClick: () -> Unit,
+    ): Button = Button(activity).apply {
+        text = label
+        isEnabled = enabled
+        setTextColor(Color.WHITE)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(999).toFloat()
+            setColor(if (enabled) accent else 0xFF9AA7C4.toInt())
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun outlineButton(
+        label: String,
+        enabled: Boolean,
+        onClick: () -> Unit,
+    ): Button = Button(activity).apply {
+        text = label
+        isEnabled = enabled
+        setTextColor(accent)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(999).toFloat()
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(1), accent)
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun textButton(label: String, onClick: () -> Unit): Button =
+        Button(activity).apply {
+            text = label
+            isEnabled = !busy
+            setTextColor(accent)
+            background = null
+            setOnClickListener { onClick() }
+        }
+}

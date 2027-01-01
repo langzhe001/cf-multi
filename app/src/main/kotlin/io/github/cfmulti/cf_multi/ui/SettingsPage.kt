@@ -1,0 +1,332 @@
+package io.github.cfmulti.cf_multi.ui
+
+import android.app.Activity
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import io.github.cfmulti.cf_multi.R
+
+/**
+ * Grouped settings (lib/pages/settings_page.dart) in dsh geometry:
+ * 16 gutter, group cards radius-lg, 32dp identity icon discs, 15/1.4 row
+ * titles, hairline dividers inset to the text start (60dp). Every row
+ * and string is ported verbatim; theme segmented control writes through
+ * the SettingsStore gateway and notifies [onThemeModeChanged] so the
+ * host re-palettes the whole shell.
+ */
+class SettingsPage(
+    private val activity: Activity,
+    private val gateway: SettingsGateway,
+    private val paletteProvider: () -> CfTheme.Palette,
+    private val onThemeModeChanged: (Int) -> Unit = {},
+    /** Clear WebView caches (not login state); null = not wired yet. */
+    private val onClearCache: (() -> Unit)? = null,
+    private val version: String = "0.2.0",
+) : FrameLayout(activity) {
+
+    private var clearing: Boolean = false
+    private val palette: CfTheme.Palette get() = paletteProvider()
+
+    init {
+        refresh()
+    }
+
+    fun refresh() {
+        removeAllViews()
+        val p = palette
+        val settings = gateway.settings()
+        val backdrop = CfWidgets.backdrop(activity, p)
+        addView(backdrop, LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val column = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        backdrop.addView(column, LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT))
+        column.addView(CfTheme.pageHeader(activity, p, "设置"))
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, CfTheme.dp(activity, 104))
+        }
+        column.addView(ScrollView(activity).apply {
+            addView(body, LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // 控制台
+        body.addView(CfTheme.sectionTitle(activity, p, "控制台"))
+        body.addView(group(listOf(
+            CfWidgets.row(activity, p, R.drawable.ic_dashboard, tint = 0,
+                title = "控制台地址", subtitle = settings.dashboardUrl) {
+                editText(title = "控制台地址",
+                    initial = gateway.settings().dashboardUrl,
+                    hint = "https://dash.cloudflare.com/",
+                    inputType = InputType.TYPE_CLASS_TEXT or
+                        InputType.TYPE_TEXT_VARIATION_URI,
+                ) { value ->
+                    val url = value.trim()
+                    if (url.isEmpty()) return@editText "地址不能为空"
+                    if (!isAllowedDashboardUrl(url)) {
+                        return@editText "只允许 https 的 cloudflare.com 域名地址"
+                    }
+                    try {
+                        gateway.update(gateway.settings()
+                            .copy(dashboardUrl = url))
+                    } catch (e: Exception) {
+                        return@editText "保存失败：${msg(e)}"
+                    }
+                    refresh()
+                    null
+                }
+            },
+            CfWidgets.row(activity, p, R.drawable.ic_devices, tint = 7,
+                title = "User-Agent 覆盖",
+                subtitle = settings.userAgentOverride.ifEmpty {
+                    "使用 WebView 默认值"
+                }) {
+                editText(title = "User-Agent 覆盖",
+                    initial = gateway.settings().userAgentOverride,
+                    hint = "留空使用默认值",
+                    helper = "修改后需重新打开账号页面生效。" +
+                        "部分登录验证对 UA 敏感，非必要不要改。",
+                    allowEmpty = true,
+                ) { value ->
+                    // UA goes into a native header: strip CR/LF so a
+                    // pasted value cannot smuggle extra headers.
+                    val ua = value.replace(Regex("[\r\n]"), " ").trim()
+                    try {
+                        gateway.update(gateway.settings()
+                            .copy(userAgentOverride = ua))
+                    } catch (e: Exception) {
+                        return@editText "保存失败：${msg(e)}"
+                    }
+                    refresh()
+                    null
+                }
+            },
+        )))
+
+        // 外观
+        body.addView(CfTheme.sectionTitle(activity, p, "外观"))
+        body.addView(group(listOf(
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
+                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(CfWidgets.iconDisc(activity, p,
+                        R.drawable.ic_brightness, tint = 1))
+                    addView(View(activity), LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 12), 1))
+                    addView(CfTheme.text(activity, "主题", 15f,
+                        color = p.onSurface))
+                })
+                addView(View(activity), LinearLayout.LayoutParams(
+                    1, CfTheme.dp(activity, 12)))
+                addView(CfWidgets.segmented(activity, p, listOf(
+                    Triple(0, R.drawable.ic_phone, "跟随系统"),
+                    Triple(1, R.drawable.ic_light_mode, "浅色"),
+                    Triple(2, R.drawable.ic_dark_mode, "深色"),
+                ), selected = settings.themeModeIndex.coerceIn(0, 2)) { value ->
+                    try {
+                        gateway.update(gateway.settings()
+                            .copy(themeModeIndex = value))
+                    } catch (e: Exception) {
+                        CfSnack.show(activity, palette,
+                            "主题保存失败：${msg(e)}")
+                        return@segmented
+                    }
+                    onThemeModeChanged(value)
+                    refresh()
+                })
+            },
+        )))
+
+        // 存储
+        body.addView(CfTheme.sectionTitle(activity, p, "存储"))
+        body.addView(group(listOf(
+            CfWidgets.row(activity, p, R.drawable.ic_cleaning, tint = 5,
+                title = "清除网页缓存",
+                subtitle = "只清缓存，不影响各账号登录状态") {
+                clearCache()
+            },
+        )))
+
+        // 安全说明
+        body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
+        body.addView(group(listOf(
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
+                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
+                val notes = listOf(
+                    R.drawable.ic_lock to
+                        "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
+                    R.drawable.ic_key to
+                        "API Token 只在内存中验证后即清除、不落盘；Cookie 只存在" +
+                        "各账号隔离空间里，两者都不会随元数据导出。",
+                    R.drawable.ic_visibility_off to
+                        "列表里的邮箱提示仅用于识别账号，本应用不保存 " +
+                        "Cloudflare 密码。",
+                    R.drawable.ic_warning to
+                        "导入的 Cookie 等同于登录凭据，请勿从不可信来源粘贴，" +
+                        "也不要分享给他人。",
+                )
+                notes.forEachIndexed { index, (iconRes, text) ->
+                    if (index > 0) {
+                        addView(View(activity), LinearLayout.LayoutParams(
+                            1, CfTheme.dp(activity, 12)))
+                    }
+                    addView(LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(CfWidgets.icon(activity, iconRes,
+                            p.onSurfaceVariant, 18))
+                        addView(View(activity), LinearLayout.LayoutParams(
+                            CfTheme.dp(activity, 12), 1))
+                        addView(CfTheme.text(activity, text, 14f,
+                            color = p.onSurface),
+                            LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    })
+                }
+            },
+        )))
+
+        // 关于
+        body.addView(CfTheme.sectionTitle(activity, p, "关于"))
+        body.addView(group(listOf(
+            CfWidgets.row(activity, p, R.drawable.ic_cloud, tint = 0,
+                title = "CF Multi",
+                subtitle = "Cloudflare 多账号隔离控制台",
+                trailing = CfTheme.text(activity, "版本 $version", 13f,
+                    color = p.onSurfaceVariant)),
+            CfWidgets.row(activity, p, R.drawable.ic_info, tint = 3,
+                title = "说明",
+                subtitle = "非 Cloudflare 官方应用，与 Cloudflare, Inc. 无关联") {
+                showAbout()
+            },
+        )))
+    }
+
+    /** Group card with hairline dividers inset 60dp between rows. */
+    private fun group(rows: List<View>): FrameLayout {
+        val p = palette
+        val card = CfTheme.card(activity, p)
+        rows.forEachIndexed { index, row ->
+            if (index > 0) card.addView(CfTheme.divider(activity, p))
+            card.addView(row)
+        }
+        return FrameLayout(activity).apply {
+            setPadding(CfTheme.dp(activity, CfTheme.GUTTER), 0,
+                CfTheme.dp(activity, CfTheme.GUTTER), 0)
+            addView(card, LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun clearCache() {
+        if (clearing) return
+        val p = palette
+        CfDialogs.show(activity, p, "清除网页缓存",
+            CfTheme.text(activity, "将清除所有账号的网页缓存，登录状态不受影响。",
+                14f, color = p.onSurface),
+            listOf(
+                CfDialogs.Action("取消") { it.dismiss() },
+                CfDialogs.Action("清除", primary = true) { dialog ->
+                    dialog.dismiss()
+                    if (clearing) return@Action
+                    clearing = true
+                    try {
+                        if (onClearCache == null) {
+                            CfSnack.show(activity, palette,
+                                "缓存清理尚未接入原生层，未执行")
+                        } else {
+                            onClearCache.invoke()
+                            CfSnack.show(activity, palette, "网页缓存已清除")
+                        }
+                    } catch (e: Exception) {
+                        CfSnack.show(activity, palette,
+                            "缓存清理失败：${msg(e)}")
+                    } finally {
+                        clearing = false
+                    }
+                },
+            ))
+    }
+
+    private fun showAbout() {
+        val p = palette
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(CfTheme.text(activity, version, 14f,
+                color = p.onSurfaceVariant))
+            addView(View(activity), LinearLayout.LayoutParams(
+                1, CfTheme.dp(activity, 12)))
+            addView(CfTheme.text(activity,
+                "非 Cloudflare 官方应用。Cloudflare 为 Cloudflare, Inc. 的商标。",
+                14f, color = p.onSurface))
+        }
+        CfDialogs.show(activity, p, "CF Multi", content, listOf(
+            CfDialogs.Action("关闭", primary = true) { it.dismiss() },
+        ))
+    }
+
+    /**
+     * Edit dialog; [onSave] returns an inline error message or null on
+     * success (dialog then dismisses). Empty input is rejected inline
+     * unless [allowEmpty].
+     */
+    private fun editText(title: String, initial: String, hint: String,
+                         helper: String? = null,
+                         inputType: Int = InputType.TYPE_CLASS_TEXT,
+                         allowEmpty: Boolean = false,
+                         onSave: (String) -> String?) {
+        val p = palette
+        val field = CfWidgets.input(activity, p, hint, initial = initial,
+            inputType = inputType)
+        val error = CfWidgets.errorText(activity, p)
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(field)
+            addView(error)
+            if (helper != null) {
+                addView(CfTheme.text(activity, helper, 13f,
+                    color = p.onSurfaceVariant).apply {
+                    setPadding(0, CfTheme.dp(activity, 10), 0, 0)
+                })
+            }
+        }
+        CfDialogs.show(activity, p, title, content, listOf(
+            CfDialogs.Action("取消") { it.dismiss() },
+            CfDialogs.Action("保存", primary = true) { dialog ->
+                if (!allowEmpty && field.text.toString().trim().isEmpty()) {
+                    CfWidgets.showError(error, "不能为空")
+                    return@Action
+                }
+                val result = onSave(field.text.toString())
+                if (result != null) {
+                    CfWidgets.showError(error, result)
+                    return@Action
+                }
+                dialog.dismiss()
+            },
+        ))
+        field.requestFocus()
+        field.setSelection(field.text.length)
+    }
+
+    private fun msg(e: Exception): String = e.message ?: e.javaClass.simpleName
+}

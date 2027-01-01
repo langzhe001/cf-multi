@@ -68,7 +68,7 @@ def scan_tree():
 
 def check_manifest_permissions():
     path = os.path.join(
-        ROOT, "android/app/src/main/AndroidManifest.xml")
+        ROOT, "app/src/main/AndroidManifest.xml")
     tree = ET.parse(path)
     declared = set()
     for elem in tree.getroot().iter("uses-permission"):

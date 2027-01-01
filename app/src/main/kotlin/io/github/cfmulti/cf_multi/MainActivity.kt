@@ -55,6 +55,7 @@ import io.github.cfmulti.cf_multi.ui.FingerprintPage
 import io.github.cfmulti.cf_multi.ui.ResourcesPage
 import io.github.cfmulti.cf_multi.ui.SettingsUi
 import io.github.cfmulti.cf_multi.ui.VaultPage
+import io.github.cfmulti.cf_multi.mcp.*
 import io.github.cfmulti.cf_multi.web.DashboardAccountStore
 import io.github.cfmulti.cf_multi.web.DashboardPage
 import io.github.cfmulti.cf_multi.web.ImportCookie
@@ -130,6 +131,7 @@ class MainActivity : Activity() {
         val fillLogin: (Account, android.webkit.WebView?, String) -> Unit =
             { _, _, _ -> },
         val onActivityResultHook: (Int, Int) -> Boolean = { _, _ -> false },
+        val mcpFactory: (() -> View)? = null,
     )
 
     private var deps: Dependencies? = null
@@ -272,6 +274,10 @@ class MainActivity : Activity() {
             },
             version = d.version,
             poolCapProvider = { d.settingsGateway.settings().webViewPoolCap },
+            onOpenMcp = { deps?.mcpFactory?.invoke()?.let { v ->
+                closeOverlay(); overlayPage = v
+                pageHost?.addView(v, matchParent())
+                v.visibility = View.VISIBLE; refreshBottomBar() } },
             onPoolCapChanged = { cap ->
                 val s = d.settingsGateway.settings()
                 d.settingsGateway.update(s.copy(webViewPoolCap = cap))
@@ -1107,6 +1113,44 @@ class MainActivity : Activity() {
             },
             onActivityResultHook = { req, res ->
                 vaultGate.handleActivityResult(req, res)
+            },
+            mcpFactory = {
+                val mcpStore = McpSettingsStore(kv)
+                lateinit var page: McpSettingsPage
+                val service = McpService(kv, mcpStore,
+                    accounts = { accountGateway.accounts() },
+                    tokenFor = { id -> resourcesStore.loadToken(id) },
+                    confirmWrite = { call, cls, decide ->
+                        runOnUiThread { page.showWriteConfirm(
+                            McpWriteRequestUi(call.name, "", call.name,
+                                summary = McpRedactor.redactToJson(call.arguments),
+                                highRisk = cls.risk == McpToolRisk.HIGH_RISK), decide) }
+                    },
+                    onStateChanged = { runOnUiThread { page.refresh() } })
+                page = McpSettingsPage(this, mcpStore, { palette() },
+                    connectionStateProvider = { service.state },
+                    pairingProvider = { service.pairingInfo() },
+                    auditLog = object : McpAuditLogGateway {
+                        override fun entries() = service.audit.list().map {
+                            McpAuditEntryUi(it.timestampMs,
+                                it.accountLabel ?: "", it.toolName,
+                                it.resultSummary ?: "", it.outcome.name,
+                                it.risk == McpToolRisk.HIGH_RISK) }
+                        override fun exportText() = service.audit.exportText()
+                        override fun prune(retentionDays: Int) { service.audit.prune() }
+                    },
+                    fingerprintConfirm = object : McpFingerprintConfirm {
+                        override fun confirm(activity: android.app.Activity,
+                            title: String, subtitle: String,
+                            onResult: (Boolean) -> Unit) {
+                            vaultGate.authenticate(activity, title, subtitle) { ok, _ -> onResult(ok) }
+                        }
+                    },
+                    onEnabledChanged = { on -> if (on) service.start() else service.stop() },
+                    onConfigChanged = { if (mcpStore.settings.enabled) service.start() },
+                    onBack = { closeOverlay() })
+                if (mcpStore.settings.enabled) service.start()
+                page
             },
             version = try {
                 @Suppress("DEPRECATION")

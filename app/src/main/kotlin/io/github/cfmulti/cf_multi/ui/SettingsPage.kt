@@ -38,6 +38,7 @@ class SettingsPage(
     private val poolCapProvider: () -> Int = { 4 },
     /** Persist a new cap; null = not wired yet (row is display-only). */
     private val onPoolCapChanged: ((Int) -> Unit)? = null,
+    private val onOpenMcp: (() -> Unit)? = null,
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
@@ -226,6 +227,17 @@ class SettingsPage(
                 }
             },
         )))
+
+        if (onOpenMcp != null) {
+            body.addView(CfTheme.sectionTitle(activity, p, "MCP 中继"))
+            body.addView(group(listOf(
+                CfWidgets.row(activity, p, R.drawable.ic_lock, tint = 1,
+                    title = "MCP 多账号中继",
+                    subtitle = "端到端加密 · 默认关闭 · 写操作指纹确认") {
+                    onOpenMcp.invoke()
+                },
+            )))
+        }
 
         // 关于
         body.addView(CfTheme.sectionTitle(activity, p, "关于"))

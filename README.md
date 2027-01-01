@@ -1,4 +1,4 @@
-# cf-multi native (v0.2.18)
+# cf-multi native (v0.2.19)
 
 原生版：纯 Kotlin + Android Views 重写，替代 Flutter 版（v0.1.15 已从本仓移除）。
 同包名 `io.github.cfmulti.cf_multi`、versionCode 34，直接覆盖安装 Flutter 版

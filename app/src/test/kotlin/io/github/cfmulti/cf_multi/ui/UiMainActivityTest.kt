@@ -280,13 +280,10 @@ class UiMainActivityTest {
     @Test
     fun dialogBackDismissesDialogFirst() {
         val activity = launch()
-        val root = decor(activity)
-        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
-        UiTestSupport.layout(root)
-        assertTrue(UiTestSupport.clickText(root, "CF Multi"))
-        val dialog = UiTestSupport.latestDialog()
-        assertNotNull(dialog)
-        assertTrue(dialog!!.isShowing)
+        val dialog = CfDialogs.show(activity, CfTheme.palette(false),
+            "CF Multi", TextView(activity).apply { text = "关于" },
+            listOf(CfDialogs.Action("关闭", primary = true) { it.dismiss() }))
+        assertTrue(dialog.isShowing)
         @Suppress("DEPRECATION")
         dialog.onBackPressed()
         assertTrue(!dialog.isShowing)

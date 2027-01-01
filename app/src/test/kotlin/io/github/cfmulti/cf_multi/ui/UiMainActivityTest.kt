@@ -149,7 +149,9 @@ class UiMainActivityTest {
         accounts.seed("主账号")
         val activity = launch()
         val root = decor(activity)
-        val account = accounts.accounts().first()
+        val account = io.github.cfmulti.cf_multi.core.Account(
+            id = "a1", label = "主账号",
+            createdAtMillis = 1L, updatedAtMillis = 1L)
         // showOverlay is private; drive it reflectively (same path
         // resources/fingerprint/MCP entries use).
         val m = MainActivity::class.java.getDeclaredMethod(

@@ -73,6 +73,9 @@ class SettingsPage(
                     hint = "https://dash.cloudflare.com/",
                     inputType = InputType.TYPE_CLASS_TEXT or
                         InputType.TYPE_TEXT_VARIATION_URI,
+                    // Empty handled below with the specific copy
+                    // (地址不能为空), not the generic 不能为空.
+                    allowEmpty = true,
                 ) { value ->
                     val url = value.trim()
                     if (url.isEmpty()) return@editText "地址不能为空"

@@ -723,7 +723,7 @@ class McpSettingsPage(
                     "关闭时不连接中继、不接收任何请求"
                 },
                 trailing = CfSwitch(activity, p, settings.enabled) { on ->
-                    setEnabled(on)
+                    setRelayEnabled(on)
                 }.apply { tag = TAG_ENABLED_SWITCH }),
             CfWidgets.row(activity, p, R.drawable.ic_cloud, tint = 3,
                 title = "连接状态",
@@ -938,7 +938,7 @@ class McpSettingsPage(
 
     // ---- actions -----------------------------------------------------
 
-    private fun setEnabled(on: Boolean) {
+    private fun setRelayEnabled(on: Boolean) {
         val settings = store.settings
         if (on && !settings.isConfigured) {
             CfSnack.show(activity, palette,

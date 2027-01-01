@@ -30,7 +30,7 @@ class McpService(
     private val replay = ReplayGuard(initialCounter = loadCounter("mcp.inCounter"))
     val audit: McpAuditLog = McpAuditLog().also { log ->
         kv.read(AUDIT_KEY)?.let { runCatching {
-            McpAuditLog.decode(it).list().forEach(log::append) } }
+            McpAuditLog.decode(it).list().forEach(log::add) } }
     }
     @Volatile private var defaultAccountId: String? = null
 
@@ -106,8 +106,8 @@ class McpService(
         val classification = McpToolClassifier().classify(call)
         fun finish(decision: McpAuditDecision, outcome: McpAuditOutcome,
                    result: Any?, label: String? = null) {
-            audit.append(McpAuditEntry.fromCall(call, classification, decision,
-                outcome, label, result?.toString(),
+            audit.add(McpAuditEntry.fromCall(call, classification, decision,
+                outcome, label, result?.toString(), null,
                 System.currentTimeMillis() - started))
             kv.write(AUDIT_KEY, audit.encode())
             reply(id, outcome == McpAuditOutcome.SUCCESS, result)
@@ -145,7 +145,7 @@ class McpService(
                         mapOf("error" to "no saved token for account"),
                         account.displayName)
                     else try {
-                        val client = CloudflareMcpClient(token)
+                        val client = CloudflareMcpClient({ token })
                         client.initialize()
                         val r = client.callTool(call)
                         finish(if (classification.isReadOnly)

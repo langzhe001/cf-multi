@@ -1118,7 +1118,7 @@ class MainActivity : Activity() {
                 val mcpStore = McpSettingsStore(kv)
                 lateinit var page: McpSettingsPage
                 val service = McpService(kv, mcpStore,
-                    accounts = { accountGateway.accounts() },
+                    accounts = { accountStore.accounts },
                     tokenFor = { id -> resourcesStore.loadToken(id) },
                     confirmWrite = { call, cls, decide ->
                         runOnUiThread { page.showWriteConfirm(

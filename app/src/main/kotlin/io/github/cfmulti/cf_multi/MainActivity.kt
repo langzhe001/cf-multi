@@ -17,7 +17,13 @@ import io.github.cfmulti.cf_multi.core.CfSettings
 import io.github.cfmulti.cf_multi.core.CredentialKind
 import io.github.cfmulti.cf_multi.core.CryptoOperationException
 import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
+import io.github.cfmulti.cf_multi.core.AndroidVaultUnlockGate
 import io.github.cfmulti.cf_multi.core.EncryptedFileKvStore
+import io.github.cfmulti.cf_multi.core.FingerprintConfig
+import io.github.cfmulti.cf_multi.core.FingerprintStore
+import io.github.cfmulti.cf_multi.core.ResourcesStore
+import io.github.cfmulti.cf_multi.core.VaultAutofill
+import io.github.cfmulti.cf_multi.core.VaultStore
 import io.github.cfmulti.cf_multi.core.IsoTime
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
@@ -39,7 +45,10 @@ import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
 import io.github.cfmulti.cf_multi.ui.SettingsGateway
 import io.github.cfmulti.cf_multi.ui.SettingsPage
+import io.github.cfmulti.cf_multi.ui.FingerprintPage
+import io.github.cfmulti.cf_multi.ui.ResourcesPage
 import io.github.cfmulti.cf_multi.ui.SettingsUi
+import io.github.cfmulti.cf_multi.ui.VaultPage
 import io.github.cfmulti.cf_multi.web.DashboardAccountStore
 import io.github.cfmulti.cf_multi.web.DashboardPage
 import io.github.cfmulti.cf_multi.web.ImportCookie
@@ -89,7 +98,7 @@ import io.github.cfmulti.cf_multi.web.ProfileWebView
  * stored data unreadable shows the fatal page instead of silently
  * falling back to in-memory state (lib/main.dart parity).
  */
-enum class Page { ACCOUNTS, DASHBOARD, IMPORT, SETTINGS }
+enum class Page { ACCOUNTS, DASHBOARD, IMPORT, VAULT, SETTINGS }
 
 class MainActivity : Activity() {
 
@@ -108,6 +117,13 @@ class MainActivity : Activity() {
         val dashboardFactory: (accountId: String) -> View,
         val importFactory: () -> View,
         val version: String,
+        val vaultFactory: (() -> View)? = null,
+        val overlayFactory: ((kind: String, account: Account) -> View?)? = null,
+        val fingerprintProvider: (String) -> FingerprintConfig? = { null },
+        val hasVaultEntry: (String) -> Boolean = { false },
+        val fillLogin: (Account, android.webkit.WebView?, String) -> Unit =
+            { _, _, _ -> },
+        val onActivityResultHook: (Int, Int) -> Boolean = { _, _ -> false },
     )
 
     private var deps: Dependencies? = null
@@ -120,6 +136,8 @@ class MainActivity : Activity() {
     private var importPage: View? = null
     private var dashboardPage: View? = null
     private var dashboardOpen: Boolean = false
+    private var vaultPage: View? = null
+    private var overlayPage: View? = null
     private var navBarInset: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -248,6 +266,8 @@ class MainActivity : Activity() {
         )
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
+        vaultPage?.let { pageHost?.addView(it, matchParent()) }
+        overlayPage?.let { pageHost?.addView(it, matchParent()) }
         importPage?.let { pageHost?.addView(it, matchParent()) }
         dashboardPage?.let { pageHost?.addView(it, matchParent()) }
 
@@ -312,6 +332,7 @@ class MainActivity : Activity() {
         val items = listOf(
             Triple(Page.ACCOUNTS, R.drawable.ic_people, "账号"),
             Triple(Page.IMPORT, R.drawable.ic_download, "导入"),
+            Triple(Page.VAULT, R.drawable.ic_lock, "密码库"),
             Triple(Page.SETTINGS, R.drawable.ic_settings, "设置"),
         )
         items.forEach { (page, iconRes, label) ->
@@ -428,17 +449,27 @@ class MainActivity : Activity() {
             importPage = d.importFactory()
             pageHost?.addView(importPage, matchParent())
         }
+        if (page == Page.VAULT && vaultPage == null) {
+            vaultPage = d.vaultFactory?.invoke()
+            vaultPage?.let { pageHost?.addView(it, matchParent()) }
+        }
+        if (currentPage == Page.VAULT && page != Page.VAULT) {
+            (vaultPage as? VaultPage)?.lockNow()
+        }
         accountPage?.visibility =
             if (page == Page.ACCOUNTS) View.VISIBLE else View.GONE
         importPage?.visibility =
             if (page == Page.IMPORT) View.VISIBLE else View.GONE
         settingsPage?.visibility =
             if (page == Page.SETTINGS) View.VISIBLE else View.GONE
+        vaultPage?.visibility =
+            if (page == Page.VAULT) View.VISIBLE else View.GONE
         dashboardPage?.visibility = View.GONE
         when (page) {
             Page.ACCOUNTS -> accountPage?.refresh()
             Page.IMPORT -> (importPage as? ImportPage)?.refresh()
             Page.SETTINGS -> settingsPage?.refresh()
+            Page.VAULT -> (vaultPage as? VaultPage)?.refresh()
             Page.DASHBOARD -> Unit
         }
         refreshBottomBar()
@@ -513,6 +544,10 @@ class MainActivity : Activity() {
      *  accounts root, where the caller exits. Dialogs/sheets are
      *  separate windows and consume back themselves first. */
     internal fun handleBackPress(): Boolean {
+        if (overlayPage != null) {
+            closeOverlay()
+            return true
+        }
         if (currentPage == Page.DASHBOARD) {
             val handled = (dashboardPage as? DashboardPage)
                 ?.handleSystemBack() ?: false
@@ -532,6 +567,31 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
+    }
+
+    private fun showOverlay(kind: String, account: Account) {
+        val view = deps?.overlayFactory?.invoke(kind, account) ?: return
+        closeOverlay()
+        overlayPage = view
+        pageHost?.addView(view, matchParent())
+        view.visibility = View.VISIBLE
+        refreshBottomBar()
+    }
+
+    private fun closeOverlay() {
+        (overlayPage as? ResourcesPage)?.destroy()
+        overlayPage?.let { pageHost?.removeView(it) }
+        overlayPage = null
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int,
+                                  data: android.content.Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if ((vaultPage as? VaultPage)?.onActivityResult(
+                requestCode, resultCode) == true) return
+        deps?.onActivityResultHook?.invoke(requestCode, resultCode)
     }
 
     override fun onResume() {
@@ -569,6 +629,14 @@ class MainActivity : Activity() {
         val settingsStore = SettingsStore(kv)
         accountStore.load()
         settingsStore.load()
+        val vaultStore = VaultStore(kv)
+        val resourcesStore = ResourcesStore(kv)
+        val fingerprintStore = FingerprintStore(kv)
+        fingerprintStore.load()
+        fingerprintStore.onChanged = { accountId ->
+            (dashboardPage as? DashboardPage)?.markDirty(accountId)
+        }
+        val vaultGate = AndroidVaultUnlockGate(vaultStore)
         // Cold-start sweep of queued profile deletes, before any profile
         // loads (ProfileWebView contract).
         ProfileWebView.processPendingDeletes(applicationContext)
@@ -597,7 +665,14 @@ class MainActivity : Activity() {
                     customOpenUrl = account.customOpenUrl,
                 ))
             }
-            override fun delete(id: String) = accountStore.remove(id)
+            override fun delete(id: String) {
+                accountStore.remove(id)
+                // Secrets/resources/fingerprint die with the account.
+                try { vaultStore.remove(id) } catch (e: Exception) { }
+                try { resourcesStore.deleteAllForAccount(id) }
+                catch (e: Exception) { }
+                try { fingerprintStore.remove(id) } catch (e: Exception) { }
+            }
             override fun reorder(orderedIds: List<String>) =
                 accountStore.reorder(orderedIds)
             override fun setActive(id: String?) = accountStore.setActive(id)
@@ -770,6 +845,20 @@ class MainActivity : Activity() {
                     poolCap = { settingsStore.settings.effectiveWebViewPoolCap },
                     dark = isDark(),
                     onLoginStateChanged = { _, _ -> accountPage?.refresh() },
+                    fingerprintProvider = { id ->
+                        try { fingerprintStore.configFor(id) }
+                        catch (e: Exception) { null }
+                    },
+                    hasVaultEntry = { id -> vaultStore.hasEntry(id) },
+                    onFillLogin = { account, webView, url ->
+                        fillLogin(vaultStore, vaultGate, account, webView, url)
+                    },
+                    onOpenResources = { account ->
+                        showOverlay("resources", account)
+                    },
+                    onOpenFingerprint = { account ->
+                        showOverlay("fingerprint", account)
+                    },
                 )
             },
             importFactory = {
@@ -785,6 +874,47 @@ class MainActivity : Activity() {
                     passphraseCrypto = passphraseCrypto,
                 )
             },
+            vaultFactory = {
+                VaultPage(
+                    activity = this,
+                    vault = vaultStore,
+                    accountsProvider = { accountStore.accounts },
+                    paletteProvider = { palette() },
+                    unlockGate = vaultGate,
+                )
+            },
+            overlayFactory = { kind, account ->
+                when (kind) {
+                    "resources" -> ResourcesPage(
+                        activity = this, account = account,
+                        store = resourcesStore,
+                        paletteProvider = { palette() },
+                        onBack = { closeOverlay() },
+                    )
+                    "fingerprint" -> FingerprintPage(
+                        activity = this, accountId = account.id,
+                        accountName = account.displayName,
+                        store = fingerprintStore,
+                        paletteProvider = { palette() },
+                        onBack = { closeOverlay() },
+                        onDirty = { id ->
+                            (dashboardPage as? DashboardPage)?.markDirty(id)
+                        },
+                    )
+                    else -> null
+                }
+            },
+            fingerprintProvider = { id ->
+                try { fingerprintStore.configFor(id) }
+                catch (e: Exception) { null }
+            },
+            hasVaultEntry = { id -> vaultStore.hasEntry(id) },
+            fillLogin = { account, webView, url ->
+                fillLogin(vaultStore, vaultGate, account, webView, url)
+            },
+            onActivityResultHook = { req, res ->
+                vaultGate.handleActivityResult(req, res)
+            },
             version = try {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0).versionName
@@ -793,6 +923,46 @@ class MainActivity : Activity() {
                 "0.2.0"
             },
         )
+    }
+
+    /** Re-login autofill: unlock gate first, exact-host whitelist,
+     *  inject values only, no auto-submit unless user opted in. */
+    private fun fillLogin(vault: VaultStore,
+                          gate: AndroidVaultUnlockGate,
+                          account: Account,
+                          webView: android.webkit.WebView?,
+                          url: String) {
+        val p = palette()
+        fun toast(msg: String) {
+            android.widget.Toast.makeText(this, msg,
+                android.widget.Toast.LENGTH_LONG).show()
+        }
+        if (webView == null) { toast("页面未就绪"); return }
+        if (!VaultAutofill.isAllowedFillUrl(url)) {
+            toast("当前页面不是 Cloudflare 登录页，已拒绝填充")
+            return
+        }
+        fun doFill() {
+            val entry = try { vault.entryFor(account.id) }
+                catch (e: Exception) { null }
+            if (entry == null) { toast("密码库暂无此账号凭据"); return }
+            val auto = try { vault.settings().autoSubmitAfterFill }
+                catch (e: Exception) { false }
+            webView.evaluateJavascript(
+                VaultAutofill.buildFillScript(
+                    entry.email, entry.password, auto)) { result ->
+                if (result == "0" || result == "null") {
+                    toast("未能自动填充，请到密码库手动复制")
+                } else {
+                    toast("已填充，请确认后点登录")
+                }
+            }
+        }
+        if (vault.isUnlocked) doFill()
+        else gate.authenticate(this, "解锁密码库", "填充登录凭据") { ok, _ ->
+            if (ok) { vault.markUnlocked(); doFill() }
+            else toast("未解锁，已取消填充（可在密码库用口令解锁）")
+        }
     }
 
     private fun Account.toUi(): AccountUi = AccountUi(

@@ -25,6 +25,7 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.ui.CfSheet
@@ -122,6 +123,13 @@ class DashboardPage(
         callbacks: ProfileWebView.Callbacks,
     ) -> WebView?)? = null,
     webViewDestroyer: ((WebView?) -> Unit)? = null,
+    private val fingerprintProvider: (String) -> FingerprintConfig? =
+        { null },
+    private val hasVaultEntry: (String) -> Boolean = { false },
+    private val onFillLogin: (Account, WebView?, String) -> Unit =
+        { _, _, _ -> },
+    private val onOpenResources: (Account) -> Unit = {},
+    private val onOpenFingerprint: (Account) -> Unit = {},
 ) : LinearLayout(activity) {
 
     private val palette: CfTheme.Palette = CfTheme.palette(
@@ -170,6 +178,7 @@ class DashboardPage(
                 userAgentOverride = userAgentOverride,
                 extraAllowedHosts = extraAllowedHosts,
                 callbacks = callbacks,
+                fingerprint = fingerprintProvider(accountId),
             )
         },
         destroyer = webViewDestroyer ?: { ProfileWebView.destroy(it) },
@@ -696,6 +705,47 @@ class DashboardPage(
                     danger = false,
                     enabled = true,
                     onClick = { showOpenPageSheet() },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_key,
+                    title = "填充登录",
+                    subtitle = if (hasVaultEntry(account.id))
+                        "指纹解锁后填充邮箱与密码，不自动提交"
+                    else "密码库暂无此账号凭据",
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = hasVaultEntry(account.id),
+                    onClick = {
+                        sheet.dismiss()
+                        onFillLogin(account, webView, currentUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_cloud,
+                    title = "账号资源与额度",
+                    subtitle = "域名 / DNS / Workers / KV / D1 / R2",
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        onOpenResources(account)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_devices,
+                    title = "指纹配置",
+                    subtitle = "逐账号浏览器指纹，默认关",
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        onOpenFingerprint(account)
+                    },
                 ),
                 CfSheet.Row(
                     iconRes = R.drawable.ic_cleaning,

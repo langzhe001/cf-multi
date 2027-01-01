@@ -10,6 +10,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.ProfileStore
+import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.LoginState
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -103,6 +104,7 @@ object ProfileWebView {
         userAgentOverride: String = "",
         extraAllowedHosts: Set<String> = emptySet(),
         callbacks: Callbacks = noCallbacks,
+        fingerprint: FingerprintConfig? = null,
     ): WebView? {
         if (!WebProfile.canCreateProfileWebView(isMultiProfileSupported(), accountId)) {
             callbacks.onLoginState(accountId, LoginState.UNKNOWN)
@@ -129,8 +131,14 @@ object ProfileWebView {
         }
         profile.cookieManager.setAcceptThirdPartyCookies(webView, false)
         webView.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, u: String?, favicon: Bitmap?) =
+            override fun onPageStarted(view: WebView, u: String?, favicon: Bitmap?) {
+                // Fingerprint fallback when DOCUMENT_START_SCRIPT is
+                // unsupported; no-op when disabled/document-start.
+                if (fingerprint != null) {
+                    FingerprintScript.onPageStarted(view, fingerprint)
+                }
                 reportUrl(view, accountId, u, callbacks)
+            }
 
             override fun onPageFinished(view: WebView, u: String?) {
                 reportUrl(view, accountId, u, callbacks)
@@ -174,6 +182,14 @@ object ProfileWebView {
 
             override fun onReceivedTitle(view: WebView, title: String?) =
                 callbacks.onTitleChanged(accountId, title ?: "")
+        }
+        // Per-account fingerprint: native UA first, then script
+        // install, both before first loadUrl. Disabled = zero
+        // injection, behavior identical to before.
+        if (fingerprint != null && fingerprint.enabled) {
+            FingerprintScript.applyUserAgent(
+                webView, fingerprint, userAgentOverride)
+            FingerprintScript.install(webView, fingerprint)
         }
         activeAccountId = accountId
         activeWebView = WeakReference(webView)

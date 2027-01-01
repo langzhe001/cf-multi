@@ -29,7 +29,8 @@ except ImportError:
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP_DIRS = {".git", "node_modules", ".cache", "build", ".dart_tool",
              "__pycache__", ".gradle"}
-ALLOWED_PERMISSIONS = {"android.permission.INTERNET"}
+ALLOWED_PERMISSIONS = {"android.permission.INTERNET",
+                       "android.permission.USE_BIOMETRIC"}  # normal perm, vault fingerprint gate
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
@@ -90,7 +91,7 @@ def main():
         for e in errors:
             print("FAIL: " + e, file=sys.stderr)
         return 1
-    print("config parse gate: OK (permissions = INTERNET only)")
+    print("config parse gate: OK (permissions = INTERNET + USE_BIOMETRIC)")
     return 0
 
 

@@ -1,0 +1,982 @@
+package io.github.cfmulti.cf_multi.core
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import java.net.URI
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Native password vault for Cloudflare login credentials (plan item 4).
+ *
+ * Storage: a dedicated encrypted KV key [VAULT_KEY] (`vault.v1`), physically
+ * separate from `accounts.v1` account metadata, through the existing
+ * [EncryptedFileKvStore] + single Keystore master key envelope
+ * (AES-256-GCM, alias `cf-multi.master.v1`). Secrets never enter
+ * `accounts.v1`, logs, or plain files.
+ *
+ * PQ-ready envelope: the stored JSON document is versioned and carries an
+ * explicit key-encapsulation slot so a future post-quantum KEM can be added
+ * without a format break:
+ *
+ * ```json
+ * {"v":1,"kem":"none","cipher":"AES-256-GCM",
+ *  "key":"keystore:cf-multi.master.v1","settings":{...},"entries":[...]}
+ * ```
+ *
+ * `"kem":"none"` means exactly that: **this is NOT post-quantum encryption
+ * today.** No KEM is performed; confidentiality rests on AES-256-GCM under
+ * the Android Keystore master key. UI copy must say the same and must never
+ * market the current build as post-quantum.
+ *
+ * Lock model: unlock state is memory-only (process death re-locks) and is
+ * an access gate against someone opening the app on an unlocked phone; it
+ * is not a second encryption layer. The app passphrase is stored only as a
+ * PBKDF2-HMAC-SHA256 verifier hash, never in plaintext, and verifying it
+ * does not derive any vault key.
+ */
+
+// ----------------------------------------------------------------------
+// Model
+// ----------------------------------------------------------------------
+
+/** One Cloudflare credential set, bound to an account by [accountId]. */
+data class VaultEntry(
+    val accountId: String,
+    val email: String = "",
+    val password: String = "",
+    /** Normalized Base32 TOTP secret, or "" when none is stored. */
+    val totpSecret: String = "",
+    val digits: Int = Totp.DEFAULT_DIGITS,
+    val period: Int = Totp.DEFAULT_PERIOD_SECONDS,
+    val algorithm: TotpAlgorithm = TotpAlgorithm.SHA1,
+    val note: String = "",
+    val updatedAt: Long = 0L,
+) {
+    val hasPassword: Boolean get() = password.isNotEmpty()
+    val hasTotp: Boolean get() = totpSecret.isNotEmpty()
+
+    /** Current TOTP code, or null when no secret is stored. */
+    fun currentTotpCode(epochMillis: Long = System.currentTimeMillis()): String? =
+        if (!hasTotp) null
+        else Totp.codeFor(totpSecret, digits, period, algorithm, epochMillis)
+
+    // Secrets must not leak through accidental string interpolation.
+    override fun toString(): String =
+        "VaultEntry(accountId=$accountId, email=$email, password=<redacted>, " +
+            "totpSecret=<redacted>, digits=$digits, period=$period, " +
+            "algorithm=$algorithm, note=$note, updatedAt=$updatedAt)"
+}
+
+/**
+ * Vault security settings, persisted inside the vault document's settings
+ * entry (never in `settings.v1` / `accounts.v1`).
+ *
+ * [autoLockMinutes]: 0 = lock as soon as the vault page is left,
+ * 1/5/15 = minutes of inactivity, -1 = never auto-lock. Default 5.
+ */
+data class VaultSettings(
+    val autoLockMinutes: Int = DEFAULT_AUTO_LOCK_MINUTES,
+    /** FLAG_SECURE on vault surfaces (anti screenshot / recents preview). */
+    val flagSecure: Boolean = true,
+    /** Clear copied secrets from the clipboard after 30 seconds. */
+    val clipboardAutoClear: Boolean = true,
+    /** Submit the login form right after filling. Default off. */
+    val autoSubmitAfterFill: Boolean = false,
+) {
+    init {
+        require(autoLockMinutes in AUTO_LOCK_CHOICES) {
+            "autoLockMinutes must be one of $AUTO_LOCK_CHOICES"
+        }
+    }
+
+    companion object {
+        const val DEFAULT_AUTO_LOCK_MINUTES = 5
+        val AUTO_LOCK_CHOICES = listOf(0, 1, 5, 15, -1)
+    }
+}
+
+/** Thrown when a secret-bearing operation runs while the vault is locked. */
+class VaultLockedException : IllegalStateException("vault is locked")
+
+enum class VaultImportStrategy { SKIP_CONFLICTS, OVERWRITE_CONFLICTS }
+
+data class VaultImportResult(
+    val imported: Int,
+    val skippedConflicts: Int,
+    val overwrittenConflicts: Int,
+)
+
+/**
+ * Decrypted import payload awaiting the user's conflict decision. Holds
+ * secrets in memory only; discard it promptly after applying/cancelling.
+ */
+class VaultImportPreview internal constructor(
+    val totalEntries: Int,
+    val newAccountIds: List<String>,
+    val conflictAccountIds: List<String>,
+    internal val entries: List<VaultEntry>,
+) {
+    override fun toString(): String =
+        "VaultImportPreview(total=$totalEntries, new=${newAccountIds.size}, " +
+            "conflicts=${conflictAccountIds.size})"
+}
+
+// ----------------------------------------------------------------------
+// Store
+// ----------------------------------------------------------------------
+
+class VaultStore(
+    private val kv: KvStore,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    constructor(context: Context) : this(EncryptedFileKvStore(context))
+
+    // Memory-only unlock state. Never persisted; process death re-locks.
+    @Volatile
+    private var unlockedAtMillis: Long = -1L
+
+    @Volatile
+    private var lastActivityMillis: Long = -1L
+
+    // -- lock state -----------------------------------------------------
+
+    val isUnlocked: Boolean
+        get() {
+            val unlockedAt = unlockedAtMillis
+            if (unlockedAt < 0) return false
+            val timeout = try {
+                settings().autoLockMinutes
+            } catch (e: Exception) {
+                // Unreadable vault: fail closed.
+                return false
+            }
+            if (timeout == -1 || timeout == 0) return true
+            val idleMillis = clock() - maxOf(unlockedAt, lastActivityMillis)
+            return idleMillis < timeout * 60_000L
+        }
+
+    /** Record a successful gate/passphrase unlock. */
+    @Synchronized
+    fun markUnlocked() {
+        val now = clock()
+        unlockedAtMillis = now
+        lastActivityMillis = now
+    }
+
+    /** Lock immediately and drop the in-memory unlock state. */
+    @Synchronized
+    fun lock() {
+        unlockedAtMillis = -1L
+        lastActivityMillis = -1L
+    }
+
+    /** Note user activity, postponing the inactivity auto-lock. */
+    @Synchronized
+    fun touch() {
+        if (unlockedAtMillis >= 0) lastActivityMillis = clock()
+    }
+
+    private fun requireUnlocked() {
+        if (!isUnlocked) {
+            lock()
+            throw VaultLockedException()
+        }
+    }
+
+    // -- settings (no secrets; readable while locked for page setup) ----
+
+    @Synchronized
+    fun settings(): VaultSettings = loadDocument().settings
+
+    /** Change security settings. Requires an unlocked vault. */
+    @Synchronized
+    fun updateSettings(newSettings: VaultSettings) {
+        requireUnlocked()
+        val doc = loadDocument()
+        saveDocument(doc.copy(settings = newSettings))
+        touch()
+    }
+
+    /** True when an app-passphrase verifier is stored. */
+    @Synchronized
+    fun hasPassphrase(): Boolean = loadDocument().passphraseVerifier != null
+
+    /**
+     * First-run state: no entries and no passphrase yet. The UI may offer
+     * one-time setup ([setupPassphraseAndUnlock]) instead of a gate prompt
+     * that could never succeed on a device without biometrics/credential.
+     */
+    @Synchronized
+    fun needsSetup(): Boolean {
+        val doc = loadDocument()
+        return doc.entries.isEmpty() && doc.passphraseVerifier == null
+    }
+
+    // -- entries (unlocked only) -----------------------------------------
+
+    @Synchronized
+    fun entries(): List<VaultEntry> {
+        requireUnlocked()
+        return loadDocument().entries
+    }
+
+    @Synchronized
+    fun entryFor(accountId: String): VaultEntry? {
+        requireUnlocked()
+        return loadDocument().entries.firstOrNull { it.accountId == accountId }
+    }
+
+    /**
+     * True when a credential exists for [accountId]. Exposes existence
+     * only (for showing a fill affordance); never returns secret material
+     * and is safe to call while locked.
+     */
+    @Synchronized
+    fun hasEntry(accountId: String): Boolean = try {
+        loadDocument().entries.any { it.accountId == accountId }
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * Insert or replace the entry for its accountId, stamping
+     * [VaultEntry.updatedAt] with the current time. The TOTP secret is
+     * normalized (or parsed when an `otpauth://` URI is pasted into it,
+     * adopting its digits/period/algorithm).
+     */
+    @Synchronized
+    fun upsert(entry: VaultEntry): VaultEntry {
+        requireUnlocked()
+        val normalized = normalizeEntry(entry).copy(updatedAt = clock())
+        val doc = loadDocument()
+        val next = doc.entries.toMutableList()
+        val index = next.indexOfFirst { it.accountId == normalized.accountId }
+        if (index >= 0) next[index] = normalized else next.add(normalized)
+        saveDocument(doc.copy(entries = next))
+        touch()
+        return normalized
+    }
+
+    @Synchronized
+    fun remove(accountId: String): Boolean {
+        requireUnlocked()
+        val doc = loadDocument()
+        val next = doc.entries.filterNot { it.accountId == accountId }
+        if (next.size == doc.entries.size) return false
+        saveDocument(doc.copy(entries = next))
+        touch()
+        return true
+    }
+
+    /** Delete the whole vault document and lock. Requires unlocked. */
+    @Synchronized
+    fun clear() {
+        requireUnlocked()
+        kv.delete(VAULT_KEY)
+        lock()
+    }
+
+    // -- app passphrase verifier (hash only, never plaintext) ------------
+
+    /**
+     * Set/replace the fallback app passphrase. Only a PBKDF2-HMAC-SHA256
+     * verifier (salt + derived hash) is stored; the passphrase itself is
+     * never persisted and does not encrypt the vault.
+     */
+    @Synchronized
+    fun setPassphrase(passphrase: String) {
+        requireUnlocked()
+        enforceAppPassphrasePolicy(passphrase)
+        val doc = loadDocument()
+        saveDocument(doc.copy(passphraseVerifier = newVerifier(passphrase)))
+        touch()
+    }
+
+    @Synchronized
+    fun removePassphrase() {
+        requireUnlocked()
+        val doc = loadDocument()
+        saveDocument(doc.copy(passphraseVerifier = null))
+        touch()
+    }
+
+    /** Constant-time verifier check. False when no passphrase is set. */
+    @Synchronized
+    fun verifyPassphrase(passphrase: String): Boolean {
+        val verifier = loadDocument().passphraseVerifier ?: return false
+        val candidate = PassphraseEnvelope.deriveKey(
+            passphrase, verifier.salt, verifier.iterations,
+        )
+        return try {
+            MessageDigest.isEqual(candidate, verifier.hash)
+        } finally {
+            candidate.fill(0)
+        }
+    }
+
+    /**
+     * One-time first-run setup: only valid while [needsSetup]. Sets the
+     * passphrase verifier and unlocks, so a device with no biometric or
+     * device credential is never locked out of an empty vault.
+     */
+    @Synchronized
+    fun setupPassphraseAndUnlock(passphrase: String) {
+        enforceAppPassphrasePolicy(passphrase)
+        val doc = loadDocument()
+        check(doc.entries.isEmpty() && doc.passphraseVerifier == null) {
+            "vault is already set up"
+        }
+        saveDocument(doc.copy(passphraseVerifier = newVerifier(passphrase)))
+        markUnlocked()
+    }
+
+    private fun enforceAppPassphrasePolicy(passphrase: String) {
+        require(passphrase.length >= MIN_APP_PASSPHRASE_LENGTH) {
+            "app passphrase must be at least $MIN_APP_PASSPHRASE_LENGTH characters"
+        }
+        require(!passphrase.all { it == passphrase[0] }) {
+            "app passphrase must not be a single repeated character"
+        }
+    }
+
+    private fun newVerifier(passphrase: String): PassphraseVerifier {
+        val salt = ByteArray(PassphraseEnvelope.SALT_BYTES)
+            .also { SecureRandom().nextBytes(it) }
+        val hash = PassphraseEnvelope.deriveKey(
+            passphrase, salt, PassphraseEnvelope.DEFAULT_ITERATIONS,
+        )
+        return PassphraseVerifier(
+            iterations = PassphraseEnvelope.DEFAULT_ITERATIONS,
+            salt = salt,
+            hash = hash,
+        )
+    }
+
+    // -- encrypted export / import ----------------------------------------
+    //
+    // This is the ONLY export path that contains credentials, wrapped in
+    // the existing PassphraseEnvelope (passphrase >= 12, PBKDF2 310k,
+    // AES-256-GCM). The account-metadata export must never include vault
+    // content; the two paths stay separate in code and UI copy.
+
+    @Synchronized
+    fun exportEncrypted(passphrase: String): String {
+        requireUnlocked()
+        val doc = loadDocument()
+        val payload = linkedMapOf<String, Any?>(
+            "format" to EXPORT_FORMAT,
+            "v" to DOCUMENT_VERSION,
+            // PQ-ready slot, explicitly none: not post-quantum (see header).
+            "kem" to KEM_NONE,
+            "exportedAt" to clock(),
+            "entries" to doc.entries.map { entryToJson(it) },
+        )
+        touch()
+        return PassphraseEnvelope.encrypt(MiniJson.stringify(payload), passphrase)
+    }
+
+    /**
+     * Decrypt an export for preview without mutating the vault. Wrong
+     * passphrase / tampered file throws [NativeCryptoException] from
+     * [PassphraseEnvelope]; a structurally invalid payload throws
+     * [IllegalArgumentException]. Neither message contains secret material.
+     */
+    @Synchronized
+    fun previewImport(envelopeText: String, passphrase: String): VaultImportPreview {
+        requireUnlocked()
+        val plaintext = PassphraseEnvelope.decrypt(envelopeText.trim(), passphrase)
+        val root = try {
+            MiniJson.parseObject(plaintext)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("vault backup payload is malformed")
+        }
+        if (root["format"] != EXPORT_FORMAT) {
+            throw IllegalArgumentException("not a vault backup file")
+        }
+        val version = (root["v"] as? Long)
+            ?: throw IllegalArgumentException("vault backup payload is malformed")
+        if (version != DOCUMENT_VERSION.toLong()) {
+            throw IllegalArgumentException("unsupported vault backup version")
+        }
+        // A future KEM would be named here; unknown values fail closed
+        // rather than silently treating the payload as plain AES output.
+        if (root["kem"] != KEM_NONE) {
+            throw IllegalArgumentException("unsupported vault backup kem")
+        }
+        val rawEntries = root["entries"] as? List<*>
+            ?: throw IllegalArgumentException("vault backup payload is malformed")
+        require(rawEntries.size <= MAX_ENTRIES) { "vault backup has too many entries" }
+        val incoming = rawEntries.map { raw ->
+            @Suppress("UNCHECKED_CAST")
+            val map = raw as? Map<String, Any?>
+                ?: throw IllegalArgumentException("vault backup entry is malformed")
+            normalizeEntry(entryFromJson(map))
+        }
+        require(incoming.map { it.accountId }.distinct().size == incoming.size) {
+            "vault backup contains duplicate account entries"
+        }
+        val existingIds = loadDocument().entries.map { it.accountId }.toSet()
+        touch()
+        return VaultImportPreview(
+            totalEntries = incoming.size,
+            newAccountIds = incoming.map { it.accountId }
+                .filter { it !in existingIds },
+            conflictAccountIds = incoming.map { it.accountId }
+                .filter { it in existingIds },
+            entries = incoming,
+        )
+    }
+
+    /** Apply a previewed import with the user's conflict strategy. */
+    @Synchronized
+    fun applyImport(
+        preview: VaultImportPreview,
+        strategy: VaultImportStrategy,
+    ): VaultImportResult {
+        requireUnlocked()
+        val doc = loadDocument()
+        val next = doc.entries.toMutableList()
+        var imported = 0
+        var skipped = 0
+        var overwritten = 0
+        for (entry in preview.entries) {
+            val index = next.indexOfFirst { it.accountId == entry.accountId }
+            when {
+                index < 0 -> {
+                    next.add(entry)
+                    imported++
+                }
+                strategy == VaultImportStrategy.OVERWRITE_CONFLICTS -> {
+                    next[index] = entry
+                    overwritten++
+                }
+                else -> skipped++
+            }
+        }
+        require(next.size <= MAX_ENTRIES) { "vault has too many entries" }
+        saveDocument(doc.copy(entries = next))
+        touch()
+        return VaultImportResult(imported, skipped, overwritten)
+    }
+
+    // -- document codec ----------------------------------------------------
+
+    private data class PassphraseVerifier(
+        val iterations: Int,
+        val salt: ByteArray,
+        val hash: ByteArray,
+    )
+
+    private data class VaultDocument(
+        val settings: VaultSettings = VaultSettings(),
+        val passphraseVerifier: PassphraseVerifier? = null,
+        val entries: List<VaultEntry> = emptyList(),
+    )
+
+    private fun loadDocument(): VaultDocument {
+        val raw = kv.read(VAULT_KEY) ?: return VaultDocument()
+        val root = try {
+            MiniJson.parseObject(raw)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("stored vault payload is malformed")
+        }
+        val version = root["v"] as? Long
+            ?: throw IllegalArgumentException("stored vault payload is malformed")
+        if (version != DOCUMENT_VERSION.toLong()) {
+            throw IllegalArgumentException("unsupported vault document version")
+        }
+        // PQ-ready slot: only "none" exists today (NOT post-quantum).
+        // Anything else fails closed instead of being misread as AES-only.
+        if (root["kem"] != KEM_NONE) {
+            throw IllegalArgumentException("unsupported vault kem")
+        }
+        val settingsMap = root["settings"] as? Map<*, *>
+        val settings = VaultSettings(
+            autoLockMinutes = ((settingsMap?.get("autoLockMinutes") as? Long)
+                ?.toInt()?.takeIf { it in VaultSettings.AUTO_LOCK_CHOICES }
+                ?: VaultSettings.DEFAULT_AUTO_LOCK_MINUTES),
+            flagSecure = settingsMap?.get("flagSecure") as? Boolean ?: true,
+            clipboardAutoClear =
+                settingsMap?.get("clipboardAutoClear") as? Boolean ?: true,
+            autoSubmitAfterFill =
+                settingsMap?.get("autoSubmitAfterFill") as? Boolean ?: false,
+        )
+        val verifier = (settingsMap?.get("passphraseVerifier") as? Map<*, *>)
+            ?.let { map ->
+                val iterations = (map["iterations"] as? Long)?.toInt()
+                    ?: throw IllegalArgumentException("stored vault verifier is malformed")
+                if (iterations < PassphraseEnvelope.MIN_ITERATIONS ||
+                    iterations > PassphraseEnvelope.MAX_ITERATIONS
+                ) {
+                    throw IllegalArgumentException("stored vault verifier is malformed")
+                }
+                val salt = decodeVerifierField(map["salt"])
+                val hash = decodeVerifierField(map["hash"])
+                if (salt.size < PassphraseEnvelope.SALT_BYTES ||
+                    salt.size > PassphraseEnvelope.MAX_SALT_BYTES ||
+                    hash.size != PassphraseEnvelope.KEY_BYTES
+                ) {
+                    throw IllegalArgumentException("stored vault verifier is malformed")
+                }
+                PassphraseVerifier(iterations, salt, hash)
+            }
+        val rawEntries = root["entries"] as? List<*>
+            ?: throw IllegalArgumentException("stored vault payload is malformed")
+        require(rawEntries.size <= MAX_ENTRIES) { "stored vault has too many entries" }
+        val entries = rawEntries.map { rawEntry ->
+            @Suppress("UNCHECKED_CAST")
+            val map = rawEntry as? Map<String, Any?>
+                ?: throw IllegalArgumentException("stored vault entry is malformed")
+            normalizeEntry(entryFromJson(map))
+        }
+        require(entries.map { it.accountId }.distinct().size == entries.size) {
+            "stored vault contains duplicate account entries"
+        }
+        return VaultDocument(settings, verifier, entries)
+    }
+
+    private fun decodeVerifierField(value: Any?): ByteArray {
+        val text = value as? String
+            ?: throw IllegalArgumentException("stored vault verifier is malformed")
+        return try {
+            Base64Codec.decode(text)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("stored vault verifier is malformed")
+        }
+    }
+
+    private fun saveDocument(doc: VaultDocument) {
+        val settingsJson = linkedMapOf<String, Any?>(
+            "autoLockMinutes" to doc.settings.autoLockMinutes,
+            "flagSecure" to doc.settings.flagSecure,
+            "clipboardAutoClear" to doc.settings.clipboardAutoClear,
+            "autoSubmitAfterFill" to doc.settings.autoSubmitAfterFill,
+            "passphraseVerifier" to doc.passphraseVerifier?.let { verifier ->
+                linkedMapOf<String, Any?>(
+                    "kdf" to PassphraseEnvelope.KDF_ALGORITHM,
+                    "iterations" to verifier.iterations,
+                    "salt" to Base64Codec.encode(verifier.salt),
+                    "hash" to Base64Codec.encode(verifier.hash),
+                )
+            },
+        )
+        val root = linkedMapOf<String, Any?>(
+            "v" to DOCUMENT_VERSION,
+            // PQ-ready envelope slot. "none" = no KEM performed; the
+            // document is AES-256-GCM only and NOT post-quantum.
+            "kem" to KEM_NONE,
+            "cipher" to "AES-256-GCM",
+            "key" to "keystore:${KeystoreEnvelope.KEY_ALIAS}",
+            "settings" to settingsJson,
+            "entries" to doc.entries.map { entryToJson(it) },
+        )
+        kv.write(VAULT_KEY, MiniJson.stringify(root))
+    }
+
+    private fun entryToJson(entry: VaultEntry): Map<String, Any?> =
+        linkedMapOf(
+            "accountId" to entry.accountId,
+            "email" to entry.email,
+            "password" to entry.password,
+            "totpSecret" to entry.totpSecret,
+            "digits" to entry.digits,
+            "period" to entry.period,
+            "algorithm" to entry.algorithm.wireName,
+            "note" to entry.note,
+            "updatedAt" to entry.updatedAt,
+        )
+
+    private fun entryFromJson(map: Map<String, Any?>): VaultEntry {
+        fun stringField(key: String): String = when (val value = map[key]) {
+            null -> ""
+            is String -> value
+            else -> throw IllegalArgumentException("vault entry field is malformed")
+        }
+        fun longField(key: String, default: Long): Long = when (val value = map[key]) {
+            null -> default
+            is Long -> value
+            else -> throw IllegalArgumentException("vault entry field is malformed")
+        }
+        return VaultEntry(
+            accountId = stringField("accountId"),
+            email = stringField("email"),
+            password = stringField("password"),
+            totpSecret = stringField("totpSecret"),
+            digits = longField("digits", Totp.DEFAULT_DIGITS.toLong()).toInt(),
+            period = longField("period", Totp.DEFAULT_PERIOD_SECONDS.toLong()).toInt(),
+            algorithm = TotpAlgorithm.fromWireName(stringField("algorithm"))
+                ?: TotpAlgorithm.SHA1,
+            note = stringField("note"),
+            updatedAt = longField("updatedAt", 0L),
+        )
+    }
+
+    /**
+     * Validate + normalize an entry from UI/import/storage. Messages are
+     * static and never echo secret values.
+     */
+    private fun normalizeEntry(entry: VaultEntry): VaultEntry {
+        val accountId = entry.accountId.trim()
+        require(accountId.isNotEmpty() && accountId.length <= MAX_ACCOUNT_ID_LENGTH) {
+            "vault entry accountId is invalid"
+        }
+        val email = entry.email.trim()
+        require(email.length <= MAX_EMAIL_LENGTH) { "vault entry email is too long" }
+        require(entry.password.length <= MAX_PASSWORD_LENGTH) {
+            "vault entry password is too long"
+        }
+        require(entry.note.length <= MAX_NOTE_LENGTH) { "vault entry note is too long" }
+
+        var digits = entry.digits
+        var period = entry.period
+        var algorithm = entry.algorithm
+        val secretInput = entry.totpSecret.trim()
+        val secret = when {
+            secretInput.isEmpty() -> ""
+            secretInput.lowercase().startsWith("otpauth://") -> {
+                val parsed = Totp.parseOtpAuth(secretInput)
+                digits = parsed.digits
+                period = parsed.periodSeconds
+                algorithm = parsed.algorithm
+                parsed.secretBase32
+            }
+            else -> Totp.normalizeSecret(secretInput)
+        }
+        require(secret.length <= MAX_SECRET_LENGTH) { "vault entry secret is too long" }
+        if (secret.isNotEmpty()) Totp.decodeBase32(secret).fill(0)
+        Totp.requireValidDigits(digits)
+        Totp.requireValidPeriod(period)
+        return entry.copy(
+            accountId = accountId,
+            email = email,
+            totpSecret = secret,
+            digits = digits,
+            period = period,
+            algorithm = algorithm,
+            note = entry.note.trim(),
+        )
+    }
+
+    companion object {
+        /** Encrypted KV key; separate from `accounts.v1` metadata. */
+        const val VAULT_KEY = "vault.v1"
+        const val DOCUMENT_VERSION = 1
+
+        /** PQ-ready KEM slot value. "none" = NOT post-quantum today. */
+        const val KEM_NONE = "none"
+        const val EXPORT_FORMAT = "cf-multi.vault"
+        const val MIN_APP_PASSPHRASE_LENGTH = 8
+        const val MAX_ENTRIES = 1000
+        private const val MAX_ACCOUNT_ID_LENGTH = 128
+        private const val MAX_EMAIL_LENGTH = 254
+        private const val MAX_PASSWORD_LENGTH = 1024
+        private const val MAX_SECRET_LENGTH = 256
+        private const val MAX_NOTE_LENGTH = 2000
+    }
+}
+
+// ----------------------------------------------------------------------
+// Unlock gate
+// ----------------------------------------------------------------------
+
+enum class VaultGateAvailability {
+    /** API 28+ framework BiometricPrompt will be attempted. */
+    BIOMETRIC,
+
+    /** API 23-27 (or no biometric) device-credential confirmation. */
+    DEVICE_CREDENTIAL,
+
+    /** Only the app passphrase can unlock. */
+    PASSPHRASE_ONLY,
+
+    /** No gate and no passphrase: vault cannot be unlocked as-is. */
+    NONE,
+}
+
+/**
+ * Unlock-gate abstraction. Implementations report through [onResult]:
+ * `(true, null)` on success, `(false, message)` on failure. The special
+ * message [ERROR_PASSPHRASE_FALLBACK] means "no platform gate available,
+ * offer the app passphrase instead". The host must forward
+ * `onActivityResult` to [handleActivityResult] (device-credential path).
+ */
+interface VaultUnlockGate {
+    fun availability(activity: Activity): VaultGateAvailability
+
+    fun authenticate(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        onResult: (success: Boolean, error: String?) -> Unit,
+    )
+
+    /** Returns true when the result belonged to this gate. */
+    fun handleActivityResult(requestCode: Int, resultCode: Int): Boolean = false
+
+    companion object {
+        const val ERROR_PASSPHRASE_FALLBACK = "passphrase-fallback"
+        const val REQUEST_CONFIRM_CREDENTIAL = 0xCF01
+    }
+}
+
+/**
+ * Framework-only gate, zero dependencies (no androidx.biometric):
+ * API 28+ `android.hardware.biometrics.BiometricPrompt` with a negative
+ * button that falls back to the app passphrase; API 23-27
+ * `KeyguardManager.createConfirmDeviceCredentialIntent`; otherwise the
+ * app-passphrase fallback. Requires the normal `USE_BIOMETRIC` permission
+ * in the manifest for the API 28+ path (coordinator wiring); without it
+ * the prompt errors and the passphrase fallback is offered.
+ */
+class AndroidVaultUnlockGate(private val vault: VaultStore) : VaultUnlockGate {
+
+    private var pendingResult: ((Boolean, String?) -> Unit)? = null
+
+    override fun availability(activity: Activity): VaultGateAvailability = when {
+        Build.VERSION.SDK_INT >= 28 -> VaultGateAvailability.BIOMETRIC
+        isDeviceSecure(activity) -> VaultGateAvailability.DEVICE_CREDENTIAL
+        vault.hasPassphrase() -> VaultGateAvailability.PASSPHRASE_ONLY
+        else -> VaultGateAvailability.NONE
+    }
+
+    override fun authenticate(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        onResult: (success: Boolean, error: String?) -> Unit,
+    ) {
+        when {
+            Build.VERSION.SDK_INT >= 28 ->
+                authenticateBiometric(activity, title, subtitle, onResult)
+            isDeviceSecure(activity) ->
+                authenticateDeviceCredential(activity, title, subtitle, onResult)
+            else -> onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+        }
+    }
+
+    private fun isDeviceSecure(activity: Activity): Boolean = try {
+        val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE)
+            as? KeyguardManager
+        keyguard?.isDeviceSecure == true
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun authenticateBiometric(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        // Guarded by the SDK check in authenticate(); BiometricPrompt is
+        // API 28+. The negative button is the passphrase fallback entry.
+        val prompt = BiometricPrompt.Builder(activity)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setNegativeButton(
+                "使用应用口令",
+                { runnable -> Handler(Looper.getMainLooper()).post(runnable) },
+            ) { _, _ ->
+                onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+            }
+            .build()
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(
+                result: BiometricPrompt.AuthenticationResult?,
+            ) {
+                onResult(true, null)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                // Negative-button / no-hardware / not-enrolled / lockout all
+                // land here; the UI offers the passphrase when one is set.
+                if (vault.hasPassphrase() ||
+                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON
+                ) {
+                    onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+                } else {
+                    onResult(false, errString?.toString() ?: "生物识别不可用")
+                }
+            }
+
+            override fun onAuthenticationFailed() {
+                // Single failed attempt; the prompt stays up for retry.
+            }
+        }
+        try {
+            prompt.authenticate(
+                CancellationSignal(),
+                { runnable -> Handler(Looper.getMainLooper()).post(runnable) },
+                callback,
+            )
+        } catch (e: Exception) {
+            onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun authenticateDeviceCredential(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE)
+            as? KeyguardManager
+        val intent: Intent? = keyguard?.createConfirmDeviceCredentialIntent(
+            title, subtitle,
+        )
+        if (intent == null) {
+            onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+            return
+        }
+        pendingResult = onResult
+        try {
+            activity.startActivityForResult(
+                intent, VaultUnlockGate.REQUEST_CONFIRM_CREDENTIAL,
+            )
+        } catch (e: Exception) {
+            pendingResult = null
+            onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+        }
+    }
+
+    override fun handleActivityResult(requestCode: Int, resultCode: Int): Boolean {
+        if (requestCode != VaultUnlockGate.REQUEST_CONFIRM_CREDENTIAL) return false
+        val callback = pendingResult ?: return false
+        pendingResult = null
+        if (resultCode == Activity.RESULT_OK) {
+            callback(true, null)
+        } else if (vault.hasPassphrase()) {
+            callback(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
+        } else {
+            callback(false, "设备凭据验证未通过")
+        }
+        return true
+    }
+}
+
+// ----------------------------------------------------------------------
+// WebView autofill helpers (pure; coordinator injects the script)
+// ----------------------------------------------------------------------
+
+/**
+ * Fill-script builders for the app's own WebView. Hard anti-phishing line:
+ * filling is only allowed on the exact host `dash.cloudflare.com` over
+ * https on a login path. Scripts only set field values and dispatch
+ * `input`/`change` events; they read nothing back, submit nothing unless
+ * explicitly asked, and must never be logged (they contain the secret).
+ */
+object VaultAutofill {
+    const val FILL_HOST = "dash.cloudflare.com"
+
+    fun isAllowedFillUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = try {
+            URI(url.trim())
+        } catch (e: Exception) {
+            return false
+        }
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        // Exact host only: no subdomains, no suffix lookalikes, no userinfo
+        // trick (dash.cloudflare.com@evil.example parses host as evil).
+        if (!FILL_HOST.equals(uri.host, ignoreCase = true)) return false
+        if (uri.userInfo != null) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        val path = (uri.path ?: "").lowercase()
+        return path == "/login" || path.startsWith("/login/") ||
+            path.endsWith("/login") || path.contains("/login/")
+    }
+
+    /**
+     * Script filling email + password. Returns (via evaluateJavascript)
+     * how many fields were filled, 0..2; 0 means the page structure did
+     * not match and the UI should offer manual copy instead of retrying.
+     * [autoSubmit] defaults to false: the user taps the login button.
+     */
+    fun buildFillScript(
+        email: String,
+        password: String,
+        autoSubmit: Boolean = false,
+    ): String {
+        val emailLiteral = jsStringLiteral(email)
+        val passwordLiteral = jsStringLiteral(password)
+        val submit = if (autoSubmit) {
+            """
+            var form = passwordEl && passwordEl.form;
+            var btn = document.querySelector('button[type="submit"],input[type="submit"]');
+            if (btn) { btn.click(); }
+            else if (form && form.requestSubmit) { form.requestSubmit(); }
+            """.trimIndent()
+        } else {
+            ""
+        }
+        return """
+        (function() {
+          function setValue(el, value) {
+            if (!el) return 0;
+            var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+            var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) { desc.set.call(el, value); }
+            else { el.value = value; }
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return 1;
+          }
+          var emailEl = document.querySelector(
+            'input[type="email"],input[autocomplete="username"],' +
+            'input[autocomplete="email"],input[name="email"],input[id*="email" i]');
+          var passwordEl = document.querySelector(
+            'input[type="password"],input[autocomplete="current-password"]');
+          var filled = 0;
+          filled += setValue(emailEl, $emailLiteral);
+          filled += setValue(passwordEl, $passwordLiteral);
+          $submit
+          return filled;
+        })();
+        """.trimIndent()
+    }
+
+    /**
+     * Script filling a one-time code. Never submits; the user confirms.
+     * Returns 1 when a code field was filled, 0 otherwise.
+     */
+    fun buildTotpFillScript(code: String): String {
+        require((code.length == 6 || code.length == 8) && code.all { it.isDigit() }) {
+            "TOTP code must be 6 or 8 digits"
+        }
+        val codeLiteral = jsStringLiteral(code)
+        return """
+        (function() {
+          var el = document.querySelector(
+            'input[autocomplete="one-time-code"],input[name*="totp" i],' +
+            'input[name*="code" i],input[id*="code" i],' +
+            'input[inputmode="numeric"][maxlength="6"],' +
+            'input[inputmode="numeric"][maxlength="8"]');
+          if (!el) return 0;
+          var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+          var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && desc.set) { desc.set.call(el, $codeLiteral); }
+          else { el.value = $codeLiteral; }
+          el.dispatchEvent(new Event('input', {bubbles: true}));
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          return 1;
+        })();
+        """.trimIndent()
+    }
+
+    /** JSON string literal, additionally escaping `<` and JS line separators. */
+    private fun jsStringLiteral(value: String): String =
+        MiniJson.stringify(value)
+            .replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+}

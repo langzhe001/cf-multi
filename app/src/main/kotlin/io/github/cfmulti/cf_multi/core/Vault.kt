@@ -799,7 +799,7 @@ class AndroidVaultUnlockGate(private val vault: VaultStore) : VaultUnlockGate {
                 // Negative-button / no-hardware / not-enrolled / lockout all
                 // land here; the UI offers the passphrase when one is set.
                 if (vault.hasPassphrase() ||
-                    errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON
+                    errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
                 ) {
                     onResult(false, VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK)
                 } else {

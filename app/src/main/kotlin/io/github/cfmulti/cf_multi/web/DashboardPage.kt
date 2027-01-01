@@ -11,6 +11,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -28,6 +30,7 @@ import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
+import io.github.cfmulti.cf_multi.core.VaultAutofill
 import io.github.cfmulti.cf_multi.ui.CfSheet
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
@@ -128,6 +131,15 @@ class DashboardPage(
     private val hasVaultEntry: (String) -> Boolean = { false },
     private val onFillLogin: (Account, WebView?, String) -> Unit =
         { _, _, _ -> },
+    /** Existence-only TOTP check (locked-safe); arms the code-step bar. */
+    private val hasVaultTotp: (String) -> Boolean = { false },
+    /**
+     * Fill the current TOTP code into the confident code step. The host
+     * re-checks the exact host, runs the vault unlock gate, re-probes,
+     * and injects without auto-submit.
+     */
+    private val onFillTotp: (Account, WebView?, String) -> Unit =
+        { _, _, _ -> },
     private val onOpenResources: (Account) -> Unit = {},
     private val onOpenFingerprint: (Account) -> Unit = {},
 ) : LinearLayout(activity) {
@@ -158,7 +170,29 @@ class DashboardPage(
     private lateinit var refreshButton: android.widget.ImageView
     private lateinit var addressField: EditText
     private lateinit var progressBar: ProgressBar
+    private lateinit var totpBar: LinearLayout
+    private lateinit var totpBarText: TextView
+    private lateinit var totpFillButton: TextView
     private val host: FrameLayout = FrameLayout(activity)
+
+    // TOTP code-step watch: armed after a password fill (and while on a
+    // login / two-factor path) so an SPA transition to the code step is
+    // probed even without a navigation or progress event.
+    private val totpHandler = Handler(Looper.getMainLooper())
+    private var totpWatchUntilMillis: Long = 0L
+    private var totpProbeInFlightAtMillis: Long = 0L
+    private var totpDismissedKey: String? = null
+    private var totpAvailabilityCache: Triple<String, Boolean, Long>? = null
+    private var totpPollScheduled: Boolean = false
+    private val totpPoll = object : Runnable {
+        override fun run() {
+            totpPollScheduled = false
+            if (!isAttachedToWindow || visibility != View.VISIBLE) return
+            if (!shouldWatchTotp()) return
+            probeTotpStep(manual = false)
+            ensureTotpPolling()
+        }
+    }
     private var unsupportedPanel: View? = null
 
     private val sheet = CfSheet(activity, palette)
@@ -326,6 +360,42 @@ class DashboardPage(
         }
         addView(progressBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(2)))
 
+        // TOTP fill bar: hidden until the code step is detected.
+        // Confident detection offers the fill action; uncertain
+        // detection shows the manual-copy hint only (no fill button).
+        totpBarText = TextView(activity).apply {
+            tag = TAG_TOTP_TEXT
+            textSize = 13f
+            setTextColor(palette.onPrimaryContainer)
+        }
+        totpFillButton = textButton("填充验证码", "填充验证码") {
+            onFillTotp(account, webView, currentUrl)
+        }.apply {
+            tag = TAG_TOTP_FILL
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        totpBar = LinearLayout(activity).apply {
+            tag = TAG_TOTP_BAR
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = CfTheme.rounded(
+                palette.primaryContainer, CfTheme.RADIUS_MD, activity)
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            addView(totpBarText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(totpFillButton)
+            addView(textButton("关闭", "关闭验证码提示") {
+                totpDismissedKey = totpBarKey()
+                totpBar.visibility = View.GONE
+            }.apply { tag = TAG_TOTP_DISMISS })
+        }
+        addView(totpBar, LayoutParams(
+            LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(8)
+            marginEnd = dp(8)
+            bottomMargin = dp(8)
+        })
+
         addView(host, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         refreshHeader()
@@ -431,6 +501,129 @@ class DashboardPage(
         }
         refreshHeader()
         refreshNavButtons()
+        // Page finished / URL moved: the code step may have appeared.
+        if (entry.progress >= 1.0) probeTotpStep(manual = false)
+        ensureTotpPolling()
+    }
+
+    // ---- TOTP code-step fill bar --------------------------------------
+
+    private fun totpBarKey(): String = "${account.id}\n$currentUrl"
+
+    /** Cached existence check: the vault document is encrypted, so do
+     *  not re-read it on every poll. */
+    private fun hasTotpCached(accountId: String): Boolean {
+        val now = System.currentTimeMillis()
+        val cached = totpAvailabilityCache
+        if (cached != null && cached.first == accountId &&
+            now - cached.third < TOTP_AVAILABILITY_TTL_MILLIS
+        ) {
+            return cached.second
+        }
+        val value = try {
+            hasVaultTotp(accountId)
+        } catch (e: Exception) {
+            false
+        }
+        totpAvailabilityCache = Triple(accountId, value, now)
+        return value
+    }
+
+    private fun shouldWatchTotp(): Boolean {
+        if (webView == null) return false
+        if (!VaultAutofill.isAllowedTotpHostUrl(currentUrl)) return false
+        if (!hasTotpCached(account.id)) return false
+        return VaultAutofill.isAllowedFillUrl(currentUrl) ||
+            VaultAutofill.isLikelyTotpPath(currentUrl) ||
+            System.currentTimeMillis() < totpWatchUntilMillis
+    }
+
+    /** Arm the watch window (password fill / manual request). */
+    private fun armTotpWatch() {
+        totpWatchUntilMillis =
+            System.currentTimeMillis() + TOTP_WATCH_MILLIS
+        totpAvailabilityCache = null
+        ensureTotpPolling()
+    }
+
+    private fun ensureTotpPolling() {
+        if (totpPollScheduled) return
+        if (!shouldWatchTotp()) return
+        totpPollScheduled = true
+        totpHandler.postDelayed(totpPoll, TOTP_POLL_MILLIS)
+    }
+
+    private fun stopTotpWatch() {
+        totpHandler.removeCallbacks(totpPoll)
+        totpPollScheduled = false
+        totpWatchUntilMillis = 0L
+        if (::totpBar.isInitialized) totpBar.visibility = View.GONE
+    }
+
+    /**
+     * Probe the page for a code step (metadata only, no values read).
+     * Exact-host gate first: off-host pages are never probed. The
+     * account/URL snapshot is re-checked when the result returns, so a
+     * late result for a previous page/account is dropped.
+     */
+    internal fun probeTotpStep(manual: Boolean) {
+        val view = webView ?: return
+        if (!::totpBar.isInitialized) return
+        val url = currentUrl
+        if (!VaultAutofill.isAllowedTotpHostUrl(url)) {
+            totpBar.visibility = View.GONE
+            if (manual) notice("当前页面不是 Cloudflare 控制台，已拒绝填充验证码")
+            return
+        }
+        if (!hasTotpCached(account.id)) {
+            totpBar.visibility = View.GONE
+            if (manual) notice("密码库暂无此账号的 TOTP 密钥")
+            return
+        }
+        // Automatic probes only while watching (login / two-factor
+        // path, or the post-fill armed window); manual probes run
+        // anywhere on the exact host. Leaving the watch surface hides
+        // a stale bar.
+        if (!manual && !shouldWatchTotp()) {
+            totpBar.visibility = View.GONE
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (!manual && now - totpProbeInFlightAtMillis <
+            TOTP_PROBE_MIN_INTERVAL_MILLIS
+        ) {
+            return
+        }
+        totpProbeInFlightAtMillis = now
+        val accountId = account.id
+        view.evaluateJavascript(VaultAutofill.buildTotpProbeScript()) { result ->
+            if (account.id != accountId || currentUrl != url) return@evaluateJavascript
+            when (VaultAutofill.totpDetection(url, result)) {
+                VaultAutofill.TotpDetection.CONFIDENT -> {
+                    if (totpDismissedKey != totpBarKey()) {
+                        totpBarText.text =
+                            "检测到验证码步骤，可填充当前 TOTP 验证码（不自动提交）"
+                        totpFillButton.visibility = View.VISIBLE
+                        totpBar.visibility = View.VISIBLE
+                    }
+                }
+                VaultAutofill.TotpDetection.UNCERTAIN -> {
+                    if (totpDismissedKey != totpBarKey()) {
+                        totpBarText.text =
+                            "可能需要验证码：未能确认输入框，" +
+                                "请到密码库手动复制验证码"
+                        totpFillButton.visibility = View.GONE
+                        totpBar.visibility = View.VISIBLE
+                    }
+                }
+                VaultAutofill.TotpDetection.NONE -> {
+                    totpBar.visibility = View.GONE
+                    if (manual) {
+                        notice("未检测到验证码输入框，请到密码库手动复制验证码")
+                    }
+                }
+            }
+        }
     }
 
     private fun persistLoginState(accountId: String, state: LoginState) {
@@ -455,6 +648,9 @@ class DashboardPage(
      */
     private fun showAccount(target: Account): Boolean {
         account = target
+        totpAvailabilityCache = null
+        totpDismissedKey = null
+        if (::totpBar.isInitialized) totpBar.visibility = View.GONE
         fallbackUrl = openUrlFor(target)
         fallbackTitle = ""
         val obtained = pool.obtain(target.id, fallbackUrl)
@@ -556,6 +752,7 @@ class DashboardPage(
      */
     fun detach() {
         if (sheet.isShowing) sheet.dismiss()
+        stopTotpWatch()
         pool.detach()
     }
 
@@ -584,6 +781,7 @@ class DashboardPage(
     /** Permanent removal: destroy every resident page. */
     fun destroy() {
         if (sheet.isShowing) sheet.dismiss()
+        stopTotpWatch()
         pool.destroy()
         hideUnsupportedPanel()
     }
@@ -718,7 +916,28 @@ class DashboardPage(
                     enabled = hasVaultEntry(account.id),
                     onClick = {
                         sheet.dismiss()
+                        // After the password fill / login submit the
+                        // code step may appear without a navigation:
+                        // watch for it and offer the TOTP fill bar.
+                        armTotpWatch()
                         onFillLogin(account, webView, currentUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_key,
+                    title = "填充验证码",
+                    subtitle = if (hasTotpCached(account.id))
+                        "检测验证码步骤后填充 TOTP，不自动提交"
+                    else "密码库暂无此账号的 TOTP 密钥",
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = hasTotpCached(account.id),
+                    onClick = {
+                        sheet.dismiss()
+                        totpDismissedKey = null
+                        armTotpWatch()
+                        probeTotpStep(manual = true)
                     },
                 ),
                 CfSheet.Row(
@@ -927,6 +1146,9 @@ class DashboardPage(
      */
     fun onHostResume() {
         pool.attach()
+        totpAvailabilityCache = null
+        probeTotpStep(manual = false)
+        ensureTotpPolling()
         if (!pendingCookieImportHint) return
         pendingCookieImportHint = false
         AlertDialog.Builder(activity)
@@ -996,5 +1218,15 @@ class DashboardPage(
     companion object {
         /** Cloudflare login: system-browser target and email fallback. */
         const val LOGIN_URL = "https://dash.cloudflare.com/login"
+
+        const val TAG_TOTP_BAR = "totp-fill-bar"
+        const val TAG_TOTP_TEXT = "totp-fill-text"
+        const val TAG_TOTP_FILL = "totp-fill-button"
+        const val TAG_TOTP_DISMISS = "totp-fill-dismiss"
+
+        private const val TOTP_WATCH_MILLIS = 180_000L
+        private const val TOTP_POLL_MILLIS = 1_500L
+        private const val TOTP_PROBE_MIN_INTERVAL_MILLIS = 1_200L
+        private const val TOTP_AVAILABILITY_TTL_MILLIS = 30_000L
     }
 }

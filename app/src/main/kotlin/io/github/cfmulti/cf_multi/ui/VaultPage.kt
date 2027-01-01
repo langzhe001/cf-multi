@@ -1011,7 +1011,8 @@ class VaultPage(
             orientation = LinearLayout.VERTICAL
             addView(CfTheme.text(activity,
                 "此备份包含全部登录凭据与 TOTP 密钥，用备份口令加密" +
-                    "（PBKDF2 + AES-256-GCM）。账号元数据导出永不包含" +
+                    "（PBKDF2 + AES-256-GCM）。确认后选择保存位置（系统" +
+                    "文件选择器）。账号元数据导出永不包含" +
                     "密码库，两者是分开的。忘记备份口令将无法恢复。",
                 13f, color = p.onSurfaceVariant).apply {
                 setPadding(0, 0, 0, CfTheme.dp(activity, 12))
@@ -1065,6 +1066,7 @@ class VaultPage(
     }
 
     private fun showPasteImportDialog() {
+        if (!requireUnlockedUi()) return
         val p = palette
         val textField = CfWidgets.input(activity, p, "粘贴备份文件内容",
             singleLine = false)
@@ -1089,6 +1091,8 @@ class VaultPage(
     }
 
     private fun showImportPassphraseDialog(envelopeText: String) {
+        // The SAF picker may have outlived the auto-lock window.
+        if (!requireUnlockedUi()) return
         val p = palette
         val field = CfWidgets.input(activity, p, "备份口令",
             inputType = InputType.TYPE_CLASS_TEXT or

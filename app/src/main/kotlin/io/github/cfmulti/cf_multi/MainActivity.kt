@@ -1,7 +1,10 @@
 package io.github.cfmulti.cf_multi
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -22,8 +25,10 @@ import io.github.cfmulti.cf_multi.core.EncryptedFileKvStore
 import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.FingerprintStore
 import io.github.cfmulti.cf_multi.core.ResourcesStore
+import io.github.cfmulti.cf_multi.core.StoredCredentialKind
 import io.github.cfmulti.cf_multi.core.VaultAutofill
 import io.github.cfmulti.cf_multi.core.VaultStore
+import io.github.cfmulti.cf_multi.core.VaultUnlockGate
 import io.github.cfmulti.cf_multi.core.IsoTime
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
@@ -34,6 +39,7 @@ import io.github.cfmulti.cf_multi.importing.CookieEntry
 import io.github.cfmulti.cf_multi.importing.ImportAccountRef
 import io.github.cfmulti.cf_multi.importing.ImportAccountStore
 import io.github.cfmulti.cf_multi.importing.ImportPage
+import io.github.cfmulti.cf_multi.importing.ImportTokenStore
 import io.github.cfmulti.cf_multi.importing.MetadataAccount
 import io.github.cfmulti.cf_multi.importing.PassphraseCrypto
 import io.github.cfmulti.cf_multi.importing.ProfileCookieSink
@@ -139,6 +145,13 @@ class MainActivity : Activity() {
     private var vaultPage: View? = null
     private var overlayPage: View? = null
     private var navBarInset: Int = 0
+
+    // Vault SAF round-trip state. The export envelope is ciphertext
+    // (passphrase envelope); it is held only until the picker returns
+    // and is never logged. Process death mid-picker drops both, and
+    // the result handler then asks the user to retry.
+    private var pendingVaultExportEnvelope: String? = null
+    private var pendingVaultImportCallback: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -586,12 +599,161 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int,
-                                  data: android.content.Intent?) {
+                                  data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (handleVaultSafResult(requestCode, resultCode, data)) return
         if ((vaultPage as? VaultPage)?.onActivityResult(
                 requestCode, resultCode) == true) return
         deps?.onActivityResultHook?.invoke(requestCode, resultCode)
+    }
+
+    // ---- vault SAF import/export ---------------------------------------
+    // ACTION_CREATE_DOCUMENT / ACTION_OPEN_DOCUMENT: the user picks the
+    // file, so no storage permission is needed and the app never sees
+    // a path. Content is the existing passphrase envelope only.
+
+    private fun safToast(message: String) {
+        android.widget.Toast.makeText(this, message,
+            android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    /** VaultPage export hook: save the encrypted envelope via SAF. */
+    internal fun launchVaultExport(envelope: String) {
+        pendingVaultExportEnvelope = envelope
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, VAULT_BACKUP_FILE_NAME)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_VAULT_EXPORT)
+        } catch (e: ActivityNotFoundException) {
+            pendingVaultExportEnvelope = null
+            safToast("未找到可用的文件保存应用，未导出备份")
+        }
+    }
+
+    /** VaultPage import hook: pick a backup file, deliver its text. */
+    internal fun launchVaultImport(onText: (String) -> Unit) {
+        pendingVaultImportCallback = onText
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Backup files may carry any provider MIME type; content is
+            // validated by the passphrase-envelope preview downstream.
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "application/json", "text/plain",
+                "application/octet-stream"))
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_VAULT_IMPORT)
+        } catch (e: ActivityNotFoundException) {
+            pendingVaultImportCallback = null
+            safToast("未找到可用的文件选择应用，未导入备份")
+        }
+    }
+
+    /** True when [requestCode] was a vault SAF round-trip. */
+    internal fun handleVaultSafResult(requestCode: Int, resultCode: Int,
+                                      data: Intent?): Boolean {
+        when (requestCode) {
+            REQUEST_VAULT_EXPORT -> {
+                val envelope = pendingVaultExportEnvelope
+                pendingVaultExportEnvelope = null
+                val uri = data?.data
+                if (resultCode != RESULT_OK || uri == null) {
+                    safToast("已取消导出密码库备份")
+                    return true
+                }
+                if (envelope == null) {
+                    safToast("导出已中断，请重新导出密码库备份")
+                    return true
+                }
+                writeVaultBackup(uri, envelope)
+                return true
+            }
+            REQUEST_VAULT_IMPORT -> {
+                val callback = pendingVaultImportCallback
+                pendingVaultImportCallback = null
+                val uri = data?.data
+                if (resultCode != RESULT_OK || uri == null) {
+                    safToast("已取消导入密码库备份")
+                    return true
+                }
+                if (callback == null) {
+                    safToast("导入已中断，请重新选择备份文件")
+                    return true
+                }
+                readVaultBackup(uri, callback)
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun writeVaultBackup(uri: Uri, envelope: String) {
+        // Provider I/O can block (cloud documents): off the main thread.
+        Thread {
+            val ok = try {
+                val stream = contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IllegalStateException("no output stream")
+                stream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
+                true
+            } catch (e: Exception) {
+                false
+            }
+            runOnUiThread {
+                safToast(if (ok) "密码库备份已导出（口令加密）"
+                    else "导出失败：无法写入所选文件，未生成备份")
+            }
+        }.start()
+    }
+
+    private fun readVaultBackup(uri: Uri, callback: (String) -> Unit) {
+        Thread {
+            var text: String? = null
+            var failure: String? = null
+            try {
+                val stream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("no input stream")
+                val bytes = stream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > VAULT_BACKUP_MAX_BYTES) {
+                            throw IllegalStateException("backup too large")
+                        }
+                    }
+                    out.toByteArray()
+                }
+                text = String(bytes, Charsets.UTF_8).trim()
+                if (text.isNullOrEmpty()) failure = "所选文件为空，未导入备份"
+            } catch (e: IllegalStateException) {
+                failure = if (e.message == "backup too large") {
+                    "备份文件过大，已拒绝导入"
+                } else {
+                    "无法读取所选文件，未导入备份"
+                }
+            } catch (e: Exception) {
+                failure = "无法读取所选文件，未导入备份"
+            }
+            val deliver = text
+            val error = failure
+            runOnUiThread {
+                if (error != null || deliver.isNullOrEmpty()) {
+                    safToast(error ?: "无法读取所选文件，未导入备份")
+                } else {
+                    // VaultPage: passphrase -> preview -> conflict choice.
+                    callback(deliver)
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {
@@ -853,6 +1015,10 @@ class MainActivity : Activity() {
                     onFillLogin = { account, webView, url ->
                         fillLogin(vaultStore, vaultGate, account, webView, url)
                     },
+                    hasVaultTotp = { id -> vaultStore.hasTotpEntry(id) },
+                    onFillTotp = { account, webView, url ->
+                        fillTotp(vaultStore, vaultGate, account, webView, url)
+                    },
                     onOpenResources = { account ->
                         showOverlay("resources", account)
                     },
@@ -872,6 +1038,27 @@ class MainActivity : Activity() {
                     onOpenLogin = { accountId -> openDashboard(accountId) },
                     profileSink = profileSink,
                     passphraseCrypto = passphraseCrypto,
+                    tokenStore = object : ImportTokenStore {
+                        override fun hasSavedToken(accountId: String): Boolean =
+                            try {
+                                resourcesStore.hasSavedToken(accountId)
+                            } catch (e: Exception) {
+                                false
+                            }
+
+                        override fun saveToken(accountId: String,
+                                               token: String) {
+                            // Existing encrypted tokens.v1 store; the
+                            // store itself hard-refuses Global API Keys
+                            // (kind + cfk_ prefix) as a second line.
+                            resourcesStore.saveToken(
+                                accountId, StoredCredentialKind.API_TOKEN,
+                                token, optIn = true)
+                        }
+
+                        override fun deleteToken(accountId: String) =
+                            resourcesStore.deleteToken(accountId)
+                    },
                 )
             },
             vaultFactory = {
@@ -881,6 +1068,12 @@ class MainActivity : Activity() {
                     accountsProvider = { accountStore.accounts },
                     paletteProvider = { palette() },
                     unlockGate = vaultGate,
+                    onExportVault = { envelope ->
+                        launchVaultExport(envelope)
+                    },
+                    onImportVaultFile = { onText ->
+                        launchVaultImport(onText)
+                    },
                 )
             },
             overlayFactory = { kind, account ->
@@ -965,6 +1158,69 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * TOTP code-step fill: exact-host whitelist, vault unlock gate,
+     * then a fresh probe — inject only on CONFIDENT detection, never
+     * auto-submit. Uncertain detection degrades to a manual-copy hint.
+     * The code/script are never logged.
+     */
+    internal fun fillTotp(vault: VaultStore,
+                          gate: VaultUnlockGate,
+                          account: Account,
+                          webView: android.webkit.WebView?,
+                          url: String) {
+        fun toast(msg: String) {
+            android.widget.Toast.makeText(this, msg,
+                android.widget.Toast.LENGTH_LONG).show()
+        }
+        if (webView == null) { toast("页面未就绪"); return }
+        if (!VaultAutofill.isAllowedTotpHostUrl(url)) {
+            toast("当前页面不是 Cloudflare 控制台，已拒绝填充验证码")
+            return
+        }
+        fun doFill() {
+            val entry = try { vault.entryFor(account.id) }
+                catch (e: Exception) { null }
+            if (entry == null || !entry.hasTotp) {
+                toast("密码库暂无此账号的 TOTP 密钥")
+                return
+            }
+            // Re-probe at inject time: the page may have moved on since
+            // the fill bar was shown.
+            webView.evaluateJavascript(
+                VaultAutofill.buildTotpProbeScript()) { probe ->
+                if (VaultAutofill.totpDetection(url, probe) !=
+                    VaultAutofill.TotpDetection.CONFIDENT
+                ) {
+                    toast("未能确认验证码输入框，请到密码库手动复制验证码")
+                    return@evaluateJavascript
+                }
+                val code = try {
+                    entry.currentTotpCode()
+                } catch (e: Exception) {
+                    null
+                }
+                if (code == null) {
+                    toast("验证码生成失败，请到密码库手动复制")
+                    return@evaluateJavascript
+                }
+                webView.evaluateJavascript(
+                    VaultAutofill.buildTotpFillScript(code)) { result ->
+                    if (result == "1") {
+                        toast("已填充验证码，请确认后提交")
+                    } else {
+                        toast("未能自动填充验证码，请到密码库手动复制")
+                    }
+                }
+            }
+        }
+        if (vault.isUnlocked) doFill()
+        else gate.authenticate(this, "解锁密码库", "填充验证码") { ok, _ ->
+            if (ok) { vault.markUnlocked(); doFill() }
+            else toast("未解锁，已取消填充验证码（可在密码库用口令解锁）")
+        }
+    }
+
     private fun Account.toUi(): AccountUi = AccountUi(
         id = id,
         name = label,
@@ -979,6 +1235,12 @@ class MainActivity : Activity() {
 
     companion object {
         const val TAG_BOTTOM_BAR = "bottom-bar"
+
+        // Vault SAF request codes (0xCF01 is the unlock gate's).
+        const val REQUEST_VAULT_EXPORT = 0xCF02
+        const val REQUEST_VAULT_IMPORT = 0xCF03
+        const val VAULT_BACKUP_FILE_NAME = "cf-multi-vault-backup.json"
+        private const val VAULT_BACKUP_MAX_BYTES = 2 * 1024 * 1024
 
         /** Test seam (Robolectric): replaces production wiring. */
         @Volatile

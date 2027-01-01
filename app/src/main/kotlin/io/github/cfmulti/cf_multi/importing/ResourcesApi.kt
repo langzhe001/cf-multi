@@ -606,10 +606,10 @@ fun parseR2Bucket(e: Map<*, *>): ResourceR2Bucket? {
  * Quota section content. Counts/D1 raw-size sum are local aggregates
  * of the verified GET lists in [snapshot] (source + fetch date are
  * shown by the UI). Official usage has no GET interface inside the
- * GET-only boundary (GraphQL Analytics is POST; D1 dataset name and
- * the R2 account-metrics path were not verified), so those lines are
- * explicit no-interface entries — never invented numbers, and no
- * free-tier limit table (not verified this slice).
+ * snapshot. Real usage comes from read-only POST GraphQL
+ * (GraphqlUsage, lz-approved); when usage is unavailable these lines
+ * stay explicit no-interface entries — never invented numbers, and no
+ * free-tier limit table (not verified).
  */
 fun quotaEntries(snapshot: ResourcesSnapshot): List<ResourceQuotaEntry> {
     val d1SizeSum = snapshot.d1Databases.items.mapNotNull { it.fileSize }

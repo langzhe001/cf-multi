@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -39,14 +40,32 @@ import java.util.concurrent.Executors
  *     onOpenLogin: (accountId: String) -> Unit, // open dashboard login flow
  *     profileSink: ProfileCookieSink? = null,   // web.ProfileWebView adapter
  *     passphraseCrypto: PassphraseCrypto? = null, // core.PassphraseEnvelope
+ *     tokenStore: ImportTokenStore? = null,       // core.ResourcesStore tokens.v1
  * )
  * ```
  * Without a sink/crypto the affected route explains it is not wired yet
  * instead of pretending to succeed (source behavior). Secrets typed here
- * are never stored beyond the text fields and are cleared on submit and
- * on detach. Call [refresh] when the account list may have changed and
+ * are cleared on submit and on detach; the only persistence is the
+ * explicit opt-in checkbox saving a verified API token into the
+ * encrypted tokens.v1 store (default unsaved; a Global API Key is
+ * hard-refused). When verification returns multiple Cloudflare
+ * accounts the user picks one — the first is never auto-applied.
+ * Call [refresh] when the account list may have changed and
  * [clearSecrets] when the page is hidden (source isActive=false rule).
  */
+
+/**
+ * Opt-in saved-token store for the import page (existing encrypted
+ * `tokens.v1`, separate from account data). Implementations must
+ * hard-refuse Global API Keys; the page additionally never offers
+ * saving for the Global Key route. Token values must not be logged.
+ */
+interface ImportTokenStore {
+    fun hasSavedToken(accountId: String): Boolean
+    /** Save a verified API token for [accountId]. Throw on refusal. */
+    fun saveToken(accountId: String, token: String)
+    fun deleteToken(accountId: String)
+}
 class ImportPage(
     private val activity: Activity,
     private val accountStore: ImportAccountStore,
@@ -54,7 +73,8 @@ class ImportPage(
     private val onOpenLogin: (accountId: String) -> Unit,
     private val profileSink: ProfileCookieSink? = null,
     private val passphraseCrypto: PassphraseCrypto? = null,
-    httpGet: TokenHttpGet = CloudflareApiHttpClient,
+    private val tokenStore: ImportTokenStore? = null,
+    private val httpGet: TokenHttpGet = CloudflareApiHttpClient,
 ) : ScrollView(activity) {
 
     private val handlers: ImportHandlers? =
@@ -82,6 +102,9 @@ class ImportPage(
     private var detectedFormat: CookieFormat? = null
     private var credentialKind = ApiCredentialKind.API_TOKEN
     private var showToken = false
+
+    /** Opt-in only; default unsaved, reset after every submit/leave. */
+    private var saveTokenOptIn = false
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -120,6 +143,7 @@ class ImportPage(
         exportPassField?.setText("")
         importPassField?.setText("")
         showToken = false
+        saveTokenOptIn = false
         detectedFormat = null
     }
 
@@ -258,7 +282,7 @@ class ImportPage(
         saved: Map<String, String>,
     ): View = routeCard(
         1, "API Token 预填",
-        "验证 Token 并预填邮箱 / Account ID，不保存 Token、不等于登录",
+        "验证 Token 并预填邮箱 / Account ID，默认不保存 Token、不等于登录",
     ) { body ->
         body.addView(segmented(
             listOf("API Token", "Global API Key"),
@@ -268,6 +292,8 @@ class ImportPage(
                 ApiCredentialKind.API_TOKEN
             } else ApiCredentialKind.GLOBAL_KEY
             showToken = false
+            // Saving is API-token-only; switching routes drops opt-in.
+            saveTokenOptIn = false
             rebuild()
         })
         body.addView(spacer(12))
@@ -298,14 +324,56 @@ class ImportPage(
         })
         body.addView(bodyText(
             if (credentialKind == ApiCredentialKind.API_TOKEN) {
-                "Token 只在内存中用于本次验证，验证后立即清除，不落盘、不等于 Dashboard 登录；" +
-                    "登录仍需 WebView 登录或 Cookie 导入。请使用权限最小的 Token。"
+                "Token 只在内存中用于本次验证，验证后立即清除输入框；默认不落盘、" +
+                    "不等于 Dashboard 登录；登录仍需 WebView 登录或 Cookie 导入。" +
+                    "请使用权限最小的 Token。验证返回多个 Cloudflare 账号时需手动选择，" +
+                    "不会自动取第一个。"
             } else {
                 "Global API Key 拥有账号全部权限且无法限权，风险远高于 API Token；" +
                     "能用权限最小的 API Token 就不要用它。它同样只在内存中用于本次验证，验证后立即清除，" +
                     "不落盘、不等于 Dashboard 登录；登录仍需 WebView 登录或 Cookie 导入。"
             },
         ))
+        body.addView(spacer(8))
+        // Opt-in save entry: unchecked by default, API token only.
+        val isApiToken = credentialKind == ApiCredentialKind.API_TOKEN
+        body.addView(CheckBox(activity).apply {
+            tag = TAG_SAVE_TOKEN
+            text = "加密保存 Token 以便刷新（tokens.v1）"
+            textSize = 14f
+            setTextColor(ink)
+            isChecked = isApiToken && saveTokenOptIn
+            isEnabled = !busy && isApiToken && tokenStore != null &&
+                selected != null
+            setOnCheckedChangeListener { _, checked ->
+                saveTokenOptIn = checked && isApiToken
+            }
+        })
+        body.addView(bodyText(
+            when {
+                !isApiToken ->
+                    "Global API Key 禁止保存（硬拒绝）：只能本次内存验证，不落盘。" +
+                        "如需保存以便刷新，请改用权限最小的 API Token。"
+                tokenStore == null ->
+                    "Token 保存尚未接线，当前只能本次验证、不保存。"
+                else ->
+                    "默认不保存。勾选后，验证通过的 Token 会加密保存到 tokens.v1" +
+                        "（与账号数据分离），供资源页刷新，可随时删除。"
+            },
+        ))
+        val savedForSelected = selected != null && tokenStore != null &&
+            try {
+                tokenStore.hasSavedToken(selected.id)
+            } catch (e: Exception) {
+                false
+            }
+        if (savedForSelected && selected != null) {
+            body.addView(spacer(8))
+            body.addView(bodyText("此账号已保存加密 Token（tokens.v1）。"))
+            body.addView(outlineButton("删除已保存 Token", !busy) {
+                confirmDeleteSavedToken(selected)
+            }.apply { tag = TAG_DELETE_SAVED_TOKEN })
+        }
         body.addView(spacer(12))
         body.addView(primaryButton("验证并预填", selected != null && !busy) {
             if (selected != null) submitToken(selected)
@@ -466,31 +534,236 @@ class ImportPage(
             notice("请先填写账号邮箱")
             return
         }
-        val h = handlers
-        if (h == null) {
-            notice("Token 验证尚未接入，未执行")
-            tokenField?.setText("")
-            return
-        }
+        if (busy) return
         val kind = credentialKind
-        runAsync(
-            action = {
-                if (kind == ApiCredentialKind.API_TOKEN) {
-                    h.applyToken(account.id, token)
-                } else {
-                    h.applyGlobalKey(account.id, email, token)
-                }
-                "已为「${account.name}」验证并预填（未保存 Token，未登录）"
-            },
-            after = {
-                // Only clear what was submitted; never eat newer input.
+        // Hard refusal, second line behind the disabled checkbox: a
+        // Global API Key is never saved, even if opt-in state leaked.
+        val optIn = saveTokenOptIn && kind == ApiCredentialKind.API_TOKEN
+        if (saveTokenOptIn && kind == ApiCredentialKind.GLOBAL_KEY) {
+            notice("Global API Key 禁止保存，已拒绝保存；仅做本次验证")
+        }
+        busy = true
+        rebuild()
+        executor.execute {
+            var outcome: TokenVerifyOutcome? = null
+            var failure: Exception? = null
+            try {
+                outcome = verifyCredential(kind, email, token)
+            } catch (e: Exception) {
+                failure = e
+            }
+            mainHandler.post {
+                // Clear only what was submitted; never eat newer input.
                 if (tokenField?.text?.toString()?.trim() == token) {
                     tokenField?.setText("")
                 }
                 showToken = false
-                onDone()
-            },
-        )
+                val verified = outcome
+                when {
+                    failure != null || verified == null -> {
+                        busy = false
+                        saveTokenOptIn = false
+                        rebuild()
+                        notice("操作失败：${failure?.message ?: failure}")
+                    }
+                    verified.accounts.size > 1 -> {
+                        // Never auto-apply the first account.
+                        showCfAccountPicker(verified.accounts) { chosen ->
+                            if (chosen == null) {
+                                busy = false
+                                saveTokenOptIn = false
+                                rebuild()
+                                notice("已取消选择，未预填，也未保存 Token")
+                            } else {
+                                applyPrefillAsync(
+                                    account, verified.email, chosen,
+                                    kind, token, optIn)
+                            }
+                        }
+                    }
+                    else -> applyPrefillAsync(
+                        account, verified.email,
+                        verified.accounts.firstOrNull(), kind, token, optIn)
+                }
+            }
+        }
+    }
+
+    private class TokenVerifyOutcome(
+        val email: String?,
+        val accounts: List<CfAccountRef>,
+    )
+
+    /**
+     * Verify + collect prefill metadata. Blocking; call off-main.
+     * Prefill fetches are best-effort (a scoped token may not read
+     * /accounts or /user — that degrades prefill, not verification),
+     * but every returned account is kept for the picker.
+     */
+    private fun verifyCredential(
+        kind: ApiCredentialKind,
+        email: String,
+        token: String,
+    ): TokenVerifyOutcome {
+        val session = TokenImportSession().apply { setToken(token) }
+        try {
+            val verifiedEmail: String?
+            val accounts: List<CfAccountRef>
+            if (kind == ApiCredentialKind.API_TOKEN) {
+                val verification = verifyApiToken(session.requireToken(), httpGet)
+                if (!verification.isActive) {
+                    val detail = verification.errors.ifEmpty {
+                        listOf("status=${verification.status ?: "unknown"}")
+                    }.joinToString("; ")
+                    throw IllegalStateException("API Token 验证未通过：$detail")
+                }
+                accounts = fetchCfAccounts {
+                    buildAccountsListRequest(session.requireToken())
+                }
+                verifiedEmail = try {
+                    val response = httpGet.get(
+                        buildUserRequest(session.requireToken()))
+                    parseCfUserEmail(response.statusCode, response.body)
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                val userResponse = httpGet.get(
+                    buildGlobalKeyUserRequest(email, session.requireToken()))
+                verifiedEmail = parseCfUserEmail(
+                    userResponse.statusCode, userResponse.body,
+                ) ?: throw IllegalStateException(
+                    "Global API Key 验证未通过（HTTP ${userResponse.statusCode}）",
+                )
+                accounts = fetchCfAccounts {
+                    buildGlobalKeyAccountsRequest(email, session.requireToken())
+                }
+            }
+            return TokenVerifyOutcome(verifiedEmail, accounts)
+        } finally {
+            session.clear()
+        }
+    }
+
+    private fun fetchCfAccounts(
+        request: () -> ApiRequestSpec,
+    ): List<CfAccountRef> = try {
+        val response = httpGet.get(request())
+        if (response.statusCode == 200) {
+            parseAccountsList(response.body).distinctBy { it.id }
+        } else {
+            emptyList()
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    /** Picker for multiple Cloudflare accounts; cancel applies nothing. */
+    private fun showCfAccountPicker(
+        accounts: List<CfAccountRef>,
+        onChosen: (CfAccountRef?) -> Unit,
+    ) {
+        val labels = accounts.map { cf ->
+            val name = cf.name.ifBlank { cf.id }
+            "$name（…${cf.id.takeLast(6)}）"
+        }.toTypedArray()
+        var delivered = false
+        fun deliver(chosen: CfAccountRef?) {
+            if (delivered) return
+            delivered = true
+            onChosen(chosen)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("选择 Cloudflare 账号")
+            .setItems(labels) { _, which -> deliver(accounts[which]) }
+            .setNegativeButton("取消") { _, _ -> deliver(null) }
+            .setOnCancelListener { deliver(null) }
+            .show()
+    }
+
+    private fun applyPrefillAsync(
+        account: ImportAccountRef,
+        email: String?,
+        chosen: CfAccountRef?,
+        kind: ApiCredentialKind,
+        token: String,
+        optIn: Boolean,
+    ) {
+        executor.execute {
+            var message: String? = null
+            var failure: Exception? = null
+            try {
+                accountStore.applyTokenPrefill(account.id, email, chosen?.id)
+                message = prefillMessage(account, chosen, kind, token, optIn)
+            } catch (e: Exception) {
+                failure = e
+            }
+            mainHandler.post {
+                busy = false
+                saveTokenOptIn = false
+                rebuild()
+                if (failure != null) {
+                    notice("操作失败：${failure.message ?: failure}")
+                } else {
+                    notice(message ?: "已验证并预填")
+                    onDone()
+                }
+            }
+        }
+    }
+
+    /**
+     * Save-on-opt-in happens only after successful verification and
+     * prefill. A save refusal (e.g. a cfk_-shaped Global Key pasted as
+     * a token, refused by the store) is reported without undoing the
+     * prefill, and never echoes the credential.
+     */
+    private fun prefillMessage(
+        account: ImportAccountRef,
+        chosen: CfAccountRef?,
+        kind: ApiCredentialKind,
+        token: String,
+        optIn: Boolean,
+    ): String {
+        val base = "已为「${account.name}」验证并预填" +
+            (chosen?.let { "（${it.name.ifBlank { it.id }}）" } ?: "") +
+            "，未登录"
+        if (!optIn) return "$base（未保存 Token）"
+        if (kind == ApiCredentialKind.GLOBAL_KEY) {
+            return "$base（Global API Key 禁止保存，已拒绝保存）"
+        }
+        val store = tokenStore
+            ?: return "$base（Token 保存尚未接线，未保存）"
+        return try {
+            store.saveToken(account.id, token)
+            "$base（Token 已加密保存到 tokens.v1）"
+        } catch (e: Exception) {
+            if (token.startsWith("cfk_")) {
+                "$base（疑似 Global API Key，禁止保存，已拒绝保存）"
+            } else {
+                "$base（Token 保存失败，未保存）"
+            }
+        }
+    }
+
+    private fun confirmDeleteSavedToken(account: ImportAccountRef) {
+        val store = tokenStore ?: return
+        AlertDialog.Builder(activity)
+            .setTitle("删除已保存 Token")
+            .setMessage(
+                "删除「${account.name}」已加密保存的 Token（tokens.v1）？" +
+                    "之后刷新资源需要重新输入 Token。账号与登录状态不受影响。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除") { _, _ ->
+                try {
+                    store.deleteToken(account.id)
+                    notice("已删除「${account.name}」保存的 Token")
+                } catch (e: Exception) {
+                    notice("删除失败，未删除已保存 Token")
+                }
+                rebuild()
+            }
+            .show()
     }
 
     private fun pasteCookies() {
@@ -867,4 +1140,9 @@ class ImportPage(
             background = null
             setOnClickListener { onClick() }
         }
+
+    companion object {
+        const val TAG_SAVE_TOKEN = "import-save-token"
+        const val TAG_DELETE_SAVED_TOKEN = "import-delete-saved-token"
+    }
 }

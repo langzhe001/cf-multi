@@ -15,6 +15,9 @@ import io.github.cfmulti.cf_multi.core.ResourceSection
 import io.github.cfmulti.cf_multi.core.ResourcesSnapshot
 import io.github.cfmulti.cf_multi.core.ResourcesStore
 import io.github.cfmulti.cf_multi.core.StoredCredentialKind
+import io.github.cfmulti.cf_multi.importing.AccountUsage
+import io.github.cfmulti.cf_multi.importing.GraphqlHttpClient
+import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
 import io.github.cfmulti.cf_multi.importing.ResourcesApi
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.importing.ResourcesPermissions
@@ -39,9 +42,13 @@ import java.util.concurrent.Executors
  *    rejects it); minimum verified read-only permissions are listed
  *    verbatim from [ResourcesPermissions].
  * Snapshot is encrypted (resources.v1) with timestamp; stale data is
- * marked 过期. Quota numbers are local aggregates with source/date;
- * official usage lines say 官方未提供只-GET 接口 instead of inventing
- * numbers (docs/resources-endpoints.md).
+ * marked 过期. Quota numbers are local aggregates with source/date.
+ * Official usage comes from read-only GraphQL Analytics POST
+ * ([GraphqlUsageApi], docs/graphql-usage.md), fetched with the same
+ * token alongside the GET lists and held in memory only (not in the
+ * snapshot); when present it replaces the snapshot's no-GET-interface
+ * quota lines, per-section errors isolated. Unverified surfaces
+ * (Pages, D1 storage) stay explicit no-interface lines.
  */
 class ResourcesPage(
     private val activity: Activity,
@@ -49,12 +56,15 @@ class ResourcesPage(
     private val store: ResourcesStore,
     private val paletteProvider: () -> CfTheme.Palette,
     private val api: ResourcesApi = ResourcesApi(ResourcesHttpClient),
+    private val usageApi: GraphqlUsageApi = GraphqlUsageApi(GraphqlHttpClient),
     private val onBack: () -> Unit = {},
 ) : FrameLayout(activity) {
 
     private val palette: CfTheme.Palette get() = paletteProvider()
     private val executor = Executors.newSingleThreadExecutor()
     private var snapshot: ResourcesSnapshot? = null
+    /** GraphQL usage, memory-only; null until a refresh fetches it. */
+    private var usage: AccountUsage? = null
     private var loading: Boolean = false
     private var statusLine: String? = null
     private val expandedZones = mutableSetOf<String>()
@@ -93,14 +103,22 @@ class ResourcesPage(
             return
         }
         loading = true
-        statusLine = "正在拉取（只读 GET）…"
+        statusLine = "正在拉取（只读 GET + GraphQL 用量）…"
         render()
         executor.execute {
             var error: String? = null
             var fresh: ResourcesSnapshot? = null
+            var freshUsage: AccountUsage? = null
             try {
                 fresh = api.fetchAll(token, account.id, cfAccountId)
                 store.saveSnapshot(fresh)
+                // Usage is per-section isolated inside fetchUsage; a
+                // failure here must not lose the saved snapshot.
+                freshUsage = try {
+                    usageApi.fetchUsage(token, cfAccountId)
+                } catch (_: Exception) {
+                    null
+                }
                 if (saveOptIn) {
                     store.saveToken(
                         account.id, StoredCredentialKind.API_TOKEN, token,
@@ -114,6 +132,7 @@ class ResourcesPage(
             activity.runOnUiThread {
                 loading = false
                 if (fresh != null) snapshot = fresh
+                if (freshUsage != null) usage = freshUsage
                 statusLine = error ?: "已更新 ${formatTime(System.currentTimeMillis())}"
                 render()
             }
@@ -319,7 +338,8 @@ class ResourcesPage(
                     activity,
                     "最小只读权限（官方核实）：" +
                         ResourcesPermissions.MINIMUM_READ_ONLY.joinToString("；") +
-                        "。" + ResourcesPermissions.NOTE,
+                        "。用量统计另需 Account > Account Analytics > Read" +
+                        "（只读 GraphQL 查询，缺此权限仅用量区报错）。",
                     13f, color = p.onSurfaceVariant,
                 ),
             )
@@ -436,8 +456,18 @@ class ResourcesPage(
         p: CfTheme.Palette,
         snap: ResourcesSnapshot,
     ): View {
-        val rows = snap.quota.map { entry ->
-            row(
+        val currentUsage = usage
+        // With GraphQL usage in hand, its verified sections replace
+        // the snapshot's no-GET-interface lines for the same usage;
+        // local aggregates (counts, D1 file_size) stay.
+        val quotaEntries = if (currentUsage == null) {
+            snap.quota
+        } else {
+            snap.quota.filter { it.label !in REPLACED_BY_GRAPHQL }
+        }
+        val rows = mutableListOf<View>()
+        quotaEntries.forEach { entry ->
+            rows += row(
                 p, R.drawable.ic_info, 6,
                 if (entry.value == null) {
                     entry.label
@@ -447,8 +477,64 @@ class ResourcesPage(
                 "${entry.note}｜来源 ${entry.source}｜" +
                     formatTime(snap.fetchedAtMillis),
             )
-        }.ifEmpty { listOf(infoRow(p, "尚无额度汇总")) }
-        return group(p, rows, title = sectionTitleText("额度汇总", snap))
+        }
+        if (currentUsage == null) {
+            rows += infoRow(
+                p,
+                "官方用量（Workers/KV/D1/R2 请求与操作量）将在拉取资源时" +
+                    "经只读 GraphQL 查询一并获取，需 Token 含 " +
+                    "Account > Account Analytics > Read。",
+            )
+        } else {
+            rows += infoRow(
+                p,
+                "官方用量（GraphQL，拉取于 " +
+                    "${formatTime(currentUsage.fetchedAtMillis)}）：" +
+                    AccountUsage.PERMISSION_NOTE,
+            )
+            currentUsage.sections.forEach { section ->
+                val subtitle = "${section.periodLabel}｜来源 " +
+                    "${section.source}｜" +
+                    formatTime(currentUsage.fetchedAtMillis) +
+                    if (section.truncated) "｜行数达上限，可能少计" else ""
+                val error = section.error
+                if (error != null) {
+                    rows += CfWidgets.row(
+                        activity, p, R.drawable.ic_warning, tint = 0,
+                        title = "${section.label}：${error.message}",
+                        subtitle = subtitle, danger = true,
+                    )
+                } else {
+                    section.lines.forEach { line ->
+                        rows += row(
+                            p, R.drawable.ic_info, 6,
+                            if (line.value == null) {
+                                "${section.label} ${line.label}：无接口"
+                            } else {
+                                "${section.label} ${line.label}：" +
+                                    formatCount(line.value)
+                            },
+                            listOfNotNull(line.note, subtitle)
+                                .joinToString("｜"),
+                        )
+                    }
+                }
+            }
+        }
+        if (rows.isEmpty()) rows += infoRow(p, "尚无额度汇总")
+        return group(p, rows, title = sectionTitleText("额度与用量", snap))
+    }
+
+    private fun formatCount(value: Long): String =
+        java.text.NumberFormat.getIntegerInstance(Locale.getDefault())
+            .format(value)
+
+    private companion object {
+        /** Snapshot quota labels superseded by GraphQL usage sections. */
+        val REPLACED_BY_GRAPHQL: Set<String> = setOf(
+            "Workers 请求量", "KV 读写/存储用量",
+            "D1 行读/行写用量", "R2 操作/存储用量",
+        )
     }
 
     private fun <T> section(

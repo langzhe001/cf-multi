@@ -247,6 +247,18 @@ class VaultStore(
     }
 
     /**
+     * True when a TOTP secret exists for [accountId]. Existence only
+     * (for arming the dashboard code-step fill bar); never returns the
+     * secret and is safe to call while locked.
+     */
+    @Synchronized
+    fun hasTotpEntry(accountId: String): Boolean = try {
+        loadDocument().entries.any { it.accountId == accountId && it.hasTotp }
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
      * Insert or replace the entry for its accountId, stamping
      * [VaultEntry.updatedAt] with the current time. The TOTP secret is
      * normalized (or parsed when an `otpauth://` URI is pasted into it,
@@ -878,23 +890,141 @@ class AndroidVaultUnlockGate(private val vault: VaultStore) : VaultUnlockGate {
 object VaultAutofill {
     const val FILL_HOST = "dash.cloudflare.com"
 
-    fun isAllowedFillUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
+    /**
+     * Code-step detection outcome. [CONFIDENT] may offer the fill bar
+     * with an inject action; [UNCERTAIN] may only show a manual-copy
+     * hint (never inject); [NONE] shows nothing.
+     */
+    enum class TotpDetection { NONE, UNCERTAIN, CONFIDENT }
+
+    private fun parseFillUri(url: String?): URI? {
+        if (url.isNullOrBlank()) return null
         val uri = try {
             URI(url.trim())
         } catch (e: Exception) {
-            return false
+            return null
         }
-        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return null
         // Exact host only: no subdomains, no suffix lookalikes, no userinfo
         // trick (dash.cloudflare.com@evil.example parses host as evil).
-        if (!FILL_HOST.equals(uri.host, ignoreCase = true)) return false
-        if (uri.userInfo != null) return false
-        if (uri.port != -1 && uri.port != 443) return false
-        val path = (uri.path ?: "").lowercase()
-        return path == "/login" || path.startsWith("/login/") ||
-            path.endsWith("/login") || path.contains("/login/")
+        if (!FILL_HOST.equals(uri.host, ignoreCase = true)) return null
+        if (uri.userInfo != null) return null
+        if (uri.port != -1 && uri.port != 443) return null
+        return uri
     }
+
+    private fun isLoginPath(path: String): Boolean =
+        path == "/login" || path.startsWith("/login/") ||
+            path.endsWith("/login") || path.contains("/login/")
+
+    fun isAllowedFillUrl(url: String?): Boolean {
+        val uri = parseFillUri(url) ?: return false
+        return isLoginPath((uri.path ?: "").lowercase())
+    }
+
+    /**
+     * Exact-host gate for the TOTP step. The code step may live on a
+     * non-login path (or an SPA transition that keeps the login path),
+     * so the path is judged by [totpDetection] instead of here; the
+     * host/scheme/port/userinfo line is identical to password fill.
+     */
+    fun isAllowedTotpHostUrl(url: String?): Boolean = parseFillUri(url) != null
+
+    /** Path segments that name a two-factor step on the exact host. */
+    fun isLikelyTotpPath(url: String?): Boolean {
+        val uri = parseFillUri(url) ?: return false
+        val path = (uri.path ?: "").lowercase()
+        return path.split('/').any { segment ->
+            segment in TOTP_PATH_SEGMENTS ||
+                segment.contains("two-factor") ||
+                segment.contains("two_factor") ||
+                segment.contains("one-time") ||
+                segment.contains("verification-code")
+        }
+    }
+
+    private val TOTP_PATH_SEGMENTS = setOf(
+        "2fa", "totp", "otp", "mfa", "authenticator", "verification",
+        "verify-code", "two-factor", "two_factor", "one-time-code",
+    )
+
+    /**
+     * Combine the URL with the [buildTotpProbeScript] result
+     * ("strong" / "weak" / "none", as returned JSON-quoted by
+     * evaluateJavascript). Injection is allowed only on [CONFIDENT]:
+     * explicit OTP input semantics on the exact host, or a generic
+     * code input on a two-factor path. Anything weaker degrades to a
+     * manual-copy hint; off-host is always [TotpDetection.NONE].
+     */
+    fun totpDetection(url: String?, probeResult: String?): TotpDetection {
+        if (!isAllowedTotpHostUrl(url)) return TotpDetection.NONE
+        val probe = probeResult?.trim()?.trim('"')?.lowercase()
+        val likelyPath = isLikelyTotpPath(url)
+        return when (probe) {
+            "strong" -> TotpDetection.CONFIDENT
+            "weak" -> when {
+                likelyPath -> TotpDetection.CONFIDENT
+                isAllowedFillUrl(url) -> TotpDetection.UNCERTAIN
+                else -> TotpDetection.NONE
+            }
+            else -> if (likelyPath) TotpDetection.UNCERTAIN
+                else TotpDetection.NONE
+        }
+    }
+
+    /**
+     * Read-only probe for a one-time-code step. Returns "strong" for
+     * explicit OTP semantics (autocomplete=one-time-code, totp/2fa/
+     * verification-code naming, or 6/8 segmented single-digit boxes),
+     * "weak" for a generic code / numeric 6-8 digit input, else
+     * "none". Reads field metadata only — never field values — and
+     * contains no secret, so its result is safe to handle/log-free.
+     */
+    fun buildTotpProbeScript(): String = """
+        (function() { /*cf-totp-probe*/
+          function visible(el) {
+            if (!el || el.disabled || el.readOnly) return false;
+            var type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (type === 'hidden' || type === 'password') return false;
+            var rects = el.getClientRects();
+            return rects && rects.length > 0;
+          }
+          var inputs = Array.prototype.slice.call(
+            document.querySelectorAll('input')).filter(visible);
+          var segmented = inputs.filter(function(el) {
+            var mode = (el.getAttribute('inputmode') || '').toLowerCase();
+            var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            return el.maxLength === 1 &&
+              (mode === 'numeric' || mode === 'decimal' ||
+               ac === 'one-time-code');
+          });
+          if (segmented.length === 6 || segmented.length === 8) {
+            return 'strong';
+          }
+          var weak = false;
+          for (var i = 0; i < inputs.length; i++) {
+            var el = inputs[i];
+            var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            if (ac === 'one-time-code') return 'strong';
+            var attrs = [
+              el.getAttribute('name') || '', el.id || '',
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('placeholder') || ''
+            ].join(' ').toLowerCase();
+            if (/(totp|two[-_ ]?factor|2fa|one[-_ ]?time|verification[-_ ]?code|authenticator)/.test(attrs)) {
+              return 'strong';
+            }
+            var mode = (el.getAttribute('inputmode') || '').toLowerCase();
+            var type = (el.getAttribute('type') || '').toLowerCase();
+            if (/(^|[^a-z])(code|otp|pin)([^a-z]|${'$'})/.test(attrs) ||
+                ((mode === 'numeric' || type === 'tel') &&
+                 (el.maxLength === 6 || el.maxLength === 8))) {
+              weak = true;
+            }
+          }
+          return weak ? 'weak' : 'none';
+        })();
+        """.trimIndent()
 
     /**
      * Script filling email + password. Returns (via evaluateJavascript)
@@ -947,7 +1077,14 @@ object VaultAutofill {
 
     /**
      * Script filling a one-time code. Never submits; the user confirms.
-     * Returns 1 when a code field was filled, 0 otherwise.
+     * Returns 1 when a code field was filled, 0 otherwise. The code is
+     * embedded as a JSON-escaped literal ([jsStringLiteral]); callers
+     * must never log the script. Selector priority is explicit (a
+     * comma selector would return document order, not priority), and
+     * segmented single-digit boxes are filled digit by digit. Only
+     * call this after [totpDetection] returned CONFIDENT on the exact
+     * host — the generic selectors at the end are for the
+     * two-factor-path + generic-input case.
      */
     fun buildTotpFillScript(code: String): String {
         require((code.length == 6 || code.length == 8) && code.all { it.isDigit() }) {
@@ -955,20 +1092,64 @@ object VaultAutofill {
         }
         val codeLiteral = jsStringLiteral(code)
         return """
-        (function() {
-          var el = document.querySelector(
-            'input[autocomplete="one-time-code"],input[name*="totp" i],' +
-            'input[name*="code" i],input[id*="code" i],' +
-            'input[inputmode="numeric"][maxlength="6"],' +
-            'input[inputmode="numeric"][maxlength="8"]');
-          if (!el) return 0;
-          var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
-          var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-          if (desc && desc.set) { desc.set.call(el, $codeLiteral); }
-          else { el.value = $codeLiteral; }
-          el.dispatchEvent(new Event('input', {bubbles: true}));
-          el.dispatchEvent(new Event('change', {bubbles: true}));
-          return 1;
+        (function() { /*cf-totp-fill*/
+          var code = $codeLiteral;
+          function visible(el) {
+            if (!el || el.disabled || el.readOnly) return false;
+            var type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (type === 'hidden' || type === 'password') return false;
+            var rects = el.getClientRects();
+            return rects && rects.length > 0;
+          }
+          function setValue(el, value) {
+            var proto = window.HTMLInputElement &&
+              window.HTMLInputElement.prototype;
+            var desc = proto &&
+              Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) { desc.set.call(el, value); }
+            else { el.value = value; }
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+          }
+          var inputs = Array.prototype.slice.call(
+            document.querySelectorAll('input')).filter(visible);
+          var segmented = inputs.filter(function(el) {
+            var mode = (el.getAttribute('inputmode') || '').toLowerCase();
+            var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            return el.maxLength === 1 &&
+              (mode === 'numeric' || mode === 'decimal' ||
+               ac === 'one-time-code');
+          });
+          if (segmented.length === code.length) {
+            for (var i = 0; i < segmented.length; i++) {
+              setValue(segmented[i], code.charAt(i));
+            }
+            segmented[segmented.length - 1].focus();
+            return 1;
+          }
+          var selectors = [
+            'input[autocomplete="one-time-code"]',
+            'input[name*="totp" i]', 'input[id*="totp" i]',
+            'input[name*="two-factor" i]', 'input[id*="two-factor" i]',
+            'input[aria-label*="verification code" i]',
+            'input[aria-label*="one-time" i]',
+            'input[name*="code" i]', 'input[id*="code" i]',
+            'input[inputmode="numeric"][maxlength="6"]',
+            'input[inputmode="numeric"][maxlength="8"]',
+            'input[type="tel"][maxlength="6"]',
+            'input[type="tel"][maxlength="8"]'
+          ];
+          for (var s = 0; s < selectors.length; s++) {
+            var candidates = document.querySelectorAll(selectors[s]);
+            for (var c = 0; c < candidates.length; c++) {
+              if (visible(candidates[c])) {
+                setValue(candidates[c], code);
+                candidates[c].focus();
+                return 1;
+              }
+            }
+          }
+          return 0;
         })();
         """.trimIndent()
     }

@@ -64,7 +64,7 @@ jobs:
                   for fail in list(tc):
                       if fail.tag in ("failure", "error") and shown < 6:
                           shown += 1
-                          print(tc.get("classname"), tc.get("name"), (fail.get("message") or "")[:200])
+                          print(tc.get("classname"), tc.get("name"), (fail.get("message") or "")[:200], " | ".join((fail.text or "").splitlines()[1:4])[:300])
           PYEOF
               grep -E "^e: |error:" /tmp/test.log | head -6; grep -A4 "What went wrong" /tmp/test.log; grep -E "FAILED" /tmp/test.log | head -3; } | head -10 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
       - name: Decode keystore (if secret set)

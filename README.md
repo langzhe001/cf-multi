@@ -1,4 +1,4 @@
-# cf-multi native (v0.2.19)
+# cf-multi native (v0.2.20)
 
 原生版：纯 Kotlin + Android Views 重写，替代 Flutter 版（v0.1.15 已从本仓移除）。
 同包名 `io.github.cfmulti.cf_multi`、versionCode 34，直接覆盖安装 Flutter 版
@@ -26,3 +26,5 @@ are byte-compatible; see docs/data-compat.md).
 Build: CI (.github/workflows/build-apk.yml) runs config parse gate, unit +
 Robolectric tests, assembleDebug, apksigner verify, size report, artifact.
 Local: `./gradlew :app:testDebugUnitTest :app:assembleDebug` (JDK 17).
+
+图标：云形轮廓基于 thesvg.org 的 Cloudflare 图标（CC0-1.0，https://thesvg.org/icon/cloudflare）修改，配雾蓝渐变底与三色账号点。本应用为非官方应用，与 Cloudflare, Inc. 无关联。

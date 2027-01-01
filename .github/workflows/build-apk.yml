@@ -1,5 +1,5 @@
 # cf-multi native: Gradle 9.3.1 / AGP 9.1.0 / Kotlin 2.4.0 / JDK 17 aligned unit.
-# Wrapper jar not in repo; CI installs fixed Gradle and generates it.
+# Wrapper jar not in repo; CI downloads the pinned Gradle distribution.
 name: Build APK
 on:
   push: { branches: [main] }
@@ -30,28 +30,25 @@ jobs:
           python3 tooling/check_config_parse.py
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with: { distribution: temurin, java-version: '17' }
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-        with: { gradle-version: "${{ env.GRADLE_VERSION }}" }
-      - name: Generate Gradle wrapper
+      - name: Install Gradle ${{ env.GRADLE_VERSION }}
         run: |
-          set -o pipefail
-          # Generate in an empty dir: running `gradle wrapper` inside the
-          # project evaluates settings/build scripts and plugin resolution,
-          # which failed the v0.2.0 run before any test could surface why.
-          mkdir -p /tmp/wrapper-gen && cd /tmp/wrapper-gen
-          if ! gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all 2>&1 | tee /tmp/wrapper.log; then
-            grep -E "What went wrong|Could not|error:|FAILED|^> " /tmp/wrapper.log | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
-          cp -r gradlew gradlew.bat gradle "$GITHUB_WORKSPACE/"
-          cd "$GITHUB_WORKSPACE" && ./gradlew --version
+          set -euo pipefail
+          # Do not rely on a PATH `gradle` or wrapper generation (both
+          # failed the v0.2.0/v0.2.1 runs at the wrapper step): download
+          # the pinned distribution and build with it directly.
+          curl -fsSL -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+          unzip -q /tmp/gradle.zip -d /tmp
+          echo "/tmp/gradle-$GRADLE_VERSION/bin" >> "$GITHUB_PATH"
+          "/tmp/gradle-$GRADLE_VERSION/bin/gradle" --version
       - name: Unit tests (JVM + Robolectric)
         run: |
           set -o pipefail
-          if ! ./gradlew :app:testDebugUnitTest 2>&1 | tee /tmp/test.log; then
+          if ! gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log; then
             grep -E "FAILED|AssertionError|expected|e: file|What went wrong|Could not|^> " /tmp/test.log | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
       - name: Assemble debug APK
         run: |
           set -o pipefail
-          if ! ./gradlew :app:assembleDebug 2>&1 | tee /tmp/build.log; then
+          if ! gradle :app:assembleDebug 2>&1 | tee /tmp/build.log; then
             grep -E "e: file|error:|FAILED|What went wrong|Unresolved|Could not|^> " /tmp/build.log | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
           find . -name '*.apk' -not -path './.git/*' -exec ls -la {} +
       - name: Rename, checksum, size report

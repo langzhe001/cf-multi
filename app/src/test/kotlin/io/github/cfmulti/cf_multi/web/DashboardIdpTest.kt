@@ -2,6 +2,7 @@ package io.github.cfmulti.cf_multi.web
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Looper
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.ui.UiTestSupport
@@ -57,6 +58,10 @@ class DashboardIdpTest {
         UiTestSupport.layout(page)
     }
 
+    // AlertDialog buttons dispatch through a Handler message; drain
+    // the main looper so the click listener + dismiss actually run.
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
     private fun dialogTexts(): List<String> =
         UiTestSupport.texts(UiTestSupport.dialogRoot())
 
@@ -82,6 +87,7 @@ class DashboardIdpTest {
         assertTrue(page.handleThirdPartyLogin("Google"))
         assertTrue(UiTestSupport.clickText(
             UiTestSupport.dialogRoot(), "取消"))
+        idle()
         assertFalse(UiTestSupport.latestDialog()!!.isShowing)
         // No browser intent, address bar untouched (still dashboard).
         assertNull(shadowOf(activity).nextStartedActivity)
@@ -97,6 +103,7 @@ class DashboardIdpTest {
         assertTrue(page.handleThirdPartyLogin("Google"))
         assertTrue(UiTestSupport.clickText(
             UiTestSupport.dialogRoot(), "打开浏览器"))
+        idle()
         val intent = shadowOf(activity).nextStartedActivity
         assertNotNull(intent)
         intent!!
@@ -109,6 +116,7 @@ class DashboardIdpTest {
         assertTrue(texts.any { it.contains("「导入」页") })
         assertTrue(UiTestSupport.clickText(
             UiTestSupport.dialogRoot(), "知道了"))
+        idle()
         page.onHostResume()
         assertFalse(UiTestSupport.latestDialog()!!.isShowing)
     }
@@ -118,6 +126,7 @@ class DashboardIdpTest {
         assertTrue(page.handleThirdPartyLogin("GitHub"))
         assertTrue(UiTestSupport.clickText(
             UiTestSupport.dialogRoot(), "改用邮箱密码"))
+        idle()
         assertFalse(UiTestSupport.latestDialog()!!.isShowing)
         assertNull(shadowOf(activity).nextStartedActivity)
         assertNotNull(UiTestSupport.findText(

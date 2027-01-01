@@ -148,7 +148,7 @@ class ImportPage(
         removeAllViews()
         root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(32))
+            setPadding(0, 0, 0, dp(120))
         }
         addView(root, LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,

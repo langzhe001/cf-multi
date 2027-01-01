@@ -54,7 +54,7 @@ class SettingsPage(
 
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, CfTheme.dp(activity, 104))
+            setPadding(0, 0, 0, CfTheme.dp(activity, 120))
         }
         column.addView(ScrollView(activity).apply {
             addView(body, LayoutParams(

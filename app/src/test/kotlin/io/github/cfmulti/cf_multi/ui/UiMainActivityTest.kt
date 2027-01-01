@@ -1,6 +1,9 @@
 package io.github.cfmulti.cf_multi.ui
 
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import io.github.cfmulti.cf_multi.MainActivity
 import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
@@ -185,5 +188,39 @@ class UiMainActivityTest {
         UiTestSupport.layout(root)
         assertNotNull(UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR))
         assertNotNull(UiTestSupport.findText(root, "主账号"))
+    }
+
+    @Test
+    fun bottomBarIconLabelCenteredAndContentClearsBar() {
+        val activity = launch()
+        val root = decor(activity)
+        // Each tab: icon above label, both horizontally centered as a
+        // group (v0.2.14 device bug: label hugged the left edge).
+        for (tag in listOf("nav-accounts", "nav-import", "nav-settings")) {
+            val item = UiTestSupport.findByTag(root, tag) as ViewGroup
+            assertEquals(2, item.childCount)
+            val icon = item.getChildAt(0)
+            val label = item.getChildAt(1)
+            val iconCenter = icon.left + icon.width / 2
+            val labelCenter = label.left + label.width / 2
+            assertTrue("$tag icon/label centers $iconCenter/$labelCenter",
+                kotlin.math.abs(iconCenter - labelCenter) <= 2)
+            assertTrue("$tag label below icon", label.top >= icon.bottom)
+            assertTrue("$tag group centered in item",
+                kotlin.math.abs(labelCenter - item.width / 2) <= 2)
+        }
+        // Settings content bottom padding clears the floating bar.
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        UiTestSupport.layout(root)
+        val bar = UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)!!
+        val barClearance = bar.height +
+            (bar.layoutParams as FrameLayout.LayoutParams).bottomMargin
+        val scroll = UiTestSupport.walk(root)
+            .filterIsInstance<ScrollView>()
+            .first { it.visibility == View.VISIBLE }
+        val body = scroll.getChildAt(0)
+        assertTrue("settings bottom padding ${body.paddingBottom} " +
+            ">= bar clearance $barClearance",
+            body.paddingBottom >= barClearance)
     }
 }

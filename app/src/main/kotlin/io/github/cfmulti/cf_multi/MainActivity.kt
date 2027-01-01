@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
@@ -118,6 +119,7 @@ class MainActivity : Activity() {
     private var importPage: View? = null
     private var dashboardPage: View? = null
     private var dashboardOpen: Boolean = false
+    private var navBarInset: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -231,7 +233,35 @@ class MainActivity : Activity() {
 
         bottomBar = buildBottomBar(p)
         backdrop.addView(bottomBar)
+        // targetSdk 36 is edge-to-edge: keep page content below the
+        // status bar and the floating bar above the navigation bar
+        // (Flutter AppBar/SafeArea did this implicitly).
+        backdrop.setOnApplyWindowInsetsListener { _, insets ->
+            val top: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                top = bars.top; bottom = bars.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+            }
+            pageHost?.setPadding(0, top, 0, 0)
+            if (bottom != navBarInset) {
+                navBarInset = bottom
+                bottomBar?.let { bar ->
+                    (bar.layoutParams as? FrameLayout.LayoutParams)?.let {
+                        it.bottomMargin = CfTheme.dp(this, 16) + bottom
+                        bar.layoutParams = it
+                    }
+                }
+            }
+            insets
+        }
         setContentView(backdrop)
+        backdrop.requestApplyInsets()
         applySystemBars(p)
     }
 
@@ -255,7 +285,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
                 marginStart = CfTheme.dp(this@MainActivity, CfTheme.GUTTER)
                 marginEnd = CfTheme.dp(this@MainActivity, CfTheme.GUTTER)
-                bottomMargin = CfTheme.dp(this@MainActivity, 16)
+                bottomMargin = CfTheme.dp(this@MainActivity, 16) + navBarInset
             }
             elevation = CfTheme.dp(this@MainActivity, 6).toFloat()
         }
@@ -282,12 +312,21 @@ class MainActivity : Activity() {
                     CfTheme.dp(this@MainActivity, 7))
                 val fg = if (selected) p.onPrimaryContainer
                     else p.onSurfaceVariant
-                addView(CfWidgets.icon(this@MainActivity, iconRes, fg, 22))
+                addView(CfWidgets.icon(this@MainActivity, iconRes, fg, 22)
+                    .apply {
+                        (layoutParams as LinearLayout.LayoutParams).gravity =
+                            Gravity.CENTER_HORIZONTAL
+                    })
                 addView(CfTheme.text(this@MainActivity, label, 12f,
                     semibold = selected,
                     color = if (selected) p.onSurface
                         else p.onSurfaceVariant).apply {
+                    gravity = Gravity.CENTER
                     setPadding(0, CfTheme.dp(this@MainActivity, 2), 0, 0)
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
                 })
                 setOnClickListener { show(page) }
             }, LinearLayout.LayoutParams(0,

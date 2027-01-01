@@ -51,7 +51,16 @@ jobs:
               echo "transient resolution failure, retrying once"
               gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log && exit 0
             fi
-            { grep -E "FAILED|AssertionError|expected|e: file|Could not" /tmp/test.log; grep -A4 "What went wrong" /tmp/test.log; } | head -40 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
+            { grep -E "FAILED|AssertionError|expected|e: file|Could not" /tmp/test.log; grep -A4 "What went wrong" /tmp/test.log; python3 - <<'PYEOF'
+          import glob, xml.etree.ElementTree as ET
+          for f in sorted(glob.glob("app/build/test-results/**/TEST-*.xml", recursive=True)):
+              for tc in ET.parse(f).getroot().iter("testcase"):
+                  for fail in list(tc):
+                      if fail.tag in ("failure", "error"):
+                          print(tc.get("classname"), tc.get("name"), (fail.get("message") or "")[:300])
+                          print("\n".join((fail.text or "").splitlines()[:6]))
+          PYEOF
+            } | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
       - name: Assemble debug APK
         run: |
           set -o pipefail

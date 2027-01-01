@@ -473,6 +473,9 @@ object CfDialogs {
         dialog.setContentView(root)
         dialog.window?.apply {
             setBackgroundDrawableResource(android.R.color.transparent)
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                setDecorFitsSystemWindows(true)
+            }
             setLayout((activity.resources.displayMetrics.widthPixels * 0.92f)
                 .toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
         }
@@ -504,6 +507,17 @@ object CfDialogs {
                 }
             })
             addView(ScrollView(activity).apply { addView(content) })
+        }
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bottom = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(android.view.WindowInsets.Type.systemBars())
+                    .bottom
+            } else {
+                @Suppress("DEPRECATION") insets.systemWindowInsetBottom
+            }
+            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight,
+                CfTheme.dp(activity, 8) + bottom)
+            insets
         }
         dialog.setContentView(root)
         dialog.window?.apply {

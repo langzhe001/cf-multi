@@ -1,7 +1,9 @@
 package io.github.cfmulti.cf_multi.ui
 
 import android.view.View
+import android.graphics.Insets
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -222,5 +224,29 @@ class UiMainActivityTest {
         assertTrue("settings bottom padding ${body.paddingBottom} " +
             ">= bar clearance $barClearance",
             body.paddingBottom >= barClearance)
+    }
+
+    @Test
+    fun statusBarInsetPushesPagesAndDashboardBelowTopBar() {
+        accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        val statusH = 80
+        val insets = WindowInsets.Builder()
+            .setInsets(WindowInsets.Type.systemBars(),
+                Insets.of(0, statusH, 0, 48))
+            .build()
+        root.dispatchApplyWindowInsets(insets)
+        UiTestSupport.layout(root)
+        // Accounts page title sits below the status bar.
+        val title = UiTestSupport.findText(root, "账号")!!
+        val loc = IntArray(2); title.getLocationOnScreen(loc)
+        assertTrue("title top ${loc[1]} >= $statusH", loc[1] >= statusH)
+        // Dashboard top bar likewise.
+        assertTrue(UiTestSupport.clickText(root, "主账号"))
+        UiTestSupport.layout(root)
+        val dash = UiTestSupport.findByTag(root, "fake-dashboard")!!
+        dash.getLocationOnScreen(loc)
+        assertTrue("dashboard top ${loc[1]} >= $statusH", loc[1] >= statusH)
     }
 }

@@ -400,8 +400,13 @@ class MainActivity : Activity() {
         bottomBar?.let { backdrop.removeView(it) }
         bottomBar = buildBottomBar(palette())
         backdrop.addView(bottomBar)
+        // Overlay pages (resources/fingerprint/MCP) live in pageHost
+        // under the backdrop bottom bar: bar over overlay occluded
+        // content and ate/deadened taps until Back (device bug).
+        // Hide the bar while any overlay or the dashboard is open.
         bottomBar?.visibility =
-            if (currentPage == Page.DASHBOARD) View.GONE else View.VISIBLE
+            if (currentPage == Page.DASHBOARD || overlayPage != null)
+                View.GONE else View.VISIBLE
     }
 
     private fun applySystemBars(p: CfTheme.Palette) {
@@ -447,6 +452,9 @@ class MainActivity : Activity() {
             if (id != null) openDashboard(id)
             return
         }
+        // Tab switch always drops any overlay first, so an overlay
+        // can never linger as a dead layer over the target tab.
+        closeOverlay()
         if (currentPage == Page.IMPORT && page != Page.IMPORT) {
             (importPage as? ImportPage)?.clearSecrets()
         }
@@ -598,9 +606,11 @@ class MainActivity : Activity() {
     }
 
     private fun closeOverlay() {
+        val had = overlayPage != null
         (overlayPage as? ResourcesPage)?.destroy()
         overlayPage?.let { pageHost?.removeView(it) }
         overlayPage = null
+        if (had) refreshBottomBar()
     }
 
     @Deprecated("Deprecated in Java")

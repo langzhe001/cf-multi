@@ -425,6 +425,19 @@ object CfSnack {
     }
 }
 
+/** ScrollView capped at [maxHeightPx] so long dialog/sheet content
+ *  scrolls instead of pushing the window off-screen. */
+internal class CappedScrollView(
+    context: android.content.Context, private val maxHeightPx: Int,
+) : ScrollView(context) {
+    override fun onMeasure(w: Int, h: Int) {
+        val capped = if (maxHeightPx > 0)
+            MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+        else h
+        super.onMeasure(w, capped)
+    }
+}
+
 /** Radius-xl dialog / bottom sheet in dialogFill, custom-built. */
 object CfDialogs {
 
@@ -444,7 +457,10 @@ object CfDialogs {
                 CfTheme.dp(activity, 24), CfTheme.dp(activity, 16))
             addView(CfTheme.text(activity, title, 20f, semibold = true,
                 color = palette.onSurface))
-            addView(ScrollView(activity).apply {
+            addView(CappedScrollView(activity,
+                (activity.resources.displayMetrics.heightPixels * 0.68f)
+                    .toInt()).apply {
+                fillViewport = true
                 addView(content)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -506,12 +522,20 @@ object CfDialogs {
                     bottomMargin = CfTheme.dp(activity, 8)
                 }
             })
-            addView(ScrollView(activity).apply { addView(content) })
+            addView(CappedScrollView(activity,
+                (activity.resources.displayMetrics.heightPixels * 0.78f)
+                    .toInt()).apply {
+                fillViewport = true
+                addView(content)
+            })
         }
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bottom = if (android.os.Build.VERSION.SDK_INT >= 30) {
-                insets.getInsets(android.view.WindowInsets.Type.systemBars())
-                    .bottom
+                maxOf(
+                    insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars()).bottom,
+                    insets.getInsets(
+                        android.view.WindowInsets.Type.ime()).bottom)
             } else {
                 @Suppress("DEPRECATION") insets.systemWindowInsetBottom
             }

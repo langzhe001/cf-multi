@@ -45,7 +45,11 @@ import io.github.cfmulti.cf_multi.R
  * removes the overlay synchronously; only the entry slides/fades,
  * scaled by the system animator-duration scale (0 = appear at once).
  * Showing while already showing replaces the current sheet. Rows
- * scroll inside a height-capped [ScrollView]; the sheet pads its
+ * scroll inside a height-capped [ScrollView] (whole sheet <= 85% of
+ * the host height, grabber/title fixed above the scroll area); the
+ * overlay is hosted by the nearest [FrameLayout] ancestor so a
+ * vertical-LinearLayout page cannot stack it below its content and
+ * push the sheet off-screen. The sheet pads its
  * bottom (and sides) by the system-bar insets it is dispatched.
  *
  * Pure framework Views, zero dependencies; icons are vector drawables
@@ -155,14 +159,24 @@ class CfSheet(
             addView(View(context), LinearLayout.LayoutParams(
                 1, CfTheme.dp(context, 4)))
         }
-        val heightBasis = if (parent.height > 0) parent.height
-            else context.resources.displayMetrics.heightPixels
-        sheet.addView(CappedScrollView(
-            context, (heightBasis * MAX_SCROLL_FRACTION).toInt()).apply {
+        val host = overlayHost(parent)
+        val screenH = context.resources.displayMetrics.heightPixels
+        val heightBasis = listOf(host.height, parent.height, screenH)
+            .filter { it > 0 }.minOrNull() ?: screenH
+        val headerPx = CfTheme.dp(context, 10 + 4) +
+            if (title.isNotBlank()) CfTheme.dp(context, 12 + 24 + 8 + 1)
+            else CfTheme.dp(context, 6)
+        val maxScroll = maxScrollHeightPx(heightBasis, headerPx +
+            CfTheme.dp(context, BASE_BOTTOM_PADDING_DP))
+        sheet.addView(CappedScrollView(context, maxScroll).apply {
             tag = TAG_SCROLL
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(rowsColumn)
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = true
+            fillViewport = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(rowsColumn, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
         }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -177,7 +191,10 @@ class CfSheet(
             if (Build.VERSION.SDK_INT >= 30) {
                 val bars = insets.getInsets(
                     android.view.WindowInsets.Type.systemBars())
-                left = bars.left; right = bars.right; bottom = bars.bottom
+                val ime = insets.getInsets(
+                    android.view.WindowInsets.Type.ime())
+                left = bars.left; right = bars.right
+                bottom = maxOf(bars.bottom, ime.bottom)
             } else {
                 @Suppress("DEPRECATION")
                 left = insets.systemWindowInsetLeft
@@ -210,8 +227,10 @@ class CfSheet(
                     event.action == KeyEvent.ACTION_UP && onBackPressed()
             }
         }
+        root.elevation = CfTheme.dp(context, 24).toFloat()
         overlay = root
-        parent.addView(root)
+        host.addView(root)
+        root.bringToFront()
         root.requestApplyInsets()
         animateIn(root, sheet)
     }
@@ -385,7 +404,41 @@ class CfSheet(
         }
     }
 
+    /**
+     * Topmost [FrameLayout] at or above [parent]. Two device bugs:
+     * (1) a MATCH_PARENT overlay added to a vertical LinearLayout
+     * (DashboardPage) is stacked after the page content, so
+     * Gravity.BOTTOM lands below the visible area (off-screen);
+     * (2) hosted inside the page frame (VaultPage), the activity
+     * bottom tab bar -- a later sibling in the root backdrop --
+     * renders over the sheet. Hosting in the root frame and adding
+     * last puts the sheet above page and tab bar alike.
+     */
+    private fun overlayHost(parent: ViewGroup): ViewGroup {
+        var host: ViewGroup = parent
+        var v: View? = parent
+        while (v != null) {
+            if (v is FrameLayout) host = v
+            v = v.parent as? View
+        }
+        return host
+    }
+
     companion object {
+        /** Whole-sheet cap: 85% of host height (landscape-safe). */
+        const val MAX_SHEET_FRACTION = 0.85f
+
+        /**
+         * Scroll-area cap so grabber+title+scroll+padding stays
+         * within [MAX_SHEET_FRACTION] of [basisPx]; never negative,
+         * and a tiny basis still leaves a usable sliver.
+         */
+        fun maxScrollHeightPx(basisPx: Int, chromePx: Int): Int {
+            if (basisPx <= 0) return 0
+            val cap = (basisPx * MAX_SHEET_FRACTION).toInt() - chromePx
+            return cap.coerceAtLeast(minOf(basisPx / 4, 48))
+        }
+
         // View tags, stable for integrator/Robolectric lookups.
         const val TAG_OVERLAY = "cf-sheet-overlay"
         const val TAG_SCRIM = "cf-sheet-scrim"
@@ -397,7 +450,6 @@ class CfSheet(
         const val TAG_DOT = "cf-sheet-dot"
 
         private const val BASE_BOTTOM_PADDING_DP = 8
-        private const val MAX_SCROLL_FRACTION = 0.72f
         private const val ENTRY_MS = 260f
         private const val MAX_ENTRY_MS = 500L
     }

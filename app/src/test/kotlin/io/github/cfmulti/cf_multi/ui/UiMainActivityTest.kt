@@ -62,6 +62,11 @@ class UiMainActivityTest {
                         tag = "fake-import"
                     }
                 },
+                overlayFactory = { kind, _ ->
+                    TextView(activity).apply {
+                        text = "overlay $kind"; tag = "fake-overlay"
+                    }
+                },
                 version = "0.2.0",
             )
         }
@@ -137,6 +142,36 @@ class UiMainActivityTest {
             UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
                 ?.visibility)
         assertNotNull(UiTestSupport.findText(root, "主账号"))
+    }
+
+    @Test
+    fun overlayHidesBottomBarBackRestoresIt() {
+        accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        val account = accounts.accounts().first()
+        // showOverlay is private; drive it reflectively (same path
+        // resources/fingerprint/MCP entries use).
+        val m = MainActivity::class.java.getDeclaredMethod(
+            "showOverlay", String::class.java,
+            io.github.cfmulti.cf_multi.core.Account::class.java)
+        m.isAccessible = true
+        m.invoke(activity, "mcp", account)
+        UiTestSupport.layout(root)
+        assertNotNull(UiTestSupport.findByTag(root, "fake-overlay"))
+        assertEquals(View.GONE,
+            UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
+                ?.visibility)
+        @Suppress("DEPRECATION")
+        activity.onBackPressed()
+        UiTestSupport.layout(root)
+        assertNull(UiTestSupport.findByTag(root, "fake-overlay"))
+        assertEquals(View.VISIBLE,
+            UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
+                ?.visibility)
+        // Tab switch still works after overlay close.
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        assertNotNull(UiTestSupport.findText(root, "控制台地址"))
     }
 
     @Test

@@ -21,6 +21,7 @@ import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
 import io.github.cfmulti.cf_multi.importing.ResourcesApi
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.importing.ResourcesPermissions
+import io.github.cfmulti.cf_multi.importing.TokenTemplate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -58,6 +59,12 @@ class ResourcesPage(
     private val api: ResourcesApi = ResourcesApi(ResourcesHttpClient),
     private val usageApi: GraphqlUsageApi = GraphqlUsageApi(GraphqlHttpClient),
     private val onBack: () -> Unit = {},
+    /**
+     * Open [url] in this account's isolated WebView (host wiring).
+     * Used by the one-click read-only Token template button; the
+     * created token is copied back manually, never scraped.
+     */
+    private val onCreateToken: (Account, String) -> Unit = { _, _ -> },
 ) : FrameLayout(activity) {
 
     private val palette: CfTheme.Palette get() = paletteProvider()
@@ -374,6 +381,33 @@ class ResourcesPage(
                         refreshWithToken(token, saveOptIn = optIn)
                     }
                 },
+            )
+            addView(spacer(12))
+            addView(
+                CfWidgets.primaryButton(
+                    activity, p, "一键创建只读 Token",
+                    iconRes = R.drawable.ic_key,
+                ) {
+                    onCreateToken(
+                        account,
+                        TokenTemplate.url(account.cloudflareAccountId),
+                    )
+                },
+            )
+            addView(spacer(8))
+            addView(
+                CfTheme.text(
+                    activity,
+                    "将在此账号的隔离控制台中打开官方 Token 模板页，" +
+                        "只读权限已自动勾选" +
+                        (account.cloudflareAccountId?.let {
+                            "，账号范围已预填此账号"
+                        } ?: "（此账号未填 account id，账号范围请在页面选择）") +
+                        "。创建后复制 Token，回到本页粘贴到上方输入框。" +
+                        "若 User > User Details > Read 未自动勾选，" +
+                        "请手动补上（官方模板未提供该项短 key）。",
+                    13f, color = p.onSurfaceVariant,
+                ),
             )
             addView(spacer(4))
             addView(

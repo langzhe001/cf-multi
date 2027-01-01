@@ -718,6 +718,36 @@ class DashboardPage(
      * [detach], account-list tap, import-page login. Resident pages
      * are reused as-is; no reload.
      */
+    /**
+     * Open [accountId]'s isolated page at [url] (e.g. the official
+     * read-only Token template). Only allowlisted dashboard URLs;
+     * anything else is refused, never loaded in a shared profile.
+     */
+    fun openAccountUrl(accountId: String, url: String): Boolean {
+        if (!WebNavPolicy.isAllowedDashboardUrl(url, extraAllowedHosts)) {
+            return false
+        }
+        val target = accountStore.byId(accountId) ?: return false
+        pool.attach()
+        if (target.id != account.id || entry == null || entry!!.dirty) {
+            try {
+                accountStore.setActive(target.id)
+            } catch (e: Exception) {
+                notice("切换失败：$e")
+                return false
+            }
+            val fresh = accountStore.byId(target.id) ?: target
+            if (!showAccount(fresh)) return false
+            onSwitchAccount(fresh.id)
+        }
+        currentUrl = url
+        if (::addressField.isInitialized && !addressField.hasFocus()) {
+            addressField.setText(url)
+        }
+        webView?.loadUrl(url)
+        return webView != null
+    }
+
     fun openAccount(accountId: String) {
         val target = accountStore.byId(accountId) ?: return
         pool.attach()

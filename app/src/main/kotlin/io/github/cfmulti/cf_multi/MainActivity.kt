@@ -502,7 +502,7 @@ class MainActivity : Activity() {
         refreshBottomBar()
     }
 
-    private fun openDashboard(accountId: String) {
+    private fun openDashboard(accountId: String, initialUrl: String? = null) {
         val d = deps ?: return
         if (!d.multiProfileSupported()) {
             // Fail closed: without MULTI_PROFILE there is no per-account
@@ -522,9 +522,9 @@ class MainActivity : Activity() {
                 }))
             return
         }
-        if (dashboardOpen) return
-        dashboardOpen = true
         val existing = dashboardPage as? DashboardPage
+        if (dashboardOpen && existing == null) return
+        dashboardOpen = true
         if (existing != null) {
             // Re-enter the pooled dashboard: resident pages are
             // reused as-is, switching only flips visibility.
@@ -536,7 +536,11 @@ class MainActivity : Activity() {
             settingsPage?.visibility = View.GONE
             existing.visibility = View.VISIBLE
             currentPage = Page.DASHBOARD
-            existing.openAccount(accountId)
+            if (initialUrl != null) {
+                existing.openAccountUrl(accountId, initialUrl)
+            } else {
+                existing.openAccount(accountId)
+            }
             refreshBottomBar()
             return
         }
@@ -548,6 +552,9 @@ class MainActivity : Activity() {
         settingsPage?.visibility = View.GONE
         page.visibility = View.VISIBLE
         currentPage = Page.DASHBOARD
+        if (initialUrl != null) {
+            (page as? DashboardPage)?.openAccountUrl(accountId, initialUrl)
+        }
         refreshBottomBar()
     }
 
@@ -1099,6 +1106,10 @@ class MainActivity : Activity() {
                         store = resourcesStore,
                         paletteProvider = { palette() },
                         onBack = { closeOverlay() },
+                        onCreateToken = { acct, url ->
+                            closeOverlay()
+                            openDashboard(acct.id, url)
+                        },
                     )
                     "fingerprint" -> FingerprintPage(
                         activity = this, accountId = account.id,

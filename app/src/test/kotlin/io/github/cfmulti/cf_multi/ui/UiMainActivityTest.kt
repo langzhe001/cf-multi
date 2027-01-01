@@ -249,4 +249,47 @@ class UiMainActivityTest {
         dash.getLocationOnScreen(loc)
         assertTrue("dashboard top ${loc[1]} >= $statusH", loc[1] >= statusH)
     }
+
+    @Test
+    fun backWalksTabsDashboardThenExitsOnlyAtAccountsRoot() {
+        accounts.seed("主账号")
+        val activity = launch()
+        val root = decor(activity)
+        // Settings tab -> back to accounts, not exit.
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        UiTestSupport.layout(root)
+        assertTrue(activity.handleBackPress())
+        assertTrue(!activity.isFinishing)
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+        // Import tab -> back to accounts.
+        UiTestSupport.findByTag(root, "nav-import")?.performClick()
+        UiTestSupport.layout(root)
+        assertTrue(activity.handleBackPress())
+        assertTrue(!activity.isFinishing)
+        // Dashboard (no WebView history) -> back to accounts.
+        assertTrue(UiTestSupport.clickText(root, "主账号"))
+        UiTestSupport.layout(root)
+        assertNotNull(UiTestSupport.findByTag(root, "fake-dashboard"))
+        assertTrue(activity.handleBackPress())
+        assertTrue(!activity.isFinishing)
+        assertNotNull(UiTestSupport.findText(root, "主账号"))
+        // Accounts root: not consumed, caller exits.
+        assertTrue(!activity.handleBackPress())
+    }
+
+    @Test
+    fun dialogBackDismissesDialogFirst() {
+        val activity = launch()
+        val root = decor(activity)
+        UiTestSupport.findByTag(root, "nav-settings")?.performClick()
+        UiTestSupport.layout(root)
+        assertTrue(UiTestSupport.clickText(root, "CF Multi"))
+        val dialog = UiTestSupport.latestDialog()
+        assertNotNull(dialog)
+        assertTrue(dialog!!.isShowing)
+        @Suppress("DEPRECATION")
+        dialog.onBackPressed()
+        assertTrue(!dialog.isShowing)
+        assertTrue(!activity.isFinishing)
+    }
 }

@@ -24,7 +24,9 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.ui.CfTheme
+import io.github.cfmulti.cf_multi.ui.CfWidgets
 
 /**
  * Account operations the dashboard needs (lib/store.dart AccountStore).
@@ -104,9 +106,9 @@ class DashboardPage(
     private val avatarView: TextView
     private val nameView: TextView
     private val subtitleView: TextView
-    private val backButton: TextView
-    private val forwardButton: TextView
-    private val refreshButton: TextView
+    private val backButton: android.widget.ImageView
+    private val forwardButton: android.widget.ImageView
+    private val refreshButton: android.widget.ImageView
     private val addressField: EditText
     private val progressBar: ProgressBar
     private val host: FrameLayout
@@ -187,7 +189,7 @@ class DashboardPage(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(4))
         }
-        header.addView(textButton("‹", "返回") { onBack() })
+        header.addView(iconButton(R.drawable.ic_chevron_left, "返回") { onBack() })
         avatarView = TextView(activity).apply {
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -215,8 +217,8 @@ class DashboardPage(
         titles.addView(nameView)
         titles.addView(subtitleView)
         header.addView(titles, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(textButton("切换账号", "切换账号") { showSwitcher() })
-        val moreButton = textButton("更多操作", "更多操作") {}
+        header.addView(iconButton(R.drawable.ic_swap_horiz, "切换账号") { showSwitcher() })
+        val moreButton = iconButton(R.drawable.ic_more_vert, "更多操作") {}
         moreButton.setOnClickListener { showMoreMenu(moreButton) }
         header.addView(moreButton)
         addView(header)
@@ -227,13 +229,15 @@ class DashboardPage(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), 0, dp(8), dp(8))
         }
-        backButton = textButton("后退", "后退") {
+        backButton = iconButton(R.drawable.ic_chevron_left, "后退") {
             if (canGoBack) webView?.goBack()
         }
-        forwardButton = textButton("前进", "前进") {
+        forwardButton = iconButton(R.drawable.ic_chevron_right, "前进") {
             if (canGoForward) webView?.goForward()
         }
-        refreshButton = textButton("刷新", "刷新") { webView?.reload() }
+        refreshButton = iconButton(R.drawable.ic_refresh, "刷新") {
+            webView?.reload()
+        }
         addressRow.addView(backButton)
         addressRow.addView(forwardButton)
         addressRow.addView(refreshButton)
@@ -314,6 +318,20 @@ class DashboardPage(
         setOnClickListener { onClick() }
     }
 
+    private fun iconButton(
+        res: Int,
+        description: String,
+        onClick: () -> Unit,
+    ): android.widget.ImageView =
+        CfWidgets.icon(activity, res, palette.primary, 22).apply {
+            contentDescription = description
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            layoutParams = LayoutParams(dp(40), dp(40))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
     private fun refreshHeader() {
         avatarView.text = account.initial
         avatarView.background = CfTheme.oval(account.displayColorValue)
@@ -328,13 +346,15 @@ class DashboardPage(
         refreshButton.isEnabled = enabled
         addressField.isEnabled = supported
         val dim = palette.ghost
-        backButton.setTextColor(if (backButton.isEnabled) palette.primary else dim)
-        forwardButton.setTextColor(
-            if (forwardButton.isEnabled) palette.primary else dim,
-        )
-        refreshButton.setTextColor(
-            if (refreshButton.isEnabled) palette.primary else dim,
-        )
+        backButton.setColorFilter(
+            if (backButton.isEnabled) palette.primary else dim)
+        forwardButton.setColorFilter(
+            if (forwardButton.isEnabled) palette.primary else dim)
+        refreshButton.setColorFilter(
+            if (refreshButton.isEnabled) palette.primary else dim)
+        backButton.alpha = if (backButton.isEnabled) 1f else 0.4f
+        forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
+        refreshButton.alpha = if (refreshButton.isEnabled) 1f else 0.4f
     }
 
     private fun attachWebView() {

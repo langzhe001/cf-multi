@@ -123,6 +123,16 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Predictive back (targetSdk 36): onBackPressed is not called;
+        // register the framework dispatcher so back walks
+        // dashboard history -> accounts tab -> exit, in that order.
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) {
+                if (!handleBackPress()) finish()
+            }
+        }
         start()
     }
 
@@ -463,20 +473,29 @@ class MainActivity : Activity() {
         dashboardPage = null
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    /** Returns true when back was consumed in-app; false only at the
+     *  accounts root, where the caller exits. Dialogs/sheets are
+     *  separate windows and consume back themselves first. */
+    internal fun handleBackPress(): Boolean {
         if (currentPage == Page.DASHBOARD) {
             val handled = (dashboardPage as? DashboardPage)
                 ?.handleSystemBack() ?: false
             if (!handled) closeDashboard()
-            return
+            return true
         }
         if (currentPage != Page.ACCOUNTS) {
             show(Page.ACCOUNTS)
-            return
+            return true
         }
-        @Suppress("DEPRECATION")
-        super.onBackPressed()
+        return false
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!handleBackPress()) {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
     }
 
     override fun onDestroy() {

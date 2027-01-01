@@ -2,15 +2,15 @@ package io.github.cfmulti.cf_multi.web
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -20,14 +20,14 @@ import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.LoginState
-import io.github.cfmulti.cf_multi.R
+import io.github.cfmulti.cf_multi.core.OpenMode
+import io.github.cfmulti.cf_multi.ui.CfSheet
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
 
@@ -38,6 +38,12 @@ import io.github.cfmulti.cf_multi.ui.CfWidgets
  * exact Dart error copy. [setLoginState] adapters must preserve the
  * source guard (native_bridge.dart): a probe UNKNOWN must not downgrade
  * a LOGGED_IN / LOGIN_PENDING account.
+ *
+ * [setLastUrl] / [setOpenPage] default to no-op ONLY so older adapters
+ * keep compiling during integration; the production adapter MUST
+ * override both (persist Account.lastUrl / openMode+customOpenUrl),
+ * otherwise last-page restore and the open-page setting silently do
+ * nothing across restarts.
  */
 interface DashboardAccountStore {
     /** All accounts, sorted by sortOrder ascending. */
@@ -46,12 +52,21 @@ interface DashboardAccountStore {
     fun activeAccountId(): String?
     fun setActive(id: String?)
     fun setLoginState(id: String, state: LoginState)
+
+    /** Persist the account's last dashboard URL (never a login URL). */
+    fun setLastUrl(id: String, url: String) {}
+
+    /** Persist open mode (+ custom URL when [OpenMode.CUSTOM]). */
+    fun setOpenPage(id: String, openMode: OpenMode, customOpenUrl: String?) {}
 }
 
 /**
  * Dashboard host page: address bar, progress, back/forward/refresh,
- * account switch sheet, clear-current-account-data. Native port of
- * lib/pages/dashboard_page.dart with exact Chinese copy.
+ * account switch sheet, overflow sheet. Resident account pages live
+ * in a [WebViewPool]: switching accounts (or leaving and returning to
+ * the dashboard) reuses the same WebView instance — no destroy, no
+ * reload — up to the settings cap (CfSettings.webViewPoolCap, 2..8,
+ * LRU recycle beyond it).
  *
  * Constructor contract (coordinator/MainActivity wiring):
  * - [activity]: host activity (dialogs, clipboard, WebView context).
@@ -59,24 +74,35 @@ interface DashboardAccountStore {
  * - [onBack]: leave the dashboard (header back affordance, unsupported
  *   panel 知道了， or system back once WebView history is exhausted —
  *   route Activity.onBackPressed to [handleSystemBack] first and call
- *   [onBack] only when it returns false).
+ *   [onBack] only when it returns false). Leaving must call [detach]
+ *   (keep the pool), NOT [destroy].
  * - [onSwitchAccount]: notified with the new account id after a
- *   successful in-page switch (the page itself recreates the WebView
- *   under the other account's isolated profile and persists the active
- *   account via the store, matching the source switcher).
+ *   successful in-page switch (active account already persisted).
  * - [initialAccountId]: account to open; defaults to the store's active
  *   account, then the first account. Throws if no account resolves —
  *   the source page likewise required an account.
  * - [dashboardUrl] / [userAgentOverride]: user settings (CfSettings);
  *   the URL is sanitized through the Cloudflare allowlist plus
  *   [extraAllowedHosts] (user-configured hosts).
+ * - [poolCap]: resident-page cap provider, wired to
+ *   CfSettings.webViewPoolCap by the host; re-read on every switch so
+ *   a settings change applies without recreating the page.
  * - [dark]: null = follow system night mode.
  * - [onLoginStateChanged]: optional probe-result observer (account list
  *   chip refresh); persistence already happens via the store.
+ * - [webViewFactory] / [webViewDestroyer]: test seams; production
+ *   leaves them null and pages come from [ProfileWebView].
+ *
+ * Lifecycle: [detach] on leaving (pool kept), [onHostResume] on return,
+ * [onTrimMemory] forwarded from the Activity, [destroy] only when the
+ * page is permanently removed (Activity destroy / theme rebuild).
+ * Before deleting an account or clearing its data elsewhere, call
+ * [removeAccount]; after an external session change (Cookie import)
+ * call [markDirty].
  *
  * If MULTI_PROFILE is unsupported the page shows the honest unsupported
  * panel (exact main.dart copy) and never creates a shared-profile
- * WebView. Call [destroy] when the page is permanently removed.
+ * WebView.
  */
 class DashboardPage(
     private val activity: Activity,
@@ -87,8 +113,15 @@ class DashboardPage(
     dashboardUrl: String = WebNavPolicy.DEFAULT_DASHBOARD_URL,
     private val userAgentOverride: String = "",
     private val extraAllowedHosts: Set<String> = emptySet(),
+    private val poolCap: () -> Int = { WebViewPool.DEFAULT_CAP },
     dark: Boolean? = null,
     private val onLoginStateChanged: ((accountId: String, state: LoginState) -> Unit)? = null,
+    webViewFactory: ((
+        accountId: String,
+        initialUrl: String,
+        callbacks: ProfileWebView.Callbacks,
+    ) -> WebView?)? = null,
+    webViewDestroyer: ((WebView?) -> Unit)? = null,
 ) : LinearLayout(activity) {
 
     private val palette: CfTheme.Palette = CfTheme.palette(
@@ -99,89 +132,81 @@ class DashboardPage(
         WebNavPolicy.sanitizeDashboardUrl(dashboardUrl, extraAllowedHosts)
 
     private var account: Account = resolveInitialAccount(initialAccountId)
-    private var webView: WebView? = null
-    private var currentUrl: String = homeUrl
-    private var title: String = ""
-    private var canGoBack: Boolean = false
-    private var canGoForward: Boolean = false
     private val supported: Boolean = ProfileWebView.isMultiProfileSupported()
 
-    // Third-party login guidance: at most one dialog per dashboard
-    // open (reset on account switch), so repeated IdP hops cannot
-    // spam dialogs. Set when the user leaves for the system browser;
-    // the next host resume then shows the Cookie-import steps once.
-    private var idpDialogShown: Boolean = false
-    private var pendingCookieImportHint: Boolean = false
+    // Snapshot mirrors for when no entry is resident (unsupported
+    // panel, IdP test path). With a resident entry these delegate to
+    // the entry so background pages keep their own state.
+    private var fallbackUrl: String = openUrlFor(account)
+    private var fallbackTitle: String = ""
+    private var fallbackIdpShown: Boolean = false
+    private var fallbackPendingHint: Boolean = false
 
-    private val avatarView: TextView
-    private val nameView: TextView
-    private val subtitleView: TextView
-    private val backButton: android.widget.ImageView
-    private val forwardButton: android.widget.ImageView
-    private val refreshButton: android.widget.ImageView
-    private val addressField: EditText
-    private val progressBar: ProgressBar
-    private val host: FrameLayout
+    private lateinit var avatarView: TextView
+    private lateinit var nameView: TextView
+    private lateinit var subtitleView: TextView
+    private lateinit var backButton: android.widget.ImageView
+    private lateinit var forwardButton: android.widget.ImageView
+    private lateinit var refreshButton: android.widget.ImageView
+    private lateinit var addressField: EditText
+    private lateinit var progressBar: ProgressBar
+    private val host: FrameLayout = FrameLayout(activity)
+    private var unsupportedPanel: View? = null
 
-    private val callbacks = object : ProfileWebView.Callbacks {
-        // Drop late callbacks from a previous account's view (source
-        // channel guard): they must never write into the current UI.
-        override fun onUrlChanged(
-            accountId: String,
-            url: String,
-            canGoBack: Boolean,
-            canGoForward: Boolean,
-        ) {
-            if (accountId != account.id) return
-            currentUrl = url
-            this@DashboardPage.canGoBack = canGoBack
-            this@DashboardPage.canGoForward = canGoForward
-            refreshNavButtons()
-            // Never stomp text the user is typing.
-            if (!addressField.hasFocus() && addressField.text.toString() != url) {
-                addressField.setText(url)
-            }
+    private val sheet = CfSheet(activity, palette)
+
+    // Built before the view tree so the snapshot getters above are
+    // safe during init; callbacks only fire once a page is obtained,
+    // after every view exists.
+    private val pool: WebViewPool = WebViewPool(
+        context = activity,
+        host = host,
+        capProvider = poolCap,
+        factory = webViewFactory ?: { accountId, url, callbacks ->
+            ProfileWebView.create(
+                context = activity,
+                accountId = accountId,
+                url = url,
+                userAgentOverride = userAgentOverride,
+                extraAllowedHosts = extraAllowedHosts,
+                callbacks = callbacks,
+            )
+        },
+        destroyer = webViewDestroyer ?: { ProfileWebView.destroy(it) },
+        onPersistLastUrl = { accountId, url ->
+            accountStore.setLastUrl(accountId, url)
+        },
+        onCurrentChanged = { refreshFromEntry(it) },
+        onLoginState = { accountId, state -> persistLoginState(accountId, state) },
+        onThirdPartyLogin = { _, provider -> handleThirdPartyLogin(provider) },
+        onDirtyRebuilt = { notice("登录状态已更新，页面已刷新") },
+        extraAllowedHosts = extraAllowedHosts,
+    )
+
+    private val entry: WebViewPool.Entry? get() = pool.currentEntry()
+    private val webView: WebView? get() = entry?.webView
+    private var currentUrl: String
+        get() = entry?.currentUrl ?: fallbackUrl
+        set(value) {
+            val e = entry
+            if (e != null) e.currentUrl = value else fallbackUrl = value
         }
-
-        override fun onTitleChanged(accountId: String, title: String) {
-            if (accountId != account.id) return
-            this@DashboardPage.title = title
-            refreshHeader()
+    private val title: String get() = entry?.title ?: fallbackTitle
+    private val canGoBack: Boolean get() = entry?.canGoBack ?: false
+    private val canGoForward: Boolean get() = entry?.canGoForward ?: false
+    private var idpDialogShown: Boolean
+        get() = entry?.idpShown ?: fallbackIdpShown
+        set(value) {
+            val e = entry
+            if (e != null) e.idpShown = value else fallbackIdpShown = value
         }
-
-        override fun onProgress(accountId: String, progress: Double) {
-            if (accountId != account.id || !progress.isFinite()) return
-            if (progress >= 1.0) {
-                progressBar.visibility = View.INVISIBLE
-            } else {
-                progressBar.visibility = View.VISIBLE
-                progressBar.progress =
-                    (progress.coerceIn(0.0, 1.0) * 1000).toInt()
-            }
+    private var pendingCookieImportHint: Boolean
+        get() = entry?.pendingCookieImportHint ?: fallbackPendingHint
+        set(value) {
+            val e = entry
+            if (e != null) e.pendingCookieImportHint = value
+            else fallbackPendingHint = value
         }
-
-        override fun onLoginState(accountId: String, state: LoginState) {
-            if (accountId != account.id) return
-            try {
-                accountStore.setLoginState(accountId, state)
-            } catch (e: Exception) {
-                // Persistence failure must not escape; next load retries.
-                return
-            }
-            onLoginStateChanged?.invoke(accountId, state)
-            accountStore.byId(accountId)?.let { refreshed ->
-                if (account.id == accountId) {
-                    account = refreshed
-                    refreshHeader()
-                }
-            }
-        }
-
-        override fun onThirdPartyLogin(accountId: String, provider: String) {
-            if (accountId != account.id) return
-            handleThirdPartyLogin(provider)
-        }
-    }
 
     init {
         orientation = VERTICAL
@@ -233,9 +258,7 @@ class DashboardPage(
         titles.addView(subtitleView)
         header.addView(titles, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         header.addView(iconButton(R.drawable.ic_swap_horiz, "切换账号") { showSwitcher() })
-        val moreButton = iconButton(R.drawable.ic_more_vert, "更多操作") {}
-        moreButton.setOnClickListener { showMoreMenu(moreButton) }
-        header.addView(moreButton)
+        header.addView(iconButton(R.drawable.ic_more_vert, "更多操作") { showOverflow() })
         addView(header)
 
         // Address row: back / forward / refresh / address field.
@@ -294,13 +317,12 @@ class DashboardPage(
         }
         addView(progressBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(2)))
 
-        host = FrameLayout(activity)
         addView(host, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         refreshHeader()
         refreshNavButtons()
-        if (supported) {
-            attachWebView()
+        if (supported || webViewFactory != null) {
+            showAccount(account)
         } else {
             showUnsupportedPanel()
         }
@@ -314,6 +336,9 @@ class DashboardPage(
             "DashboardPage requires an existing account"
         }
     }
+
+    private fun openUrlFor(target: Account): String =
+        WebViewPool.resolveOpenUrl(target, homeUrl, extraAllowedHosts)
 
     private fun dp(value: Int): Int = CfTheme.dp(activity, value)
 
@@ -348,18 +373,26 @@ class DashboardPage(
         }
 
     private fun refreshHeader() {
-        avatarView.text = account.initial
+        val display = account.displayName
+        avatarView.text = initialOf(display)
         avatarView.background = CfTheme.oval(account.displayColorValue)
-        nameView.text = account.name
+        nameView.text = display
         subtitleView.text = title.ifEmpty { account.loginState.label }
     }
 
+    private fun initialOf(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ""
+        val cp = Character.codePointAt(trimmed, 0)
+        return String(Character.toChars(cp))
+    }
+
     private fun refreshNavButtons() {
-        val enabled = supported && webView != null
+        val enabled = webView != null
         backButton.isEnabled = enabled && canGoBack
         forwardButton.isEnabled = enabled && canGoForward
         refreshButton.isEnabled = enabled
-        addressField.isEnabled = supported
+        addressField.isEnabled = enabled || supported
         val dim = palette.ghost
         backButton.setColorFilter(
             if (backButton.isEnabled) palette.primary else dim)
@@ -372,37 +405,69 @@ class DashboardPage(
         refreshButton.alpha = if (refreshButton.isEnabled) 1f else 0.4f
     }
 
-    private fun attachWebView() {
-        val hostedId = account.id
-        val created = ProfileWebView.create(
-            context = activity,
-            accountId = hostedId,
-            url = homeUrl,
-            userAgentOverride = userAgentOverride,
-            extraAllowedHosts = extraAllowedHosts,
-            callbacks = callbacks,
-        )
-        if (created == null) {
-            // Raced with support loss / blank id: fail closed, honest UI.
-            showUnsupportedPanel()
+    /** Pool callback: only ever fires for the visible entry. */
+    private fun refreshFromEntry(entry: WebViewPool.Entry) {
+        if (entry.accountId != account.id) return
+        // Never stomp text the user is typing.
+        if (!addressField.hasFocus() &&
+            addressField.text.toString() != entry.currentUrl
+        ) {
+            addressField.setText(entry.currentUrl)
+        }
+        if (entry.progress >= 1.0) {
+            progressBar.visibility = View.INVISIBLE
+        } else {
+            progressBar.visibility = View.VISIBLE
+            progressBar.progress = (entry.progress * 1000).toInt()
+        }
+        refreshHeader()
+        refreshNavButtons()
+    }
+
+    private fun persistLoginState(accountId: String, state: LoginState) {
+        try {
+            accountStore.setLoginState(accountId, state)
+        } catch (e: Exception) {
+            // Persistence failure must not escape; next load retries.
             return
         }
-        webView = created
-        host.removeAllViews()
-        host.addView(
-            created,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
+        onLoginStateChanged?.invoke(accountId, state)
+        if (account.id == accountId) {
+            accountStore.byId(accountId)?.let { refreshed ->
+                account = refreshed
+                refreshHeader()
+            }
+        }
+    }
+
+    /**
+     * Show [target]'s resident page (creating it at its resolved open
+     * URL only when not resident). False when creation failed closed.
+     */
+    private fun showAccount(target: Account): Boolean {
+        account = target
+        fallbackUrl = openUrlFor(target)
+        fallbackTitle = ""
+        val obtained = pool.obtain(target.id, fallbackUrl)
+        if (obtained == null) {
+            showUnsupportedPanel()
+            return false
+        }
+        hideUnsupportedPanel()
+        addressField.setText(obtained.currentUrl)
+        progressBar.visibility =
+            if (obtained.progress >= 1.0) View.INVISIBLE else View.VISIBLE
+        refreshHeader()
         refreshNavButtons()
+        return true
     }
 
     /** Exact main.dart unsupported copy; never a shared profile. */
     private fun showUnsupportedPanel() {
-        webView = null
-        host.removeAllViews()
+        if (unsupportedPanel != null) {
+            refreshNavButtons()
+            return
+        }
         val panel = LinearLayout(activity).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER
@@ -427,6 +492,7 @@ class DashboardPage(
             setPadding(0, dp(12), 0, dp(16))
         })
         panel.addView(textButton("知道了", "知道了") { onBack() })
+        unsupportedPanel = panel
         host.addView(
             panel,
             FrameLayout.LayoutParams(
@@ -437,12 +503,36 @@ class DashboardPage(
         refreshNavButtons()
     }
 
+    private fun hideUnsupportedPanel() {
+        unsupportedPanel?.let { host.removeView(it) }
+        unsupportedPanel = null
+    }
+
     /**
-     * System back walks WebView history first (source PopScope parity).
-     * Returns true when the press was consumed by history; the caller
-     * leaves the page (onBack) only when this returns false.
+     * Open (or switch to) [accountId] — MainActivity re-entry after
+     * [detach], account-list tap, import-page login. Resident pages
+     * are reused as-is; no reload.
+     */
+    fun openAccount(accountId: String) {
+        val target = accountStore.byId(accountId) ?: return
+        pool.attach()
+        if (target.id == account.id && entry != null && !entry!!.dirty) {
+            refreshFromEntry(entry!!)
+            return
+        }
+        switchTo(target)
+    }
+
+    /**
+     * System back: sheet first, then WebView history (source PopScope
+     * parity). Returns true when consumed; the caller leaves the page
+     * (onBack) only when this returns false.
      */
     fun handleSystemBack(): Boolean {
+        if (sheet.isShowing) {
+            sheet.onBackPressed()
+            return true
+        }
         val view = webView ?: return false
         if (view.canGoBack()) {
             view.goBack()
@@ -451,11 +541,42 @@ class DashboardPage(
         return false
     }
 
-    /** Release the hosted WebView. Profile/session data is untouched. */
+    /**
+     * Leaving the dashboard: pause the current page, keep every
+     * resident page in the pool for a reload-free return.
+     */
+    fun detach() {
+        if (sheet.isShowing) sheet.dismiss()
+        pool.detach()
+    }
+
+    /** Forwarded from Activity.onTrimMemory. */
+    fun onTrimMemory(level: Int) = pool.onTrimMemory(level)
+
+    /**
+     * Drop [accountId]'s resident page. MUST be called before the
+     * account is deleted or its profile data cleared elsewhere, so no
+     * live view writes cookies back into the wiped profile.
+     */
+    fun removeAccount(accountId: String) {
+        pool.removeAccount(accountId)
+        if (accountId == account.id) refreshNavButtons()
+    }
+
+    /**
+     * Session under [accountId] changed externally (Cookie import):
+     * rebuild its page on next switch, keeping the last URL.
+     */
+    fun markDirty(accountId: String) = pool.markDirty(accountId)
+
+    /** Resident account ids (switcher dot / diagnostics). */
+    fun residentAccountIds(): Set<String> = pool.residentIds()
+
+    /** Permanent removal: destroy every resident page. */
     fun destroy() {
-        ProfileWebView.destroy(webView)
-        webView = null
-        host.removeAllViews()
+        if (sheet.isShowing) sheet.dismiss()
+        pool.destroy()
+        hideUnsupportedPanel()
     }
 
     private fun notice(message: String) {
@@ -484,88 +605,207 @@ class DashboardPage(
         }
     }
 
-    private fun showMoreMenu(anchor: View) {
-        val menu = PopupMenu(activity, anchor)
-        menu.menu.add(0, 1, 0, "回到控制台首页")
-        menu.menu.add(0, 2, 1, "复制当前地址")
-        menu.menu.add(0, 3, 2, "清除此账号数据")
-        menu.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> submitAddress(homeUrl)
-                2 -> copyCurrentUrl()
-                3 -> confirmClearData()
-            }
-            true
+    private fun openInBrowser(url: String) {
+        if (!url.startsWith("https://")) {
+            notice("未找到可用的浏览器")
+            return
         }
-        menu.show()
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: ActivityNotFoundException) {
+            notice("未找到可用的浏览器")
+        }
     }
+
+    // ---- sheets -------------------------------------------------------
 
     private fun showSwitcher() {
         val accounts = accountStore.accounts()
-        val list = LinearLayout(activity).apply { orientation = VERTICAL }
-        lateinit var dialog: AlertDialog
-        for (candidate in accounts) {
-            val isCurrent = candidate.id == account.id
-            val row = LinearLayout(activity).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(10), dp(16), dp(10))
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    dialog.dismiss()
-                    switchTo(candidate)
-                }
-            }
-            row.addView(
-                TextView(activity).apply {
-                    text = candidate.initial
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    textSize = 16f
-                    typeface = Typeface.DEFAULT_BOLD
-                    background = CfTheme.oval(candidate.displayColorValue)
-                },
-                LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) },
-            )
-            val texts = LinearLayout(activity).apply {
-                orientation = VERTICAL
-            }
-            texts.addView(TextView(activity).apply {
-                text = candidate.name
-                textSize = 15f
-                setTextColor(palette.onSurface)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            texts.addView(TextView(activity).apply {
-                text = candidate.emailHint?.takeIf { it.isNotBlank() }
-                    ?: candidate.loginState.label
-                textSize = 12f
-                setTextColor(palette.onSurfaceVariant)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            row.addView(texts, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(TextView(activity).apply {
-                text = if (isCurrent) "当前" else candidate.loginState.label
-                textSize = 13f
-                setTextColor(
-                    if (isCurrent) palette.primary
-                    else palette.onSurfaceVariant,
+        sheet.show(
+            this,
+            "切换账号",
+            accounts.map { candidate ->
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_person,
+                    title = candidate.displayName,
+                    subtitle = candidate.emailHint?.takeIf { it.isNotBlank() }
+                        ?: candidate.loginState.label,
+                    trailingCheck = candidate.id == account.id,
+                    residentDot = pool.isResident(candidate.id),
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        switchTo(candidate)
+                    },
                 )
-            })
-            list.addView(row)
+            },
+        )
+    }
+
+    private fun showOverflow() {
+        sheet.show(
+            this,
+            "更多操作",
+            listOf(
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_dashboard,
+                    title = "回到控制台首页",
+                    subtitle = homeUrl,
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = webView != null,
+                    onClick = {
+                        sheet.dismiss()
+                        submitAddress(homeUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_edit,
+                    title = "复制当前地址",
+                    subtitle = currentUrl,
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        copyCurrentUrl()
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_open_in_browser,
+                    title = "在浏览器打开",
+                    subtitle = currentUrl,
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = currentUrl.startsWith("https://"),
+                    onClick = {
+                        sheet.dismiss()
+                        openInBrowser(currentUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_settings,
+                    title = "设置打开页",
+                    subtitle = openModeLabel(account.openMode),
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = { showOpenPageSheet() },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_cleaning,
+                    title = "清除此账号数据",
+                    subtitle = null,
+                    trailingCheck = false,
+                    residentDot = false,
+                    danger = true,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        confirmClearData()
+                    },
+                ),
+            ),
+        )
+    }
+
+    private fun openModeLabel(mode: OpenMode): String = when (mode) {
+        OpenMode.HOME -> "每次打开控制台首页"
+        OpenMode.LAST -> "上次离开的页面"
+        OpenMode.CUSTOM -> "自定义地址"
+    }
+
+    private fun showOpenPageSheet() {
+        sheet.show(
+            this,
+            "设置打开页",
+            listOf(
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_dashboard,
+                    title = "每次打开控制台首页",
+                    subtitle = homeUrl,
+                    trailingCheck = account.openMode == OpenMode.HOME,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        saveOpenPage(OpenMode.HOME, account.customOpenUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_schedule,
+                    title = "上次离开的页面",
+                    subtitle = account.lastUrl ?: "暂无记录，首次打开控制台首页",
+                    trailingCheck = account.openMode == OpenMode.LAST,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        saveOpenPage(OpenMode.LAST, account.customOpenUrl)
+                    },
+                ),
+                CfSheet.Row(
+                    iconRes = R.drawable.ic_edit,
+                    title = "自定义地址",
+                    subtitle = account.customOpenUrl ?: "只允许 https 的 cloudflare.com 域名地址",
+                    trailingCheck = account.openMode == OpenMode.CUSTOM,
+                    residentDot = false,
+                    danger = false,
+                    enabled = true,
+                    onClick = {
+                        sheet.dismiss()
+                        editCustomOpenUrl()
+                    },
+                ),
+            ),
+        )
+    }
+
+    private fun saveOpenPage(mode: OpenMode, customOpenUrl: String?) {
+        try {
+            accountStore.setOpenPage(account.id, mode, customOpenUrl)
+        } catch (e: Exception) {
+            notice("保存失败：$e")
+            return
         }
-        dialog = AlertDialog.Builder(activity)
-            .setTitle("切换账号")
-            .setView(ScrollView(activity).apply { addView(list) })
-            .create()
-        dialog.show()
+        account = accountStore.byId(account.id)
+            ?: account.copy(openMode = mode, customOpenUrl = customOpenUrl)
+        notice("打开页已设置为：${openModeLabel(mode)}")
+    }
+
+    private fun editCustomOpenUrl() {
+        val field = EditText(activity).apply {
+            hint = "https://dash.cloudflare.com/"
+            setText(account.customOpenUrl ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("自定义打开地址")
+            .setView(field)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val url = field.text.toString().trim()
+                if (!WebNavPolicy.isAllowedDashboardUrl(url, extraAllowedHosts)) {
+                    notice("只允许 https 的 cloudflare.com 域名地址")
+                    return@setPositiveButton
+                }
+                saveOpenPage(OpenMode.CUSTOM, url)
+            }
+            .show()
     }
 
     private fun switchTo(picked: Account) {
-        if (picked.id == account.id) return
+        if (picked.id == account.id && entry != null && !entry!!.dirty) return
         try {
             accountStore.setActive(picked.id)
         } catch (e: Exception) {
@@ -574,21 +814,10 @@ class DashboardPage(
         }
         // Re-read: the sheet snapshot may carry a stale login state.
         val target = accountStore.byId(picked.id) ?: picked
-        ProfileWebView.destroy(webView)
-        webView = null
-        account = target
-        currentUrl = homeUrl
-        title = ""
-        idpDialogShown = false
-        pendingCookieImportHint = false
-        canGoBack = false
-        canGoForward = false
-        progressBar.visibility = View.INVISIBLE
-        addressField.setText(currentUrl)
-        refreshHeader()
-        if (supported) attachWebView() else showUnsupportedPanel()
-        onSwitchAccount(target.id)
-        notice("已切换到账号：${picked.name}")
+        if (showAccount(target)) {
+            onSwitchAccount(target.id)
+            notice("已切换到账号：${target.displayName}")
+        }
     }
 
     /**
@@ -596,8 +825,8 @@ class DashboardPage(
      * Google et al. reject embedded WebViews with
      * disallowed_useragent). Offer the system browser, email/password
      * in this WebView, or staying put. Returns true when the dialog
-     * was shown; false when suppressed by the once-per-open guard
-     * (the navigation is blocked either way). Internal for tests.
+     * was shown; false when suppressed by the once-per-resident-page
+     * guard (the navigation is blocked either way). Internal for tests.
      */
     internal fun handleThirdPartyLogin(provider: String): Boolean {
         if (idpDialogShown) return false
@@ -642,11 +871,12 @@ class DashboardPage(
     }
 
     /**
-     * Host activity resumed. After a system-browser login trip, show
-     * the Cookie-import steps exactly once; otherwise a no-op.
-     * MainActivity forwards onResume here.
+     * Host activity resumed / dashboard re-entered: resume the
+     * resident page (no reload), then after a system-browser login
+     * trip show the Cookie-import steps exactly once.
      */
     fun onHostResume() {
+        pool.attach()
         if (!pendingCookieImportHint) return
         pendingCookieImportHint = false
         AlertDialog.Builder(activity)
@@ -671,7 +901,7 @@ class DashboardPage(
         AlertDialog.Builder(activity)
             .setTitle("清除此账号数据")
             .setMessage(
-                "将清除「${target.name}」在本机保存的 Cookie、缓存与网页存储，" +
+                "将清除「${target.displayName}」在本机保存的 Cookie、缓存与网页存储，" +
                     "登录状态会变为未登录。账号记录本身保留。",
             )
             .setNegativeButton("取消", null)
@@ -680,6 +910,9 @@ class DashboardPage(
     }
 
     private fun clearData(target: Account) {
+        // Drop the resident page BEFORE wiping the profile, so the
+        // live view cannot write cookies back (pool invariant).
+        pool.removeAccount(target.id)
         // Current profile only; other accounts' profiles are untouched.
         ProfileWebView.clearProfile(activity, target.id) { cleared ->
             if (!cleared) {
@@ -687,21 +920,26 @@ class DashboardPage(
                     "操作失败：device WebView lacks multi-profile; " +
                         "refusing shared profile",
                 )
+                if (account.id == target.id) showAccount(account)
                 return@clearProfile
             }
             try {
                 accountStore.setLoginState(target.id, LoginState.LOGGED_OUT)
             } catch (e: Exception) {
                 notice("数据已清除，但登录状态保存失败：$e")
+                if (account.id == target.id) {
+                    accountStore.byId(target.id)?.let { showAccount(it) }
+                }
                 return@clearProfile
             }
             onLoginStateChanged?.invoke(target.id, LoginState.LOGGED_OUT)
             val refreshed = accountStore.byId(target.id)
             if (refreshed != null && account.id == target.id) {
-                account = refreshed
-                refreshHeader()
+                // Fresh page in the wiped profile: lands on the
+                // resolved open URL, which redirects to login.
+                showAccount(refreshed)
             }
-            notice("已清除账号数据：${target.name}")
+            notice("已清除账号数据：${target.displayName}")
         }
     }
 

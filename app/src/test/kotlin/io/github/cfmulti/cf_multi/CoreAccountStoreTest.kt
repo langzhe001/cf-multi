@@ -1,6 +1,7 @@
 package io.github.cfmulti.cf_multi
 
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.AccountSort
 import io.github.cfmulti.cf_multi.core.AccountStore
 import io.github.cfmulti.cf_multi.core.CredentialKind
@@ -237,6 +238,7 @@ class CoreAccountStoreTest {
                 "id", "label", "email", "cloudflareAccountId", "tags",
                 "credentialKind", "colorValue", "loginState", "sortOrder",
                 "createdAt", "updatedAt", "lastVerifiedAt",
+                "note", "openMode", "customOpenUrl", "lastUrl",
             ),
             entry.keys.toList(),
         )
@@ -391,6 +393,114 @@ class CoreAccountStoreTest {
         assertEquals(a.id, reloaded.activeAccountId)
         reloaded.remove(a.id)
         assertNull(reloaded.activeAccountId)
+    }
+
+    // --- Items 6+2: note search/sort + open-page fields ------------------
+
+    @Test
+    fun searchScoresNoteOverLabelEmailAccountIdTags() {
+        val store = newStore()
+        // Manual order is the reverse of expected score order.
+        store.add(label = "taggy", tags = listOf("hit"))
+        store.add(label = "idgy", cloudflareAccountId = "hit-123")
+        store.add(label = "mailgy", email = "hit@example.com")
+        store.add(label = "hit-label")
+        store.add(label = "plain", note = "my HIT note")
+        store.add(label = "nomatch")
+        assertEquals(
+            listOf("plain", "hit-label", "mailgy", "idgy", "taggy"),
+            store.search("hit").map { it.label },
+        )
+        // Same score: manual order breaks the tie.
+        val ties = newStore()
+        ties.add(label = "first", note = "hit one")
+        ties.add(label = "second", note = "hit two")
+        assertEquals(
+            listOf("first", "second"),
+            ties.search("hit").map { it.label },
+        )
+    }
+
+    @Test
+    fun labelSortUsesDisplayNameNoteFirst() {
+        val store = newStore()
+        store.add(label = "zebra")
+        store.add(label = "apple", note = "zulu-note")
+        store.add(label = "mango")
+        assertEquals(
+            listOf("mango", "zebra", "apple"),
+            store.sorted(AccountSort.LABEL_ASC).map { it.label },
+        )
+        assertEquals(
+            listOf("apple", "zebra", "mango"),
+            store.sorted(AccountSort.LABEL_DESC).map { it.label },
+        )
+        // Manual order untouched.
+        assertEquals(
+            listOf("zebra", "apple", "mango"),
+            store.accounts.map { it.label },
+        )
+    }
+
+    @Test
+    fun updateMergesNoteAndOpenFieldsAndSetLastUrlIsPassive() {
+        val kv = InMemoryKvStore()
+        val store = newStore(kv)
+        val a = store.add(
+            label = "A", note = "old", openMode = OpenMode.LAST,
+            lastUrl = "https://dash.cloudflare.com/keep",
+        )
+        assertEquals("old", a.note)
+        assertEquals(OpenMode.LAST, a.openMode)
+        // Stale edit (blank lastUrl) must not wipe the resume position.
+        val merged = store.update(
+            a.copy(
+                note = " new note ", openMode = OpenMode.CUSTOM,
+                customOpenUrl = "https://dash.cloudflare.com/c", lastUrl = "",
+            ),
+        )!!
+        assertEquals("new note", merged.note)
+        assertEquals(OpenMode.CUSTOM, merged.openMode)
+        assertEquals("https://dash.cloudflare.com/c", merged.customOpenUrl)
+        assertEquals("https://dash.cloudflare.com/keep", merged.lastUrl)
+        // updateNoteAndOpen + invalid mode -> home; unknown id -> null.
+        val prefs = store.updateNoteAndOpen(a.id, "n2", OpenMode.HOME, "")!!
+        assertEquals(OpenMode.HOME, prefs.openMode)
+        assertNull(store.updateNoteAndOpen("missing", "n", OpenMode.HOME, ""))
+        // setLastUrl does not bump updatedAt and survives save/load.
+        val before = store.getById(a.id)!!.updatedAtMillis
+        store.setLastUrl(a.id, " https://dash.cloudflare.com/last ")
+        assertEquals(before, store.getById(a.id)!!.updatedAtMillis)
+        assertNull(store.setLastUrl("missing", "https://dash.cloudflare.com/"))
+        store.save()
+        val reloaded = newStore(kv)
+        reloaded.load()
+        val restored = reloaded.accounts.single()
+        assertEquals("n2", restored.note)
+        assertEquals("https://dash.cloudflare.com/last", restored.lastUrl)
+    }
+
+    @Test
+    fun persistentSetLastUrlPersistsWithoutNotifying() {
+        val kv = InMemoryKvStore()
+        val store = PersistentAccountStore(kv)
+        store.load()
+        val a = store.addCore(label = "A", note = "备注", openMode = OpenMode.LAST)
+        var notified = 0
+        store.onChanged = { notified++ }
+        store.setLastUrl(a.id, "https://dash.cloudflare.com/x")
+        assertEquals(0, notified)
+        store.updateNoteAndOpen(
+            a.id, "备注2", OpenMode.CUSTOM, "https://dash.cloudflare.com/y",
+        )
+        assertEquals(1, notified)
+        val reloaded = PersistentAccountStore(kv)
+        reloaded.load()
+        val restored = reloaded.byId(a.id)!!
+        assertEquals("备注2", restored.note)
+        assertEquals(OpenMode.CUSTOM, restored.openMode)
+        assertEquals("https://dash.cloudflare.com/y", restored.customOpenUrl)
+        assertEquals("https://dash.cloudflare.com/x", restored.lastUrl)
     }
 
     private inline fun <reified T : Throwable> assertThrows(block: () -> Unit) {

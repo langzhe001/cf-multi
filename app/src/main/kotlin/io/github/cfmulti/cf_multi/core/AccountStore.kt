@@ -54,6 +54,10 @@ class AccountStore(
         tags: List<String> = emptyList(),
         credentialKind: CredentialKind = CredentialKind.NONE,
         colorValue: Int? = null,
+        note: String = "",
+        openMode: OpenMode = OpenMode.HOME,
+        customOpenUrl: String = "",
+        lastUrl: String = "",
     ): Account {
         val cleanLabel = label.trim()
         require(cleanLabel.isNotEmpty()) { "label must not be empty" }
@@ -81,6 +85,10 @@ class AccountStore(
             sortOrder = accountsList.size,
             createdAtMillis = now,
             updatedAtMillis = now,
+            note = Account.normalizeNote(note).ifBlank { null },
+            openMode = openMode,
+            customOpenUrl = customOpenUrl.trim().ifBlank { null },
+            lastUrl = lastUrl.trim().ifBlank { null },
         )
         accountsList.add(account)
         return account
@@ -124,8 +132,46 @@ class AccountStore(
             colorValue = edit.colorValue,
             sortOrder = existing.sortOrder, // order changes go through reorder()
             updatedAtMillis = nowMillis(),
+            // Note/open-page fields are user-editable, so the edit wins.
+            // lastUrl is passive state: keep the stored value unless the
+            // edit carries a non-blank one, so a stale UI snapshot cannot
+            // wipe the resume position.
+            note = Account.normalizeNote(edit.note ?: "").ifBlank { null },
+            openMode = edit.openMode,
+            customOpenUrl = edit.customOpenUrl?.trim()?.ifBlank { null },
+            lastUrl = edit.lastUrl?.trim()?.ifBlank { null } ?: existing.lastUrl,
         )
         return replace(edit.id) { merged }
+    }
+
+    /** Set note + open-page prefs (items 6+2). Null = unknown id. */
+    @Synchronized
+    fun updateNoteAndOpen(
+        id: String,
+        note: String,
+        openMode: OpenMode,
+        customOpenUrl: String,
+    ): Account? {
+        if (getById(id) == null) return null
+        return replace(id) {
+            it.copy(
+                note = Account.normalizeNote(note).ifBlank { null },
+                openMode = openMode,
+                customOpenUrl = customOpenUrl.trim().ifBlank { null },
+                updatedAtMillis = nowMillis(),
+            )
+        }
+    }
+
+    /**
+     * Record the last visited URL (item 2). Passive: does NOT bump
+     * updatedAt, so UPDATED_DESC order is unaffected by browsing.
+     * Caller validates the URL allowlist before storing. Null = unknown.
+     */
+    @Synchronized
+    fun setLastUrl(id: String, lastUrl: String): Account? {
+        if (getById(id) == null) return null
+        return replace(id) { it.copy(lastUrl = lastUrl.trim()) }
     }
 
     @Synchronized
@@ -169,20 +215,28 @@ class AccountStore(
     }
 
     /**
-     * Case-insensitive substring search over label/email/account id/tags.
-     * Empty query returns everything in manual order.
+     * Case-insensitive substring search, scored by field priority
+     * (item 6): note > label > email > account id > tags. Lower score
+     * first; ties keep manual order. Empty query = all, manual order.
      */
     @Synchronized
     fun search(query: String): List<Account> {
         val q = query.trim().lowercase()
         val all = sorted(AccountSort.MANUAL)
         if (q.isEmpty()) return all
-        return all.filter { a ->
-            a.label.lowercase().contains(q) ||
-                (a.email?.lowercase()?.contains(q) ?: false) ||
-                (a.cloudflareAccountId?.lowercase()?.contains(q) ?: false) ||
-                a.tags.any { it.lowercase().contains(q) }
+        fun score(a: Account): Int = when {
+            (a.note ?: "").lowercase().contains(q) -> 0
+            a.label.lowercase().contains(q) -> 1
+            a.email?.lowercase()?.contains(q) == true -> 2
+            a.cloudflareAccountId?.lowercase()?.contains(q) == true -> 3
+            a.tags.any { it.lowercase().contains(q) } -> 4
+            else -> Int.MAX_VALUE
         }
+        return all
+            .map { it to score(it) }
+            .filter { it.second != Int.MAX_VALUE }
+            .sortedWith(compareBy({ it.second }, { it.first.sortOrder }))
+            .map { it.first }
     }
 
     /** Non-mutating sorted view. */
@@ -191,9 +245,16 @@ class AccountStore(
         val list = ArrayList(accountsList)
         when (sort) {
             AccountSort.MANUAL -> list.sortBy { it.sortOrder }
-            AccountSort.LABEL_ASC -> list.sortBy { it.label.lowercase() }
-            AccountSort.LABEL_DESC ->
-                list.sortByDescending { it.label.lowercase() }
+            // LABEL sorts follow the note-first display name (item 6);
+            // stable sort over manual order keeps ties in manual order.
+            AccountSort.LABEL_ASC -> {
+                list.sortBy { it.sortOrder }
+                list.sortBy { it.displayName.lowercase() }
+            }
+            AccountSort.LABEL_DESC -> {
+                list.sortBy { it.sortOrder }
+                list.sortByDescending { it.displayName.lowercase() }
+            }
             AccountSort.UPDATED_DESC ->
                 list.sortByDescending { it.updatedAtMillis }
             AccountSort.CREATED_ASC -> list.sortBy { it.createdAtMillis }
@@ -524,6 +585,10 @@ class PersistentAccountStore(
         tags: List<String> = emptyList(),
         credentialKind: CredentialKind = CredentialKind.NONE,
         colorValue: Int? = null,
+        note: String = "",
+        openMode: OpenMode = OpenMode.HOME,
+        customOpenUrl: String = "",
+        lastUrl: String = "",
     ): Account {
         val snapshot = core.accounts
         val created = core.add(
@@ -533,6 +598,10 @@ class PersistentAccountStore(
             tags = tags,
             credentialKind = credentialKind,
             colorValue = colorValue,
+            note = note,
+            openMode = openMode,
+            customOpenUrl = customOpenUrl,
+            lastUrl = lastUrl,
         )
         commit(snapshot)
         return core.getById(created.id) ?: created
@@ -543,6 +612,38 @@ class PersistentAccountStore(
         val snapshot = core.accounts
         core.update(account) ?: return
         commit(snapshot)
+    }
+
+    /** Persist note + open-page prefs. No-op on unknown id. */
+    @Synchronized
+    fun updateNoteAndOpen(
+        id: String,
+        note: String,
+        openMode: OpenMode,
+        customOpenUrl: String,
+    ) {
+        val snapshot = core.accounts
+        core.updateNoteAndOpen(id, note, openMode, customOpenUrl) ?: return
+        commit(snapshot)
+    }
+
+    /**
+     * Persist lastUrl (debounced by caller). Deliberately does NOT fire
+     * onChanged: browsing must not rebuild the account list. Rolls back
+     * and rethrows on save failure, like every other mutation.
+     */
+    @Synchronized
+    fun setLastUrl(id: String, lastUrl: String) {
+        val existing = core.getById(id) ?: return
+        if (existing.lastUrl == lastUrl.trim()) return
+        val snapshot = core.accounts
+        core.setLastUrl(id, lastUrl)
+        try {
+            core.save()
+        } catch (e: Exception) {
+            core.replaceAll(snapshot)
+            throw e
+        }
     }
 
     @Synchronized

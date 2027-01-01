@@ -125,6 +125,8 @@ private fun Account.toMetadata(): MetadataAccount = MetadataAccount(
     createdAt = IsoTime.formatUtc(createdAtMillis),
     updatedAt = IsoTime.formatUtc(updatedAtMillis),
     lastVerifiedAt = lastVerifiedAtMillis?.let { IsoTime.formatUtc(it) },
+    note = note ?: "", openMode = openMode.wireName,
+    customOpenUrl = customOpenUrl ?: "", lastUrl = lastUrl ?: "",
 )
 
 private fun MetadataAccount.toCoreAccount(): Account = Account(
@@ -140,6 +142,10 @@ private fun MetadataAccount.toCoreAccount(): Account = Account(
     createdAtMillis = IsoTime.parseToMillis(createdAt) ?: 0L,
     updatedAtMillis = IsoTime.parseToMillis(updatedAt) ?: 0L,
     lastVerifiedAtMillis = lastVerifiedAt?.let { IsoTime.parseToMillis(it) },
+    note = note.ifBlank { null },
+    openMode = io.github.cfmulti.cf_multi.core.OpenMode.fromWireName(openMode),
+    customOpenUrl = customOpenUrl.ifBlank { null },
+    lastUrl = lastUrl.ifBlank { null },
 )
 
 /** web.ProfileWebView forward; fail-closed on MULTI_PROFILE. */

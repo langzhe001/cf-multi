@@ -8,6 +8,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.web.SharedStaticCache
 
@@ -29,6 +30,14 @@ class SettingsPage(
     /** Shared static-asset cache occupancy in bytes (display only). */
     private val sharedCacheSizeBytes: () -> Long = { 0 },
     private val version: String = "0.2.0",
+    /**
+     * Resident dashboard page cap (CfSettings.webViewPoolCap, 2..8).
+     * Wired by the host until SettingsUi carries the field; the row
+     * always displays [poolCapProvider]'s value, never a local guess.
+     */
+    private val poolCapProvider: () -> Int = { 4 },
+    /** Persist a new cap; null = not wired yet (row is display-only). */
+    private val onPoolCapChanged: ((Int) -> Unit)? = null,
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
@@ -120,6 +129,7 @@ class SettingsPage(
                     null
                 }
             },
+            poolCapRow(p),
         )))
 
         // 外观
@@ -231,6 +241,57 @@ class SettingsPage(
                 showAbout()
             },
         )))
+    }
+
+    /**
+     * 常驻控制台数量 (webViewPoolCap): how many account pages stay
+     * resident for reload-free switching, 2..8, LRU recycle beyond.
+     * Stepper writes through [onPoolCapChanged] and re-reads the
+     * provider on refresh, so the shown value is the persisted one.
+     */
+    private fun poolCapRow(p: CfTheme.Palette): View {
+        val cap = poolCapProvider().coerceIn(2, 8)
+        fun stepButton(label: String, description: String,
+                       delta: Int): TextView =
+            CfTheme.text(activity, label, 18f, color = p.primary).apply {
+                contentDescription = description
+                gravity = Gravity.CENTER
+                setPadding(CfTheme.dp(activity, 12), CfTheme.dp(activity, 6),
+                    CfTheme.dp(activity, 12), CfTheme.dp(activity, 6))
+                isClickable = true
+                isFocusable = true
+                val next = (cap + delta).coerceIn(2, 8)
+                isEnabled = onPoolCapChanged != null && next != cap
+                alpha = if (isEnabled) 1f else 0.35f
+                setOnClickListener {
+                    val change = onPoolCapChanged ?: return@setOnClickListener
+                    try {
+                        change(next)
+                    } catch (e: Exception) {
+                        CfSnack.show(activity, palette,
+                            "保存失败：${msg(e)}")
+                        return@setOnClickListener
+                    }
+                    refresh()
+                }
+            }
+        val stepper = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(stepButton("−", "减少常驻数量", -1))
+            addView(CfTheme.text(activity, "$cap 个", 15f,
+                color = p.onSurface).apply {
+                tag = TAG_POOL_CAP_VALUE
+                gravity = Gravity.CENTER
+                minWidth = CfTheme.dp(activity, 44)
+            })
+            addView(stepButton("+", "增加常驻数量", +1))
+        }
+        return CfWidgets.row(activity, p, R.drawable.ic_swap_horiz,
+            tint = 2,
+            title = "常驻控制台数量",
+            subtitle = "切换账号不重新加载；超出后回收最久未用的页面",
+            trailing = stepper)
     }
 
     /** Group card with hairline dividers inset 60dp between rows. */
@@ -350,4 +411,8 @@ class SettingsPage(
     }
 
     private fun msg(e: Exception): String = e.message ?: e.javaClass.simpleName
+
+    companion object {
+        const val TAG_POOL_CAP_VALUE = "pool-cap-value"
+    }
 }

@@ -20,6 +20,7 @@ import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
 import io.github.cfmulti.cf_multi.core.EncryptedFileKvStore
 import io.github.cfmulti.cf_multi.core.IsoTime
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.PassphraseEnvelope
 import io.github.cfmulti.cf_multi.core.PersistentAccountStore
 import io.github.cfmulti.cf_multi.core.SettingsStore
@@ -239,6 +240,11 @@ class MainActivity : Activity() {
                     applicationContext)
             },
             version = d.version,
+            poolCapProvider = { d.settingsGateway.settings().webViewPoolCap },
+            onPoolCapChanged = { cap ->
+                val s = d.settingsGateway.settings()
+                d.settingsGateway.update(s.copy(webViewPoolCap = cap))
+            },
         )
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
@@ -404,6 +410,13 @@ class MainActivity : Activity() {
         if (currentPage == Page.IMPORT && page != Page.IMPORT) {
             (importPage as? ImportPage)?.clearSecrets()
         }
+        if (currentPage == Page.DASHBOARD && page != Page.DASHBOARD) {
+            // Leaving the dashboard keeps resident pages pooled;
+            // only destroyDashboard() (theme rebuild / Activity
+            // destroy) tears them down.
+            (dashboardPage as? DashboardPage)?.detach()
+            dashboardOpen = false
+        }
         // Drop focus on every tab switch so the keyboard cannot stay up
         // over the next tab (main.dart onDestinationSelected).
         currentFocus?.clearFocus()
@@ -453,7 +466,22 @@ class MainActivity : Activity() {
         }
         if (dashboardOpen) return
         dashboardOpen = true
-        destroyDashboard()
+        val existing = dashboardPage as? DashboardPage
+        if (existing != null) {
+            // Re-enter the pooled dashboard: resident pages are
+            // reused as-is, switching only flips visibility.
+            if (existing.parent == null) {
+                pageHost?.addView(existing, matchParent())
+            }
+            accountPage?.visibility = View.GONE
+            importPage?.visibility = View.GONE
+            settingsPage?.visibility = View.GONE
+            existing.visibility = View.VISIBLE
+            currentPage = Page.DASHBOARD
+            existing.openAccount(accountId)
+            refreshBottomBar()
+            return
+        }
         val page = d.dashboardFactory(accountId)
         dashboardPage = page
         pageHost?.addView(page, matchParent())
@@ -466,11 +494,15 @@ class MainActivity : Activity() {
     }
 
     private fun closeDashboard() {
-        destroyDashboard()
+        // Detach, do not destroy: resident account pages stay pooled
+        // so returning to the dashboard does not reload them.
+        (dashboardPage as? DashboardPage)?.detach()
+        dashboardPage?.visibility = View.GONE
         dashboardOpen = false
         show(Page.ACCOUNTS)
     }
 
+    /** Permanent teardown (theme rebuild / Activity destroy) only. */
     private fun destroyDashboard() {
         (dashboardPage as? DashboardPage)?.destroy()
         dashboardPage?.let { pageHost?.removeView(it) }
@@ -507,6 +539,20 @@ class MainActivity : Activity() {
         // After a system-browser third-party login trip, the
         // dashboard shows the Cookie-import steps once.
         (dashboardPage as? DashboardPage)?.onHostResume()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Shed resident dashboard pages under memory pressure; the
+        // current page is kept (see WebViewPool.onTrimMemory).
+        (dashboardPage as? DashboardPage)?.onTrimMemory(level)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        (dashboardPage as? DashboardPage)?.onTrimMemory(
+            android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
     override fun onDestroy() {
@@ -546,6 +592,9 @@ class MainActivity : Activity() {
                     email = account.emailHint,
                     cloudflareAccountId = account.cfAccountId,
                     colorValue = account.colorValue,
+                    note = account.note,
+                    openMode = account.openMode,
+                    customOpenUrl = account.customOpenUrl,
                 ))
             }
             override fun delete(id: String) = accountStore.remove(id)
@@ -560,13 +609,14 @@ class MainActivity : Activity() {
             override fun settings(): SettingsUi =
                 settingsStore.settings.let {
                     SettingsUi(it.dashboardUrl, it.userAgentOverride,
-                        it.themeModeIndex)
+                        it.themeModeIndex, it.effectiveWebViewPoolCap)
                 }
             override fun update(settings: SettingsUi) {
                 settingsStore.update(CfSettings(
                     dashboardUrl = settings.dashboardUrl,
                     userAgentOverride = settings.userAgentOverride,
                     themeModeIndex = settings.themeModeIndex,
+                    webViewPoolCap = settings.webViewPoolCap,
                 ))
             }
         }
@@ -577,6 +627,14 @@ class MainActivity : Activity() {
             override fun activeAccountId(): String? =
                 accountStore.activeAccountId
             override fun setActive(id: String?) = accountStore.setActive(id)
+            override fun setLastUrl(id: String, url: String) =
+                accountStore.setLastUrl(id, url)
+            override fun setOpenPage(id: String, openMode: OpenMode,
+                                     customOpenUrl: String?) {
+                val a = accountStore.byId(id) ?: return
+                accountStore.updateNoteAndOpen(id, a.note ?: "", openMode,
+                    customOpenUrl ?: "")
+            }
             override fun setLoginState(id: String, state: LoginState) {
                 // Core guard: probe UNKNOWN never downgrades a verified
                 // or pending login (native_bridge.dart parity).
@@ -617,6 +675,9 @@ class MainActivity : Activity() {
                         lastVerifiedAt = a.lastVerifiedAtMillis?.let {
                             IsoTime.formatUtc(it)
                         },
+                        note = a.note ?: "", openMode = a.openMode.wireName,
+                        customOpenUrl = a.customOpenUrl ?: "",
+                        lastUrl = a.lastUrl ?: "",
                     )
                 }
             override fun replaceAllFromImport(
@@ -637,6 +698,10 @@ class MainActivity : Activity() {
                             IsoTime.parseToMillis(m.updatedAt) ?: 0L,
                         lastVerifiedAtMillis =
                             m.lastVerifiedAt?.let { IsoTime.parseToMillis(it) },
+                        note = m.note.ifBlank { null },
+                        openMode = OpenMode.fromWireName(m.openMode),
+                        customOpenUrl = m.customOpenUrl.ifBlank { null },
+                        lastUrl = m.lastUrl.ifBlank { null },
                     )
                 })
             }
@@ -659,8 +724,10 @@ class MainActivity : Activity() {
                     throw IllegalStateException(
                         "没有 Cookie 写入隔离空间（域名不匹配），导入未生效。")
                 }
+                (dashboardPage as? DashboardPage)?.markDirty(accountId)
             }
             override fun deleteProfile(accountId: String) {
+                (dashboardPage as? DashboardPage)?.removeAccount(accountId)
                 check(ProfileWebView.deleteProfile(applicationContext,
                     accountId)) { "profile delete failed" }
             }
@@ -682,6 +749,7 @@ class MainActivity : Activity() {
                 ProfileWebView.isMultiProfileSupported()
             },
             deleteProfile = { accountId ->
+                (dashboardPage as? DashboardPage)?.removeAccount(accountId)
                 check(ProfileWebView.deleteProfile(applicationContext,
                     accountId)) { "profile delete failed" }
             },
@@ -699,6 +767,7 @@ class MainActivity : Activity() {
                     initialAccountId = accountId,
                     dashboardUrl = settings.dashboardUrl,
                     userAgentOverride = settings.userAgentOverride,
+                    poolCap = { settingsStore.settings.effectiveWebViewPoolCap },
                     dark = isDark(),
                     onLoginStateChanged = { _, _ -> accountPage?.refresh() },
                 )
@@ -734,6 +803,8 @@ class MainActivity : Activity() {
         sortOrder = sortOrder,
         emailHint = email,
         cfAccountId = cloudflareAccountId,
+        note = note, openMode = openMode,
+        customOpenUrl = customOpenUrl, lastUrl = lastUrl,
     )
 
     companion object {

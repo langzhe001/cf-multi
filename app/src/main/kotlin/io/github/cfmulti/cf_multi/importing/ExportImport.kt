@@ -108,6 +108,13 @@ class MetadataAccount(
     val createdAt: String,
     val updatedAt: String,
     val lastVerifiedAt: String? = null,
+    // Appended optional fields (items 6+2), mirroring core Account.
+    /** User note; max 200 chars. */
+    val note: String = "",
+    /** home | last | custom. */
+    val openMode: String = "home",
+    val customOpenUrl: String = "",
+    val lastUrl: String = "",
 ) {
     fun toJson(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -122,6 +129,12 @@ class MetadataAccount(
         "createdAt" to createdAt,
         "updatedAt" to updatedAt,
         "lastVerifiedAt" to lastVerifiedAt,
+        // Appended keys; old imports without them default, old builds
+        // ignore them as unknown keys.
+        "note" to normalizeNote(note),
+        "openMode" to normalizeOpenMode(openMode),
+        "customOpenUrl" to customOpenUrl.trim(),
+        "lastUrl" to lastUrl.trim(),
     )
 
     // No account label: toString ends up in logs/error text.
@@ -132,6 +145,22 @@ class MetadataAccount(
             "unknown", "loggedOut", "loginPending", "loggedIn", "expired", "error",
         )
         private val CREDENTIAL_KINDS = setOf("none", "cookie", "apiToken")
+        private val OPEN_MODES = setOf("home", "last", "custom")
+
+        /** Trim + cap at 200 chars (never splits a surrogate pair). */
+        fun normalizeNote(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.length <= 200) return trimmed
+            var end = 200
+            if (Character.isHighSurrogate(trimmed[end - 1])) end--
+            return trimmed.substring(0, end)
+        }
+
+        /** Whitelist open mode; anything else (incl. null) -> home. */
+        fun normalizeOpenMode(raw: String?): String {
+            val mode = raw?.trim()?.lowercase()
+            return if (mode in OPEN_MODES) mode!! else "home"
+        }
 
         /**
          * Parse one account entry. Login states are downgraded: a claimed
@@ -181,6 +210,13 @@ class MetadataAccount(
                 updatedAt = date(json["updatedAt"], epoch),
                 lastVerifiedAt = (json["lastVerifiedAt"] as? String)
                     ?.let { date(it, "") }?.ifEmpty { null },
+                // Appended keys: missing/wrong-typed -> defaults; unknown
+                // keys are ignored. URLs raw (trimmed); allowlist is
+                // enforced at resolve time by the caller.
+                note = normalizeNote(json["note"] as? String ?: ""),
+                openMode = normalizeOpenMode(json["openMode"] as? String),
+                customOpenUrl = (json["customOpenUrl"] as? String)?.trim() ?: "",
+                lastUrl = (json["lastUrl"] as? String)?.trim() ?: "",
             )
         }
     }

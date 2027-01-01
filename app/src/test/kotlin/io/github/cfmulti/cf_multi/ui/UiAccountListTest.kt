@@ -5,6 +5,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.core.OpenMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -65,7 +66,7 @@ class UiAccountListTest {
         assertTrue(gateway.accounts().isEmpty())
 
         val fields = dialogFields()
-        assertEquals(3, fields.size)
+        assertEquals(5, fields.size) // name/email/cfId/note/customUrl
         fields[0].setText("主账号")
         fields[1].setText("a@example.com")
         fields[2].setText("0123456789abcdef0123456789abcdef")
@@ -280,4 +281,220 @@ class UiAccountListTest {
         assertTrue(gateway.accounts().isEmpty())
         assertNotNull(UiTestSupport.findTextContaining(decor(), "保存失败"))
     }
+    // ---- Slice D: note / open-page (items 6+2 UI) ---------------------
+
+    /** Note-aware scored search mirroring the assumed core contract
+     *  (note matches outrank label, which outranks email/id); the page
+     *  must render gateway.search order verbatim. */
+    private class NoteScoringGateway : AccountGateway {
+        private val items = mutableListOf<AccountUi>()
+        private var active: String? = null
+        override fun accounts(): List<AccountUi> =
+            items.sortedBy { it.sortOrder }
+        override fun byId(id: String): AccountUi? =
+            items.firstOrNull { it.id == id }
+        override fun activeAccountId(): String? = active
+        override fun add(name: String, colorValue: Int, emailHint: String?,
+                         cfAccountId: String?): AccountUi {
+            val created = AccountUi(id = "acct-${items.size}", name = name,
+                colorValue = colorValue, sortOrder = items.size,
+                emailHint = emailHint, cfAccountId = cfAccountId)
+            items.add(created)
+            return created
+        }
+        override fun update(account: AccountUi) {
+            val i = items.indexOfFirst { it.id == account.id }
+            if (i >= 0) items[i] = account
+        }
+        override fun delete(id: String) { items.removeAll { it.id == id } }
+        override fun reorder(orderedIds: List<String>) {
+            val byId = items.associateBy { it.id }
+            items.clear()
+            items.addAll(orderedIds.mapNotNull { byId[it] }
+                .mapIndexed { i, a -> a.copy(sortOrder = i) })
+        }
+        override fun setActive(id: String?) { active = id }
+        override fun search(query: String): List<AccountUi> {
+            val q = query.trim().lowercase()
+            fun score(a: AccountUi): Int {
+                val note = a.note?.trim()?.lowercase().orEmpty()
+                val name = a.name.lowercase()
+                return when {
+                    note == q -> 100
+                    note.startsWith(q) -> 80
+                    note.contains(q) -> 60
+                    name.startsWith(q) -> 50
+                    name.contains(q) -> 40
+                    a.emailHint?.lowercase()?.contains(q) == true -> 20
+                    a.cfAccountId?.lowercase()?.contains(q) == true -> 10
+                    else -> 0
+                }
+            }
+            return accounts().map { it to score(it) }
+                .filter { it.second > 0 }
+                .sortedWith(compareByDescending<Pair<AccountUi, Int>> {
+                    it.second
+                }.thenBy { it.first.sortOrder })
+                .map { it.first }
+        }
+        fun seed(name: String, note: String? = null,
+                 emailHint: String? = null): AccountUi =
+            add(name, CfTheme.AVATAR_CHOICES[items.size % 8], emailHint, null)
+                .also { update(it.copy(note = note)) }
+    }
+
+    @Test
+    fun noteBecomesCardTitleLabelMovesToSubtitleAvatarFollowsNote() {
+        val a = gateway.seed("主标签", emailHint = "main@example.com",
+            cfAccountId = "0123456789abcdef0123456789abcdef")
+        gateway.update(a.copy(note = "客户备注"))
+        gateway.seed("无备注账号", emailHint = "plain@example.com")
+        page.refresh()
+        UiTestSupport.layout(page)
+
+        // Title = note (displayName); subtitle = label · email · ID.
+        assertNotNull(UiTestSupport.findText(page, "客户备注"))
+        assertNotNull(UiTestSupport.findText(page,
+            "主标签 · main@example.com · ID 0123456789abcdef0123456789abcdef"))
+        // Avatar initial comes from the note, not the label.
+        assertNotNull(UiTestSupport.findText(page, "客"))
+        assertNull(UiTestSupport.findText(page, "主"))
+        // No note: label stays the title and is not repeated below.
+        assertNotNull(UiTestSupport.findText(page, "无备注账号"))
+        assertNotNull(UiTestSupport.findText(page, "plain@example.com"))
+    }
+
+    @Test
+    fun searchRendersScoredOrderNoteBeforeLabel() {
+        val scored = NoteScoringGateway()
+        val labelHit = scored.seed("云服务甲")
+        val notePrefix = scored.seed("乙账号", note = "云端客户")
+        val noteContains = scored.seed("丙账号", note = "我的云")
+        scored.seed("丁账号", emailHint = "ding@example.com")
+        val scoredPage = AccountListPage(activity, scored,
+            paletteProvider = { CfTheme.palette(false) },
+            onOpenAccount = {})
+        activity.setContentView(scoredPage)
+        UiTestSupport.layout(scoredPage)
+
+        val search = UiTestSupport.findByTag(scoredPage,
+            AccountListPage.TAG_SEARCH) as EditText
+        search.setText("云")
+        val cardIds = UiTestSupport.walk(scoredPage)
+            .mapNotNull { it.tag as? String }
+            .filter { it.startsWith("account-card-") }
+            .map { it.removePrefix("account-card-") }
+        assertEquals(listOf(notePrefix.id, noteContains.id, labelHit.id),
+            cardIds)
+        // Note titles render in that order too.
+        assertNotNull(UiTestSupport.findText(scoredPage, "云端客户"))
+        assertNotNull(UiTestSupport.findText(scoredPage, "我的云"))
+    }
+
+    @Test
+    fun editSaveNoteCounterCapAndOpenModeLast() {
+        val a = gateway.seed("旧标签")
+        page.refresh()
+        UiTestSupport.layout(page)
+        UiTestSupport.findByDescription(page, "更多操作")?.performClick()
+        assertTrue(UiTestSupport.clickText(
+            UiTestSupport.dialogRoot(), "重命名 / 编辑"))
+
+        val root = UiTestSupport.dialogRoot()
+        val note = UiTestSupport.findByTag(root, AccountListPage.TAG_NOTE)
+            as EditText
+        val counter = UiTestSupport.findByTag(root,
+            AccountListPage.TAG_NOTE_COUNTER)
+        assertNotNull(counter)
+        // Multiline note is capped at 200 chars with a live counter.
+        note.setText("备".repeat(250))
+        assertEquals(200, note.text.length)
+        assertNotNull(UiTestSupport.findText(root, "200/200"))
+        note.setText("新备注\n第二行")
+        assertNotNull(UiTestSupport.findText(root, "7/200"))
+
+        // Custom URL field stays disabled until 自定义 is selected.
+        val url = UiTestSupport.findByTag(root,
+            AccountListPage.TAG_CUSTOM_URL) as EditText
+        assertFalse(url.isEnabled)
+        UiTestSupport.findByTag(root, "segment-1")?.performClick()
+        assertFalse(url.isEnabled)
+
+        assertTrue(UiTestSupport.clickText(root, "保存"))
+        val saved = gateway.byId(a.id)!!
+        assertEquals("新备注\n第二行", saved.note)
+        assertEquals(OpenMode.LAST, saved.openMode)
+        assertNull(saved.customOpenUrl)
+        assertNotNull(UiTestSupport.findText(page, "新备注\n第二行"))
+        assertNotNull(UiTestSupport.findText(page, "旧标签"))
+    }
+
+    @Test
+    fun menuOpenPageInvalidCustomBlockedRedThenValidSaves() {
+        val a = gateway.seed("页面账号")
+        page.refresh()
+        UiTestSupport.layout(page)
+        UiTestSupport.findByDescription(page, "更多操作")?.performClick()
+        val sheet = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(sheet, "打开页面"))
+        assertTrue(UiTestSupport.clickText(sheet, "打开页面"))
+
+        val root = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(root, "打开页面"))
+        val url = UiTestSupport.findByTag(root,
+            AccountListPage.TAG_CUSTOM_URL) as EditText
+        assertFalse(url.isEnabled)
+        UiTestSupport.findByTag(root, "segment-2")?.performClick()
+        assertTrue(url.isEnabled)
+
+        // Realtime red validation for a non-Cloudflare host…
+        url.setText("https://evil.example.com/")
+        val error = UiTestSupport.findByTag(root,
+            AccountListPage.TAG_CUSTOM_URL_ERROR)
+            as android.widget.TextView
+        assertEquals(View.VISIBLE, error.visibility)
+        assertEquals("仅支持 https://*.cloudflare.com 地址",
+            error.text.toString())
+        assertEquals(CfTheme.palette(false).error, error.currentTextColor)
+        // …and for plain http on a Cloudflare host.
+        url.setText("http://dash.cloudflare.com/")
+        assertEquals(View.VISIBLE, error.visibility)
+
+        // Save is blocked: dialog stays, record untouched.
+        assertTrue(UiTestSupport.clickText(root, "保存"))
+        assertTrue(UiTestSupport.latestDialog()!!.isShowing)
+        assertEquals(OpenMode.HOME, gateway.byId(a.id)!!.openMode)
+        assertNull(gateway.byId(a.id)!!.customOpenUrl)
+
+        url.setText("https://dash.cloudflare.com/abc123")
+        assertEquals(View.GONE, error.visibility)
+        assertTrue(UiTestSupport.clickText(root, "保存"))
+        val saved = gateway.byId(a.id)!!
+        assertEquals(OpenMode.CUSTOM, saved.openMode)
+        assertEquals("https://dash.cloudflare.com/abc123",
+            saved.customOpenUrl)
+        assertNotNull(UiTestSupport.findText(decor(), "已保存打开页面设置"))
+    }
+
+    @Test
+    fun addAccountPersistsNoteAndCustomOpenUrl() {
+        assertTrue(UiTestSupport.clickText(page, "添加账号"))
+        val root = UiTestSupport.dialogRoot()
+        dialogFields()[0].setText("新账号标签")
+        (UiTestSupport.findByTag(root, AccountListPage.TAG_NOTE)
+            as EditText).setText("添加备注")
+        UiTestSupport.findByTag(root, "segment-2")?.performClick()
+        (UiTestSupport.findByTag(root, AccountListPage.TAG_CUSTOM_URL)
+            as EditText).setText("https://dash.cloudflare.com/")
+        assertTrue(UiTestSupport.clickText(root, "添加"))
+
+        assertEquals(1, gateway.accounts().size)
+        val created = gateway.accounts()[0]
+        assertEquals("添加备注", created.note)
+        assertEquals(OpenMode.CUSTOM, created.openMode)
+        assertEquals("https://dash.cloudflare.com/", created.customOpenUrl)
+        assertNotNull(UiTestSupport.findText(page, "添加备注"))
+        assertNotNull(UiTestSupport.findText(page, "新账号标签"))
+    }
+
 }

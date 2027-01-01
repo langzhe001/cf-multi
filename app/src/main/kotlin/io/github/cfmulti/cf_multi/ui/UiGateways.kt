@@ -1,6 +1,7 @@
 package io.github.cfmulti.cf_multi.ui
 
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.core.OpenMode
 
 /**
  * UI-side view models + gateways.
@@ -23,7 +24,16 @@ data class AccountUi(
     val sortOrder: Int = 0,
     val emailHint: String? = null,
     val cfAccountId: String? = null,
+    val note: String? = null,
+    val openMode: OpenMode = OpenMode.HOME,
+    val customOpenUrl: String? = null,
+    val lastUrl: String? = null,
 ) {
+    val displayName: String get() = note?.trim()?.ifBlank { name } ?: name
+    val avatarInitial: String get() {
+        val s = displayName.trim(); if (s.isEmpty()) return ""
+        return String(Character.toChars(Character.codePointAt(s, 0)))
+    }
     /** First character for the avatar, or "" when unnamed (models.dart). */
     val initial: String
         get() {
@@ -40,6 +50,7 @@ data class SettingsUi(
     val userAgentOverride: String = "",
     /** 0 system, 1 light, 2 dark. */
     val themeModeIndex: Int = 0,
+    val webViewPoolCap: Int = 4,
 ) {
     companion object {
         const val DEFAULT_DASHBOARD_URL = "https://dash.cloudflare.com/"

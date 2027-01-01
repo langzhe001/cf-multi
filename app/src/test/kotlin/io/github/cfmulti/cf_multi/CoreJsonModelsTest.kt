@@ -1,5 +1,7 @@
 package io.github.cfmulti.cf_multi
 
+import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.CfSettings
 import io.github.cfmulti.cf_multi.core.InMemoryKvStore
 import io.github.cfmulti.cf_multi.core.IsoTime
@@ -174,7 +176,7 @@ class CoreJsonModelsTest {
         store.update(dark)
         assertEquals(
             """{"dashboardUrl":"https://dash.cloudflare.com/",""" +
-                """"userAgentOverride":"UA/1","themeModeIndex":2}""",
+                """"userAgentOverride":"UA/1","themeModeIndex":2,"webViewPoolCap":4}""",
             kv.read("settings.v1"),
         )
         val reloaded = SettingsStore(kv)
@@ -220,5 +222,112 @@ class CoreJsonModelsTest {
             assertTrue(stableColorForId(id) in palette)
             assertEquals(stableColorForId(id), stableColorForId(id))
         }
+    }
+
+    // --- Items 6+2: note / openMode / customOpenUrl / lastUrl -----------
+
+    @Test
+    fun accountOldJsonDefaultsAppendedFields() {
+        // Pre-item-6/2 payload: no note/openMode/customOpenUrl/lastUrl.
+        val a = Account.fromJson(
+            MiniJson.parseObject(
+                """{"id":"a1","label":"Main","email":null,""" +
+                    """"cloudflareAccountId":null,"tags":[],"credentialKind":"none",""" +
+                    """"colorValue":null,"loginState":"unknown","sortOrder":0,""" +
+                    """"createdAt":"2026-01-01T00:00:00.000Z",""" +
+                    """"updatedAt":"2026-01-01T00:00:00.000Z","lastVerifiedAt":null}""",
+            ),
+        )
+        assertNull(a.note)
+        assertEquals(OpenMode.HOME, a.openMode)
+        assertNull(a.customOpenUrl)
+        assertNull(a.lastUrl)
+        assertEquals("Main", a.displayName)
+        assertEquals("M", a.avatarInitial)
+    }
+
+    @Test
+    fun accountFromJsonIgnoresUnknownKeysAndValidatesAppended() {
+        val a = Account.fromJson(
+            mapOf(
+                "id" to "a1", "label" to "Main",
+                "futureField" to mapOf("x" to 1L), // unknown key: ignored
+                "note" to "  主力号  ",
+                "openMode" to "bogus",
+                "customOpenUrl" to " https://dash.cloudflare.com/x ",
+                "lastUrl" to 42L, // wrong type -> default
+            ),
+        )
+        assertEquals("主力号", a.note)
+        assertEquals(OpenMode.HOME, a.openMode) // invalid mode falls back
+        assertEquals("https://dash.cloudflare.com/x", a.customOpenUrl)
+        assertNull(a.lastUrl)
+        assertEquals("主力号", a.displayName)
+        assertEquals("主", a.avatarInitial)
+        assertEquals("主", a.initial)
+        for (mode in listOf("home", "last", "custom", " LAST ")) {
+            val m = Account.fromJson(
+                mapOf("id" to "a", "label" to "L", "openMode" to mode),
+            )
+            assertEquals(OpenMode.fromWireName(mode), m.openMode)
+        }
+        // Note capped at 200 chars.
+        val long = Account.fromJson(
+            mapOf("id" to "a", "label" to "L", "note" to "x".repeat(250)),
+        )
+        assertEquals(200, long.note!!.length)
+        // Blank note -> label wins for display/avatar.
+        val blank = Account.fromJson(
+            mapOf("id" to "a", "label" to "Label", "note" to "   "),
+        )
+        assertEquals("Label", blank.displayName)
+        assertEquals("L", blank.avatarInitial)
+    }
+
+    @Test
+    fun accountAppendedFieldsRoundTripWithAppendedKeyOrder() {
+        val a = Account(
+            id = "a1", label = "Main", createdAtMillis = 1000,
+            updatedAtMillis = 2000, note = "备注一", openMode = OpenMode.CUSTOM,
+            customOpenUrl = "https://dash.cloudflare.com/abc",
+            lastUrl = "https://dash.cloudflare.com/xyz",
+        )
+        val json = a.toJson()
+        assertEquals(
+            listOf(
+                "id", "label", "email", "cloudflareAccountId", "tags",
+                "credentialKind", "colorValue", "loginState", "sortOrder",
+                "createdAt", "updatedAt", "lastVerifiedAt",
+                "note", "openMode", "customOpenUrl", "lastUrl",
+            ),
+            json.keys.toList(),
+        )
+        val restored = Account.fromJson(MiniJson.parseObject(MiniJson.stringify(json)))
+        assertEquals(a, restored)
+    }
+
+    @Test
+    fun settingsWebViewPoolCapDefaultsClampsAndRoundTrips() {
+        assertEquals(4, CfSettings().webViewPoolCap)
+        assertEquals(4, CfSettings.fromJson(emptyMap()).webViewPoolCap)
+        assertEquals(2, CfSettings.fromJson(mapOf("webViewPoolCap" to 1L)).webViewPoolCap)
+        assertEquals(8, CfSettings.fromJson(mapOf("webViewPoolCap" to 99L)).webViewPoolCap)
+        assertEquals(6, CfSettings.fromJson(mapOf("webViewPoolCap" to 6L)).webViewPoolCap)
+        assertEquals(
+            4,
+            CfSettings.fromJson(mapOf("webViewPoolCap" to "six")).webViewPoolCap,
+        )
+        val s = CfSettings(webViewPoolCap = 3)
+        assertEquals(
+            listOf(
+                "dashboardUrl", "userAgentOverride", "themeModeIndex",
+                "webViewPoolCap",
+            ),
+            s.toJson().keys.toList(),
+        )
+        assertEquals(s, CfSettings.fromJson(s.toJson()))
+        // Direct out-of-range construction clamps on write/effective read.
+        assertEquals(8, CfSettings(webViewPoolCap = 100).effectiveWebViewPoolCap)
+        assertEquals(2, CfSettings(webViewPoolCap = 0).effectiveWebViewPoolCap)
     }
 }

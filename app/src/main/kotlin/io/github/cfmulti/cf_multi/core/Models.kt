@@ -181,6 +181,15 @@ fun stableColorForId(id: String): Int {
     return avatarPalette[(hash % avatarPalette.size).toInt()]
 }
 
+/** Per-account open-page mode (item 2); wire names are the JSON values. */
+enum class OpenMode(val wireName: String) {
+    HOME("home"), LAST("last"), CUSTOM("custom");
+    companion object {
+        fun fromWireName(raw: String?): OpenMode =
+            entries.firstOrNull { it.wireName == raw?.trim()?.lowercase() } ?: HOME
+    }
+}
+
 /**
  * One isolated Cloudflare account profile. Holds NO secrets: no cookie
  * values, no API token, no password — only which credential kind was
@@ -201,7 +210,30 @@ data class Account(
     val createdAtMillis: Long,
     val updatedAtMillis: Long,
     val lastVerifiedAtMillis: Long? = null,
+    // --- Appended optional fields (items 6+2). JSON keys are appended
+    // after the Flutter-compat keys; old payloads without them default,
+    // old builds ignore the unknown keys. No secrets here either.
+    /** User note (备注); display/search priority over [label]. Max 200 chars. */
+    val note: String? = null,
+    /** Open-page mode. Default HOME = old behavior. */
+    val openMode: OpenMode = OpenMode.HOME,
+    /** Custom open URL; raw stored, allowlist-validated at resolve time. */
+    val customOpenUrl: String? = null,
+    /** Last visited dashboard URL; raw stored, validated at resolve time. */
+    val lastUrl: String? = null,
 ) {
+    /** Note-first display name; every UI surface must use this, not label. */
+    val displayName: String get() = note?.trim()?.ifBlank { label } ?: label
+
+    /** First character (code point) of [displayName] for the avatar, or "". */
+    val avatarInitial: String
+        get() {
+            val trimmed = displayName.trim()
+            if (trimmed.isEmpty()) return ""
+            val cp = Character.codePointAt(trimmed, 0)
+            return String(Character.toChars(cp))
+        }
+
     // --- UI-model aliases (lib/models.dart projection) -------------------
     val name: String get() = label
     val emailHint: String? get() = email
@@ -210,14 +242,8 @@ data class Account(
     /** Color to render: the picked color, else derived from the id. */
     val displayColorValue: Int get() = colorValue ?: stableColorForId(id)
 
-    /** First character (code point) for the avatar fallback, or "". */
-    val initial: String
-        get() {
-            val trimmed = label.trim()
-            if (trimmed.isEmpty()) return ""
-            val cp = Character.codePointAt(trimmed, 0)
-            return String(Character.toChars(cp))
-        }
+    /** Legacy alias of [avatarInitial] (note-first since item 6). */
+    val initial: String get() = avatarInitial
 
     val uiLoginState: UiLoginState get() = loginState.toUiState()
 
@@ -231,6 +257,10 @@ data class Account(
         clearEmailHint: Boolean = false,
         cfAccountId: String? = null,
         clearCfAccountId: Boolean = false,
+        note: String? = null,
+        openMode: OpenMode? = null,
+        customOpenUrl: String? = null,
+        lastUrl: String? = null,
     ): Account = copy(
         label = name ?: label,
         colorValue = colorValue ?: this.colorValue,
@@ -239,6 +269,10 @@ data class Account(
         email = if (clearEmailHint) null else (emailHint ?: email),
         cloudflareAccountId =
             if (clearCfAccountId) null else (cfAccountId ?: cloudflareAccountId),
+        note = note?.let { normalizeNote(it) } ?: this.note,
+        openMode = openMode ?: this.openMode,
+        customOpenUrl = customOpenUrl?.trim()?.ifBlank { null } ?: this.customOpenUrl,
+        lastUrl = lastUrl?.trim()?.ifBlank { null } ?: this.lastUrl,
     )
 
     /**
@@ -258,6 +292,11 @@ data class Account(
         "createdAt" to IsoTime.formatUtc(createdAtMillis),
         "updatedAt" to IsoTime.formatUtc(updatedAtMillis),
         "lastVerifiedAt" to lastVerifiedAtMillis?.let { IsoTime.formatUtc(it) },
+        // Appended optional keys (items 6+2); never reorder the keys above.
+        "note" to normalizeNote(note ?: ""),
+        "openMode" to openMode.wireName,
+        "customOpenUrl" to (customOpenUrl?.trim() ?: ""),
+        "lastUrl" to (lastUrl?.trim() ?: ""),
     )
 
     // No label/email: toString ends up in logs/error text.
@@ -300,7 +339,37 @@ data class Account(
                 updatedAtMillis = parseDateOrEpoch(json["updatedAt"]),
                 lastVerifiedAtMillis = (json["lastVerifiedAt"] as? String)
                     ?.let { IsoTime.parseToMillis(it) },
+                // Appended keys: missing/wrong-typed -> defaults; unknown
+                // keys elsewhere in the map are ignored (old/new compat).
+                // URLs are stored raw (trimmed only); the dashboard
+                // allowlist is enforced by the caller at resolve time.
+                note = normalizeNote(json["note"] as? String ?: "").ifBlank { null },
+                openMode = OpenMode.fromWireName(json["openMode"] as? String),
+                customOpenUrl = (json["customOpenUrl"] as? String)?.trim()?.ifBlank { null },
+                lastUrl = (json["lastUrl"] as? String)?.trim()?.ifBlank { null },
             )
+        }
+
+        const val OPEN_MODE_HOME = "home"
+        const val OPEN_MODE_LAST = "last"
+        const val OPEN_MODE_CUSTOM = "custom"
+        val OPEN_MODES: Set<String> =
+            setOf(OPEN_MODE_HOME, OPEN_MODE_LAST, OPEN_MODE_CUSTOM)
+        const val MAX_NOTE_LENGTH = 200
+
+        /** Trim + cap at [MAX_NOTE_LENGTH] chars (never splits a surrogate pair). */
+        fun normalizeNote(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.length <= MAX_NOTE_LENGTH) return trimmed
+            var end = MAX_NOTE_LENGTH
+            if (Character.isHighSurrogate(trimmed[end - 1])) end--
+            return trimmed.substring(0, end)
+        }
+
+        /** Whitelist open mode; anything else (incl. null) -> home. */
+        fun normalizeOpenMode(raw: String?): String {
+            val mode = raw?.trim()?.lowercase()
+            return if (mode in OPEN_MODES) mode!! else OPEN_MODE_HOME
         }
 
         private fun parseDateOrEpoch(value: Any?): Long =
@@ -334,15 +403,26 @@ data class CfSettings(
     val userAgentOverride: String = "",
     /** 0 system, 1 light, 2 dark. */
     val themeModeIndex: Int = 0,
+    /** Resident WebView tab pool cap (item 1); clamped to 2..8. */
+    val webViewPoolCap: Int = DEFAULT_WEB_VIEW_POOL_CAP,
 ) {
+    /** [webViewPoolCap] clamped to the supported range; pool code uses this. */
+    val effectiveWebViewPoolCap: Int
+        get() = webViewPoolCap.coerceIn(MIN_WEB_VIEW_POOL_CAP, MAX_WEB_VIEW_POOL_CAP)
+
     fun toJson(): Map<String, Any?> = linkedMapOf(
         "dashboardUrl" to dashboardUrl,
         "userAgentOverride" to userAgentOverride,
         "themeModeIndex" to themeModeIndex.toLong(),
+        // Appended key; old payloads without it default to 4.
+        "webViewPoolCap" to effectiveWebViewPoolCap.toLong(),
     )
 
     companion object {
         const val DEFAULT_DASHBOARD_URL = "https://dash.cloudflare.com/"
+        const val DEFAULT_WEB_VIEW_POOL_CAP = 4
+        const val MIN_WEB_VIEW_POOL_CAP = 2
+        const val MAX_WEB_VIEW_POOL_CAP = 8
 
         /**
          * Stored data is untrusted input: wrong field types degrade to
@@ -353,6 +433,7 @@ data class CfSettings(
             val url = json["dashboardUrl"] as? String
             val ua = json["userAgentOverride"] as? String
             val theme = json["themeModeIndex"] as? Number
+            val poolCap = json["webViewPoolCap"] as? Number
             return CfSettings(
                 dashboardUrl =
                     if (url != null && isAllowedDashboardUrl(url)) url
@@ -360,6 +441,9 @@ data class CfSettings(
                 userAgentOverride = ua
                     ?.replace(Regex("[\\r\\n]"), " ")?.trim() ?: "",
                 themeModeIndex = theme?.toInt()?.coerceIn(0, 2) ?: 0,
+                webViewPoolCap = poolCap?.toInt()?.coerceIn(
+                    MIN_WEB_VIEW_POOL_CAP, MAX_WEB_VIEW_POOL_CAP,
+                ) ?: DEFAULT_WEB_VIEW_POOL_CAP,
             )
         }
     }

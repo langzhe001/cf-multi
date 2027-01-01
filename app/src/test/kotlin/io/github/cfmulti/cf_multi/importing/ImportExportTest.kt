@@ -251,6 +251,62 @@ class ImportExportTest {
         assertTrue(envelope.contains(CryptoContract.CREDENTIALS_FORMAT))
     }
 
+    @Test
+    fun metadataCarriesNoteAndOpenFields() {
+        val withFields = MetadataAccount(
+            id = "a1", label = "Main",
+            createdAt = "2026-01-01T00:00:00.000Z",
+            updatedAt = "2026-01-02T00:00:00.000Z",
+            note = "备注一", openMode = "custom",
+            customOpenUrl = "https://dash.cloudflare.com/abc",
+            lastUrl = "https://dash.cloudflare.com/xyz",
+        )
+        assertEquals(
+            listOf(
+                "id", "label", "email", "cloudflareAccountId", "tags",
+                "credentialKind", "colorValue", "loginState", "sortOrder",
+                "createdAt", "updatedAt", "lastVerifiedAt",
+                "note", "openMode", "customOpenUrl", "lastUrl",
+            ),
+            withFields.toJson().keys.toList(),
+        )
+        val imported = importMetadata(
+            exportMetadata(listOf(withFields), exportedAtMs = 1_800_000_000_000L),
+        ).single()
+        assertEquals("备注一", imported.note)
+        assertEquals("custom", imported.openMode)
+        assertEquals("https://dash.cloudflare.com/abc", imported.customOpenUrl)
+        assertEquals("https://dash.cloudflare.com/xyz", imported.lastUrl)
+    }
+
+    @Test
+    fun metadataOldJsonDefaultsAndInvalidModeFallsBack() {
+        // Old export without appended keys; unknown key ignored.
+        val old = importMetadata(
+            """{"format":"cf-multi.metadata","version":1,"accounts":[""" +
+                """{"id":"x","label":"y","futureField":1}]}""",
+        ).single()
+        assertEquals("", old.note)
+        assertEquals("home", old.openMode)
+        assertEquals("", old.customOpenUrl)
+        assertEquals("", old.lastUrl)
+        val invalid = importMetadata(
+            """{"format":"cf-multi.metadata","version":1,"accounts":[""" +
+                """{"id":"x","label":"y","note":"  n  ","openMode":"bogus",""" +
+                """"customOpenUrl":" https://dash.cloudflare.com/c "}]}""",
+        ).single()
+        assertEquals("n", invalid.note)
+        assertEquals("home", invalid.openMode)
+        assertEquals("https://dash.cloudflare.com/c", invalid.customOpenUrl)
+        // Note capped at 200 on import.
+        val longNote = "x".repeat(250)
+        val capped = importMetadata(
+            """{"format":"cf-multi.metadata","version":1,"accounts":[""" +
+                """{"id":"x","label":"y","note":"$longNote"}]}""",
+        ).single()
+        assertEquals(200, capped.note.length)
+    }
+
     private fun assertThrowsExport(block: () -> Unit) {
         try {
             block()

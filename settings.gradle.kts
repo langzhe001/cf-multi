@@ -1,5 +1,5 @@
 pluginManagement {
-    repositories { google(); mavenCentral(); gradlePluginPortal() }
+    repositories { gradlePluginPortal(); mavenCentral(); google() }
 }
 // Gradle 9.3.1 / AGP 9.1.0 / Kotlin 2.4.0 / JDK 17 aligned unit (sibling-proven). Do not bump alone.
 plugins {

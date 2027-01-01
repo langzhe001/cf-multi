@@ -47,10 +47,12 @@ jobs:
           # found in any of the following sources") though the marker
           # exists on Central/Portal: retry once for resolution errors.
           if ! gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log; then
-            if grep -qE "was not found in any of the following sources|Could not resolve" /tmp/test.log; then
-              echo "transient resolution failure, retrying once"
+            for attempt in 1 2 3; do
+              grep -qE "was not found in any of the following sources|Could not resolve" /tmp/test.log || break
+              echo "transient resolution failure, retry $attempt"
+              sleep $((attempt * 20))
               gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log && exit 0
-            fi
+            done
             # GitHub keeps only the first ~10 ::error:: annotations per
             # step: emit JUnit XML failure details first, FAILED lines last.
             { python3 - <<'PYEOF'

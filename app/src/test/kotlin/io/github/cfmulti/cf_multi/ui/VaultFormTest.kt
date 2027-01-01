@@ -189,7 +189,7 @@ class VaultFormTest {
         idle(); UiTestSupport.layout(page)
 
         // 添加凭据 -> account sheet -> edit dialog.
-        assertTrue(UiTestSupport.clickText(page, "添加凭据"))
+        assertTrue(UiTestSupport.findByDescription(page, "添加凭据")!!.performClick())
         idle(); UiTestSupport.layout(page)
         val row = UiTestSupport.walk(page)
             .first { it.tag == "cf-sheet-row-0" }

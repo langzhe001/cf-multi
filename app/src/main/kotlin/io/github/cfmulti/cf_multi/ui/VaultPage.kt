@@ -825,37 +825,61 @@ class VaultPage(
             }
 
         // Selection state lives in the digits/algorithm vars; the
-        // segmented highlight is refreshed in place on tap.
-        lateinit var digitsSegmented: LinearLayout
-        lateinit var algorithmSegmented: LinearLayout
-        digitsSegmented = CfWidgets.segmented(activity, p, listOf(
+        // segmented primitive owns its highlight and stays tappable
+        // in any order (6 -> 8 -> 6, SHA1 -> SHA512 -> SHA1).
+        val digitsSegmented = CfWidgets.segmented(activity, p, listOf(
             Triple(6, R.drawable.ic_key, "6 位"),
             Triple(8, R.drawable.ic_key, "8 位"),
-        ), selected = digits) { value ->
-            digits = value
-            refreshSegmented(digitsSegmented, value)
-        }
-        algorithmSegmented = CfWidgets.segmented(activity, p, listOf(
+        ), selected = digits) { value -> digits = value }
+        val algorithmSegmented = CfWidgets.segmented(activity, p, listOf(
             Triple(0, R.drawable.ic_lock, "SHA1"),
             Triple(1, R.drawable.ic_lock, "SHA256"),
             Triple(2, R.drawable.ic_lock, "SHA512"),
         ), selected = algorithm.ordinal) { value ->
             algorithm = TotpAlgorithm.entries[value]
-            refreshSegmented(algorithmSegmented, value)
         }
+
+        fun sectionHeader(title: String, subtitle: String): LinearLayout =
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(CfTheme.dp(activity, 4),
+                    CfTheme.dp(activity, 20), CfTheme.dp(activity, 4),
+                    CfTheme.dp(activity, 8))
+                addView(CfTheme.text(activity, title, 13f, semibold = true,
+                    color = p.onSurface).apply { tag = "vault-form-$title" })
+                addView(CfTheme.text(activity, subtitle, 12f,
+                    color = p.onSurfaceVariant))
+            }
+
+        fun sectionCard(rows: List<View>): LinearLayout =
+            CfTheme.card(activity, p).apply {
+                setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 4),
+                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 16))
+                rows.forEach { addView(it) }
+            }
 
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(CfTheme.text(activity,
                 "凭据加密保存在本机密码库，不会进入账号元数据或其导出。",
                 13f, color = p.onSurfaceVariant))
-            addView(labeled("邮箱", emailField))
-            addView(labeled("密码", passwordField))
-            addView(labeled("TOTP 密钥", secretField))
-            addView(labeled("验证码位数", digitsSegmented))
-            addView(labeled("算法", algorithmSegmented))
-            addView(labeled("周期（秒）", periodField))
-            addView(labeled("备注", noteField))
+            addView(sectionHeader("基本信息", "登录 Cloudflare 控制台用"))
+            addView(sectionCard(listOf(
+                labeled("账号", CfTheme.text(activity,
+                    account?.displayName ?: accountId, 15f,
+                    color = p.onSurface)),
+                labeled("邮箱", emailField),
+                labeled("密码", passwordField),
+            )))
+            addView(sectionHeader("附加信息",
+                "两步验证与备注，可选；不填 TOTP 密钥则不生成验证码"))
+            addView(sectionCard(listOf(
+                labeled("TOTP 密钥", secretField),
+                labeled("验证码位数", digitsSegmented),
+                labeled("算法", algorithmSegmented),
+                labeled("周期（秒）", periodField),
+                labeled("备注", noteField),
+            )))
             addView(error)
         }
 
@@ -902,21 +926,6 @@ class VaultPage(
         })
         CfDialogs.show(activity, p,
             "${account?.displayName ?: accountId} 的凭据", content, actions)
-    }
-
-    /** Rebuild a segmented control's selection highlight in place. */
-    private fun refreshSegmented(segmented: LinearLayout, selected: Int) {
-        val p = palette
-        for (i in 0 until segmented.childCount) {
-            val child = segmented.getChildAt(i)
-            val value = (child.tag as? String)
-                ?.removePrefix("segment-")?.toIntOrNull()
-            child.background = if (value == selected) {
-                CfTheme.rounded(p.primaryContainer, CfTheme.RADIUS_SM, activity)
-            } else {
-                null
-            }
-        }
     }
 
     private fun editErrorMessage(e: Exception): String {

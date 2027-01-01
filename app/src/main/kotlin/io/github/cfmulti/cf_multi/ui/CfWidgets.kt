@@ -291,47 +291,85 @@ object CfWidgets {
             }
         }
 
-    /** Segmented control (theme 跟随系统/浅色/深色 in settings). */
+    /**
+     * Segmented control (theme 跟随系统/浅色/深色, vault TOTP digits /
+     * algorithm, open-page mode). Stateful: selection lives in
+     * [SegmentedState] consulted at tap time and the highlight is
+     * restyled in place, so every option stays reachable in any order
+     * (6 -> 8 -> 6, SHA1 -> SHA256 -> SHA512 -> SHA1) whether or not
+     * the host rebuilds the control after a tap. Capturing the
+     * build-time selected flag in the click listener was the bug that
+     * made the initially-selected option un-tappable forever.
+     */
     fun segmented(context: Context, palette: CfTheme.Palette,
                   options: List<Triple<Int, Int, String>>, selected: Int,
-                  onSelect: (Int) -> Unit): LinearLayout =
-        LinearLayout(context).apply {
+                  onSelect: (Int) -> Unit): LinearLayout {
+        val state = SegmentedState(selected)
+        val cells = mutableListOf<Pair<Int, LinearLayout>>()
+        fun restyle() {
+            cells.forEach { (value, cell) ->
+                val isSel = state.isSelected(value)
+                cell.isSelected = isSel
+                cell.background = if (isSel) {
+                    CfTheme.rounded(palette.primaryContainer,
+                        CfTheme.RADIUS_SM, context)
+                } else {
+                    null
+                }
+                val fg = if (isSel) palette.onPrimaryContainer
+                    else palette.onSurfaceVariant
+                for (i in 0 until cell.childCount) {
+                    when (val child = cell.getChildAt(i)) {
+                        is ImageView -> child.setColorFilter(fg)
+                        is TextView -> {
+                            child.setTextColor(fg)
+                            child.typeface = if (isSel) semibold()
+                                else Typeface.DEFAULT
+                        }
+                    }
+                }
+            }
+        }
+        return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = CfTheme.rounded(palette.surfaceContainer,
                 CfTheme.RADIUS_MD, context, palette.hairline)
             setPadding(CfTheme.dp(context, 4), CfTheme.dp(context, 4),
                 CfTheme.dp(context, 4), CfTheme.dp(context, 4))
             options.forEach { (value, iconRes, label) ->
-                val isSel = value == selected
-                addView(LinearLayout(context).apply {
+                val cell = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
                     tag = "segment-$value"
                     contentDescription = label
                     isClickable = true
                     isFocusable = true
-                    if (isSel) {
-                        background = CfTheme.rounded(palette.primaryContainer,
-                            CfTheme.RADIUS_SM, context)
-                    }
                     foreground = ripple(context, palette, CfTheme.RADIUS_SM)
                     setPadding(CfTheme.dp(context, 8), CfTheme.dp(context, 10),
                         CfTheme.dp(context, 8), CfTheme.dp(context, 10))
-                    val fg = if (isSel) palette.onPrimaryContainer
-                        else palette.onSurfaceVariant
-                    addView(icon(context, iconRes, fg, 18))
+                    addView(icon(context, iconRes,
+                        palette.onSurfaceVariant, 18))
                     addView(View(context), LinearLayout.LayoutParams(
                         CfTheme.dp(context, 6), 1))
                     addView(CfTheme.text(context, label, 14f,
-                        semibold = isSel, color = fg).apply {
+                        color = palette.onSurfaceVariant).apply {
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                     })
-                    setOnClickListener { if (!isSel) onSelect(value) }
-                }, LinearLayout.LayoutParams(0,
+                    setOnClickListener {
+                        if (state.select(value)) {
+                            restyle()
+                            onSelect(value)
+                        }
+                    }
+                }
+                cells.add(value to cell)
+                addView(cell, LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             }
+            restyle()
         }
+    }
 }
 
 /** Blue capsule switch (dsh style): accent track, white thumb. */
@@ -428,8 +466,16 @@ object CfSnack {
 /** ScrollView capped at [maxHeightPx] so long dialog/sheet content
  *  scrolls instead of pushing the window off-screen. */
 internal class CappedScrollView(
-    context: android.content.Context, private val maxHeightPx: Int,
+    context: android.content.Context, maxHeightPx: Int,
 ) : ScrollView(context) {
+    var maxHeightPx: Int = maxHeightPx
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+            }
+        }
+
     override fun onMeasure(w: Int, h: Int) {
         val capped = if (maxHeightPx > 0)
             MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
@@ -445,10 +491,48 @@ object CfDialogs {
                       val danger: Boolean = false,
                       val onClick: (Dialog) -> Unit)
 
+    const val TAG_DIALOG_SCROLL = "cf-dialog-scroll"
+    const val TAG_DIALOG_TITLE = "cf-dialog-title"
+    const val TAG_DIALOG_ACTIONS = "cf-dialog-actions"
+    /** Title + paddings + action row allowance outside the scroll cap. */
+    private const val DIALOG_CHROME_DP = 168
+    private const val SHEET_CHROME_DP = 96
+
+    private fun imeBottomPx(insets: android.view.WindowInsets): Int =
+        if (Build.VERSION.SDK_INT >= 30) {
+            maxOf(
+                insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars()).bottom,
+                insets.getInsets(
+                    android.view.WindowInsets.Type.ime()).bottom)
+        } else {
+            @Suppress("DEPRECATION") insets.systemWindowInsetBottom
+        }
+
     fun show(activity: Activity, palette: CfTheme.Palette, title: String,
              content: View, actions: List<Action>): Dialog {
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val screenH = activity.resources.displayMetrics.heightPixels
+        val chromePx = CfTheme.dp(activity, DIALOG_CHROME_DP)
+        // Adaptive cap: 68% of screen at most, and always leaving room
+        // for the fixed title/actions chrome; shrinks further while
+        // the IME is up so the form never runs off-screen incomplete.
+        val scroll = CappedScrollView(activity,
+            DialogCap.contentCapPx(screenH, 0.68f, chromePx,
+                minCapPx = CfTheme.dp(activity, 160))).apply {
+            tag = TAG_DIALOG_SCROLL
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(content)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = CfTheme.dp(activity, 16)
+            }
+        }
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = CfTheme.rounded(palette.dialogFill,
@@ -456,19 +540,10 @@ object CfDialogs {
             setPadding(CfTheme.dp(activity, 24), CfTheme.dp(activity, 24),
                 CfTheme.dp(activity, 24), CfTheme.dp(activity, 16))
             addView(CfTheme.text(activity, title, 20f, semibold = true,
-                color = palette.onSurface))
-            addView(CappedScrollView(activity,
-                (activity.resources.displayMetrics.heightPixels * 0.68f)
-                    .toInt()).apply {
-                isFillViewport = true
-                addView(content)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = CfTheme.dp(activity, 16)
-                }
-            })
+                color = palette.onSurface).apply { tag = TAG_DIALOG_TITLE })
+            addView(scroll)
             addView(LinearLayout(activity).apply {
+                tag = TAG_DIALOG_ACTIONS
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 setPadding(0, CfTheme.dp(activity, 16), 0, 0)
@@ -486,12 +561,20 @@ object CfDialogs {
                 }
             })
         }
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            scroll.maxHeightPx = DialogCap.contentCapPx(screenH, 0.68f,
+                chromePx, imeBottomPx = imeBottomPx(insets),
+                minCapPx = CfTheme.dp(activity, 160))
+            insets
+        }
         dialog.setContentView(root)
         dialog.window?.apply {
             setBackgroundDrawableResource(android.R.color.transparent)
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 setDecorFitsSystemWindows(true)
             }
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             setLayout((activity.resources.displayMetrics.widthPixels * 0.92f)
                 .toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
         }
@@ -510,6 +593,18 @@ object CfDialogs {
             val r = CfTheme.dp(activity, CfTheme.RADIUS_XL).toFloat()
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
+        val screenH = activity.resources.displayMetrics.heightPixels
+        val chromePx = CfTheme.dp(activity, SHEET_CHROME_DP)
+        val scroll = CappedScrollView(activity,
+            DialogCap.contentCapPx(screenH, 0.78f, chromePx,
+                minCapPx = CfTheme.dp(activity, 160))).apply {
+            tag = TAG_DIALOG_SCROLL
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(content)
+        }
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = bg
@@ -522,31 +617,23 @@ object CfDialogs {
                     bottomMargin = CfTheme.dp(activity, 8)
                 }
             })
-            addView(CappedScrollView(activity,
-                (activity.resources.displayMetrics.heightPixels * 0.78f)
-                    .toInt()).apply {
-                isFillViewport = true
-                addView(content)
-            })
+            addView(scroll)
         }
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val bottom = if (android.os.Build.VERSION.SDK_INT >= 30) {
-                maxOf(
-                    insets.getInsets(
-                        android.view.WindowInsets.Type.systemBars()).bottom,
-                    insets.getInsets(
-                        android.view.WindowInsets.Type.ime()).bottom)
-            } else {
-                @Suppress("DEPRECATION") insets.systemWindowInsetBottom
-            }
+            val bottom = imeBottomPx(insets)
             v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight,
                 CfTheme.dp(activity, 8) + bottom)
+            scroll.maxHeightPx = DialogCap.contentCapPx(screenH, 0.78f,
+                chromePx, imeBottomPx = bottom,
+                minCapPx = CfTheme.dp(activity, 160))
             insets
         }
         dialog.setContentView(root)
         dialog.window?.apply {
             setBackgroundDrawableResource(android.R.color.transparent)
             setGravity(Gravity.BOTTOM)
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             setLayout(WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.WRAP_CONTENT)
         }

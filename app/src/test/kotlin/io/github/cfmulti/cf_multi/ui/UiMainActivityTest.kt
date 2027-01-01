@@ -129,7 +129,10 @@ class UiMainActivityTest {
         @Suppress("DEPRECATION")
         activity.onBackPressed()
         UiTestSupport.layout(root)
-        assertNull(UiTestSupport.findByTag(root, "fake-dashboard"))
+        // Resident pool: dashboard page stays in tree, hidden, so
+        // returning does not reload it.
+        assertEquals(View.GONE,
+            UiTestSupport.findByTag(root, "fake-dashboard")?.visibility)
         assertEquals(View.VISIBLE,
             UiTestSupport.findByTag(root, MainActivity.TAG_BOTTOM_BAR)
                 ?.visibility)

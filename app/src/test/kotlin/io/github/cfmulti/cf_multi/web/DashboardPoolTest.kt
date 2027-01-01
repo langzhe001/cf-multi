@@ -266,8 +266,10 @@ class DashboardPoolTest {
         assertEquals(setOf("d"), h.pool.residentIds())
         assertFalse(h.view("d").destroyed)
         assertTrue(h.view("a").destroyed)
+        // Victims persist on recycle; the surviving current page is
+        // flushed too (process-kill restore), so all four appear.
         assertEquals(
-            setOf("a", "b", "c"),
+            setOf("a", "b", "c", "d"),
             h.persisted.map { it.first }.toSet())
     }
 

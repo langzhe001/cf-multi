@@ -71,12 +71,14 @@ class CfSheetTest {
 
         // Enabled row: sheet is already dismissed when onClick runs.
         sheet.dismiss()
+        idle()
         var showingDuringClick = true
         val sheet2 = CfSheet(activity) { p }
         sheet2.show(parent, "t", listOf(
             CfSheet.Row(null, "动作") { showingDuringClick = sheet2.isShowing },
         ))
         UiTestSupport.findByTag(parent, "cf-sheet-row-0")!!.performClick()
+        idle()
         assertFalse(showingDuringClick)
         assertFalse(sheet2.isShowing)
         assertNull(UiTestSupport.findByTag(parent, CfSheet.TAG_OVERLAY))

@@ -282,11 +282,12 @@ class CfSheet(
         view.tag = "$TAG_ROW_PREFIX$index"
         view.contentDescription = row.title
         if (!row.enabled) {
-            view.isClickable = false
-            view.isFocusable = false
             // performClick/accessibility clicks ignore isClickable, so
             // drop the listener too: a disabled row is fully inert.
+            // Order matters: setOnClickListener re-enables clickable.
             view.setOnClickListener(null)
+            view.isClickable = false
+            view.isFocusable = false
             view.foreground = null
             view.alpha = 0.38f
         }

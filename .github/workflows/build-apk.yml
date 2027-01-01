@@ -43,7 +43,14 @@ jobs:
       - name: Unit tests (JVM + Robolectric)
         run: |
           set -o pipefail
+          # v0.2.4 run failed on transient plugin resolution ("was not
+          # found in any of the following sources") though the marker
+          # exists on Central/Portal: retry once for resolution errors.
           if ! gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log; then
+            if grep -qE "was not found in any of the following sources|Could not resolve" /tmp/test.log; then
+              echo "transient resolution failure, retrying once"
+              gradle :app:testDebugUnitTest 2>&1 | tee /tmp/test.log && exit 0
+            fi
             { grep -E "FAILED|AssertionError|expected|e: file|Could not" /tmp/test.log; grep -A4 "What went wrong" /tmp/test.log; } | head -40 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done; exit 1; fi
       - name: Assemble debug APK
         run: |

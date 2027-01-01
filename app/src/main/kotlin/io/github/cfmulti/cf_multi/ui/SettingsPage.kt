@@ -9,6 +9,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import io.github.cfmulti.cf_multi.R
+import io.github.cfmulti.cf_multi.web.SharedStaticCache
 
 /**
  * Grouped settings (lib/pages/settings_page.dart) in dsh geometry:
@@ -25,6 +26,8 @@ class SettingsPage(
     private val onThemeModeChanged: (Int) -> Unit = {},
     /** Clear WebView caches (not login state); null = not wired yet. */
     private val onClearCache: (() -> Unit)? = null,
+    /** Shared static-asset cache occupancy in bytes (display only). */
+    private val sharedCacheSizeBytes: () -> Long = { 0 },
     private val version: String = "0.2.0",
 ) : FrameLayout(activity) {
 
@@ -162,7 +165,11 @@ class SettingsPage(
         body.addView(group(listOf(
             CfWidgets.row(activity, p, R.drawable.ic_cleaning, tint = 5,
                 title = "清除网页缓存",
-                subtitle = "只清缓存，不影响各账号登录状态") {
+                subtitle = "只清缓存，不影响各账号登录状态 · " +
+                    "共享静态缓存 " +
+                    SharedStaticCache.formatSize(
+                        runCatching { sharedCacheSizeBytes() }
+                            .getOrDefault(0))) {
                 clearCache()
             },
         )))
@@ -177,6 +184,9 @@ class SettingsPage(
                 val notes = listOf(
                     R.drawable.ic_lock to
                         "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
+                    R.drawable.ic_cleaning to
+                        "各账号仅共用 JS/CSS/图片/字体等静态资源缓存，" +
+                        "取源不带任何账号的 Cookie，缓存里不含登录数据。",
                     R.drawable.ic_key to
                         "API Token 只在内存中验证后即清除、不落盘；Cookie 只存在" +
                         "各账号隔离空间里，两者都不会随元数据导出。",
@@ -244,7 +254,14 @@ class SettingsPage(
         if (clearing) return
         val p = palette
         CfDialogs.show(activity, p, "清除网页缓存",
-            CfTheme.text(activity, "将清除所有账号的网页缓存，登录状态不受影响。",
+            CfTheme.text(activity,
+                "将清除所有账号的网页缓存，并同时清除各账号共用的" +
+                    "静态资源缓存（当前 " +
+                    SharedStaticCache.formatSize(
+                        runCatching { sharedCacheSizeBytes() }
+                            .getOrDefault(0)) +
+                    "）。共享的只是 JS/CSS/图片/字体等静态资源，" +
+                    "不含 Cookie 等登录数据；各账号登录状态不受影响。",
                 14f, color = p.onSurface),
             listOf(
                 CfDialogs.Action("取消") { it.dismiss() },
@@ -258,6 +275,7 @@ class SettingsPage(
                                 "缓存清理尚未接入原生层，未执行")
                         } else {
                             onClearCache.invoke()
+                            refresh()
                             CfSnack.show(activity, palette, "网页缓存已清除")
                         }
                     } catch (e: Exception) {

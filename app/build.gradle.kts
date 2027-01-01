@@ -9,8 +9,8 @@ android {
         applicationId = "io.github.cfmulti.cf_multi" // same package: install-over Flutter v0.1.15
         minSdk = 23
         targetSdk = 36
-        versionCode = 40 // > 16 (v0.1.15+16)
-        versionName = "0.2.20"
+        versionCode = 41 // > 16 (v0.1.15+16)
+        versionName = "0.2.21"
     }
     buildTypes {
         release {

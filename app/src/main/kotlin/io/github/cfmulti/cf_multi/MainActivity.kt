@@ -234,6 +234,10 @@ class MainActivity : Activity() {
             paletteProvider = { palette() },
             onThemeModeChanged = { applyTheme() },
             onClearCache = { d.clearCache() },
+            sharedCacheSizeBytes = {
+                ProfileWebView.sharedStaticCacheSizeBytes(
+                    applicationContext)
+            },
             version = d.version,
         )
         pageHost?.addView(accountPage, matchParent())
@@ -496,6 +500,13 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // After a system-browser third-party login trip, the
+        // dashboard shows the Cookie-import steps once.
+        (dashboardPage as? DashboardPage)?.onHostResume()
     }
 
     override fun onDestroy() {

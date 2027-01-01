@@ -83,8 +83,9 @@ class WebNavPolicyTest {
 
     @Test
     fun `in-view navigation keeps https and blocks other schemes`() {
-        // Cloudflare, configured, and off-host SSO https all stay in-view
-        // (CfWebViewPlugin.shouldOverrideUrlLoading parity).
+        // Cloudflare and off-host https stay in-view at this layer;
+        // known IdP hops are intercepted one layer up via
+        // thirdPartyLoginProvider (see the IdP table test below).
         assertFalse(WebNavPolicy.shouldBlockNavigation("https://dash.cloudflare.com/"))
         assertFalse(
             WebNavPolicy.shouldBlockNavigation("https://accounts.google.com/signin"),
@@ -149,5 +150,62 @@ class WebNavPolicyTest {
         )
         assertNull(WebNavPolicy.probeLoginState(null))
         assertNull(WebNavPolicy.probeLoginState("not a url"))
+    }
+
+    @Test
+    fun `third party login providers are recognized by host`() {
+        val cases = mapOf(
+            "https://accounts.google.com/signin/v2/identifier" to "Google",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x" to "Google",
+            "https://appleid.apple.com/auth/authorize" to "Apple",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                to "Microsoft",
+            "https://login.live.com/oauth20_authorize.srf" to "Microsoft",
+            "https://github.com/login" to "GitHub",
+            "https://github.com/login/oauth/authorize?client_id=x" to "GitHub",
+            "https://gitlab.com/users/sign_in" to "GitLab",
+            "https://www.facebook.com/login.php" to "Facebook",
+            "https://www.facebook.com/dialog/oauth?client_id=x" to "Facebook",
+            "https://x.com/i/flow/login" to "X",
+            "https://twitter.com/i/flow/login" to "X",
+            "https://api.twitter.com/oauth/authenticate" to "X",
+            "https://discord.com/oauth2/authorize" to "Discord",
+            "https://acme.okta.com/oauth2/v1/authorize" to "Okta",
+            "https://acme.auth0.com/authorize" to "Auth0",
+            "https://acme.onelogin.com/login" to "OneLogin",
+            "https://id.atlassian.com/login" to "Atlassian",
+            "https://login.salesforce.com/services/oauth2/authorize"
+                to "Salesforce",
+            "https://login.yahoo.com/oauth2/request_auth" to "Yahoo",
+        )
+        cases.forEach { (url, provider) ->
+            assertEquals(url, provider,
+                WebNavPolicy.thirdPartyLoginProvider(url))
+        }
+    }
+
+    @Test
+    fun `non-idp and lookalike urls are not recognized`() {
+        val refused = listOf(
+            "https://dash.cloudflare.com/login",
+            "https://dash.cloudflare.com/",
+            "https://acme.cloudflareaccess.com/cdn-cgi/access/login",
+            "https://github.com/cloudflare",
+            "https://github.com/loginx",
+            "https://www.facebook.com/cloudflare",
+            "https://x.com/cloudflare",
+            "https://accounts.google.com.evil.com/signin",
+            "https://evilaccounts.google.com/signin",
+            "https://accounts.google.com@evil.com/signin",
+            "https://okta.com.evil.com/login",
+            "https://evilokta.com/login",
+            "http://accounts.google.com/signin",
+            "",
+            "not a url",
+        )
+        refused.forEach {
+            assertNull(it, WebNavPolicy.thirdPartyLoginProvider(it))
+        }
+        assertNull(WebNavPolicy.thirdPartyLoginProvider(null))
     }
 }

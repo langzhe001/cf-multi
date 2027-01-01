@@ -62,7 +62,8 @@ class UiSettingsTest {
             "设置", "控制台", "控制台地址", "https://dash.cloudflare.com/",
             "User-Agent 覆盖", "使用 WebView 默认值",
             "外观", "主题", "跟随系统", "浅色", "深色",
-            "存储", "清除网页缓存", "只清缓存，不影响各账号登录状态",
+            "存储", "清除网页缓存",
+            "只清缓存，不影响各账号登录状态 · 共享静态缓存 0 B",
             "安全说明",
             "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
             "列表里的邮箱提示仅用于识别账号，本应用不保存 Cloudflare 密码。",
@@ -154,9 +155,11 @@ class UiSettingsTest {
     @Test
     fun clearCacheCancelThenConfirm() {
         assertTrue(UiTestSupport.clickText(page, "清除网页缓存"))
-        assertNotNull(UiTestSupport.findText(
+        assertNotNull(UiTestSupport.findTextContaining(
             UiTestSupport.dialogRoot(),
-            "将清除所有账号的网页缓存，登录状态不受影响。"))
+            "共享的只是 JS/CSS/图片/字体等静态资源"))
+        assertNotNull(UiTestSupport.findTextContaining(
+            UiTestSupport.dialogRoot(), "不含 Cookie 等登录数据"))
         assertTrue(UiTestSupport.clickText(
             UiTestSupport.dialogRoot(), "取消"))
         assertEquals(0, clearCacheCalls)

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -52,6 +53,16 @@ object ProfileWebView {
          * never a fabricated LOGGED_IN. See [WebNavPolicy.probeLoginState].
          */
         fun onLoginState(accountId: String, state: LoginState) {}
+
+        /**
+         * A navigation to a known third-party IdP login surface
+         * ([provider], e.g. "Google") was intercepted and NOT loaded:
+         * those providers reject embedded WebViews
+         * (disallowed_useragent). The dashboard shows the
+         * system-browser + Cookie-import guidance. No user agent is
+         * spoofed and no verification is bypassed.
+         */
+        fun onThirdPartyLogin(accountId: String, provider: String) {}
     }
 
     private val noCallbacks = object : Callbacks {}
@@ -129,10 +140,33 @@ object ProfileWebView {
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
-            ): Boolean =
-                // Keep dashboard/SSO https navigation in-view; block
+            ): Boolean {
+                val url = request.url?.toString()
+                // Known IdP login hops never load in the isolated
+                // WebView (disallowed_useragent); the dashboard
+                // offers system-browser login + Cookie import.
+                WebNavPolicy.thirdPartyLoginProvider(url)?.let { provider ->
+                    callbacks.onThirdPartyLogin(accountId, provider)
+                    return true
+                }
+                // Keep dashboard https navigation in-view; block
                 // every non-https scheme with no external dispatch.
-                WebNavPolicy.shouldBlockNavigation(request.url?.toString())
+                return WebNavPolicy.shouldBlockNavigation(url)
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? =
+                // Shared static-asset cache only: anonymous fetch,
+                // Set-Cookie stripped, HTML/API/auth never touched.
+                // Null = WebView loads it in this account's profile
+                // exactly as before. See SharedStaticCache.
+                try {
+                    SharedStaticWebCache.intercept(appContext, request)
+                } catch (e: Exception) {
+                    null
+                }
         }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) =
@@ -296,8 +330,12 @@ object ProfileWebView {
      *   unsupported.
      */
     fun clearCache(context: Context, accountIds: List<String>) {
-        if (!isMultiProfileSupported()) throw MultiProfileUnsupportedException()
         val appContext = context.applicationContext
+        // The shared static cache holds no login data and is cleared
+        // together with the per-profile webpage caches (settings
+        // 「清除网页缓存」), even on a device without MULTI_PROFILE.
+        SharedStaticWebCache.clear(appContext)
+        if (!isMultiProfileSupported()) throw MultiProfileUnsupportedException()
         val store = ProfileStore.getInstance()
         for (id in accountIds) {
             if (id.isBlank()) continue
@@ -316,6 +354,14 @@ object ProfileWebView {
             }
         }
     }
+
+    /** Bytes held by the shared static-asset cache (settings row). */
+    fun sharedStaticCacheSizeBytes(context: Context): Long =
+        SharedStaticWebCache.sizeBytes(context.applicationContext)
+
+    /** Clear only the shared static-asset cache; no login data in it. */
+    fun clearSharedStaticCache(context: Context) =
+        SharedStaticWebCache.clear(context.applicationContext)
 
     /**
      * Cold-start sweep: delete profiles queued last process, before any

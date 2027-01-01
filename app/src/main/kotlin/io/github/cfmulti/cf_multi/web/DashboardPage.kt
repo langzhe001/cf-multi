@@ -4,7 +4,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -103,6 +106,13 @@ class DashboardPage(
     private var canGoForward: Boolean = false
     private val supported: Boolean = ProfileWebView.isMultiProfileSupported()
 
+    // Third-party login guidance: at most one dialog per dashboard
+    // open (reset on account switch), so repeated IdP hops cannot
+    // spam dialogs. Set when the user leaves for the system browser;
+    // the next host resume then shows the Cookie-import steps once.
+    private var idpDialogShown: Boolean = false
+    private var pendingCookieImportHint: Boolean = false
+
     private val avatarView: TextView
     private val nameView: TextView
     private val subtitleView: TextView
@@ -165,6 +175,11 @@ class DashboardPage(
                     refreshHeader()
                 }
             }
+        }
+
+        override fun onThirdPartyLogin(accountId: String, provider: String) {
+            if (accountId != account.id) return
+            handleThirdPartyLogin(provider)
         }
     }
 
@@ -564,6 +579,8 @@ class DashboardPage(
         account = target
         currentUrl = homeUrl
         title = ""
+        idpDialogShown = false
+        pendingCookieImportHint = false
         canGoBack = false
         canGoForward = false
         progressBar.visibility = View.INVISIBLE
@@ -572,6 +589,79 @@ class DashboardPage(
         if (supported) attachWebView() else showUnsupportedPanel()
         onSwitchAccount(target.id)
         notice("已切换到账号：${picked.name}")
+    }
+
+    /**
+     * Known IdP login navigation was intercepted (never loaded here:
+     * Google et al. reject embedded WebViews with
+     * disallowed_useragent). Offer the system browser, email/password
+     * in this WebView, or staying put. Returns true when the dialog
+     * was shown; false when suppressed by the once-per-open guard
+     * (the navigation is blocked either way). Internal for tests.
+     */
+    internal fun handleThirdPartyLogin(provider: String): Boolean {
+        if (idpDialogShown) return false
+        idpDialogShown = true
+        AlertDialog.Builder(activity)
+            .setTitle("第三方登录")
+            .setMessage(
+                "检测到 $provider 登录。$provider 等第三方登录会拦截" +
+                    "应用内置浏览器（disallowed_useragent），在这里" +
+                    "继续大概率会被拒绝。\n\n" +
+                    "建议打开系统浏览器登录 Cloudflare，完成后返回" +
+                    "本应用，到「导入」页用 Cookie 导入接续当前账号。" +
+                    "也可以改用邮箱密码在本页登录。",
+            )
+            .setPositiveButton("打开浏览器") { _, _ ->
+                openSystemBrowserLogin()
+            }
+            .setNeutralButton("改用邮箱密码") { _, _ ->
+                // Stay in this account's isolated WebView, back at
+                // the Cloudflare email/password login page.
+                currentUrl = LOGIN_URL
+                if (!addressField.hasFocus()) {
+                    addressField.setText(LOGIN_URL)
+                }
+                webView?.loadUrl(LOGIN_URL)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+        return true
+    }
+
+    private fun openSystemBrowserLogin() {
+        pendingCookieImportHint = true
+        try {
+            activity.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(LOGIN_URL)),
+            )
+        } catch (e: ActivityNotFoundException) {
+            pendingCookieImportHint = false
+            notice("未找到可用的浏览器")
+        }
+    }
+
+    /**
+     * Host activity resumed. After a system-browser login trip, show
+     * the Cookie-import steps exactly once; otherwise a no-op.
+     * MainActivity forwards onResume here.
+     */
+    fun onHostResume() {
+        if (!pendingCookieImportHint) return
+        pendingCookieImportHint = false
+        AlertDialog.Builder(activity)
+            .setTitle("导入 Cookie 接续登录")
+            .setMessage(
+                "已在系统浏览器登录 Cloudflare？按下面步骤把登录" +
+                    "状态带回当前账号：\n\n" +
+                    "1. 在浏览器里复制 dash.cloudflare.com 的 Cookie；\n" +
+                    "2. 打开本应用底部「导入」页，选择当前账号，" +
+                    "用 Cookie 导入；\n" +
+                    "3. 导入成功后重新打开控制台，即为登录状态。\n\n" +
+                    "Cookie 等同于登录凭据，请勿分享给他人。",
+            )
+            .setPositiveButton("知道了", null)
+            .show()
     }
 
     private fun confirmClearData() {
@@ -613,5 +703,10 @@ class DashboardPage(
             }
             notice("已清除账号数据：${target.name}")
         }
+    }
+
+    companion object {
+        /** Cloudflare login: system-browser target and email fallback. */
+        const val LOGIN_URL = "https://dash.cloudflare.com/login"
     }
 }

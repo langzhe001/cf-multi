@@ -15,10 +15,13 @@ import java.util.Locale
  *   dashboard URL (settings) is sanitized through the same allowlist,
  *   plus any extra hosts the caller explicitly configures.
  * - In-view navigation matches CfWebViewPlugin.shouldOverrideUrlLoading:
- *   every https navigation stays in-view (SSO / social-login IdP hops are
- *   off-host https and must not be blocked), every non-https scheme is
- *   blocked outright. There is no external-intent dispatch in the source
- *   and none here: external links never leave the isolated profile.
+ *   every https navigation stays in-view, every non-https scheme is
+ *   blocked outright. One deliberate deviation (2027-01-01): known
+ *   third-party IdP login navigations ([thirdPartyLoginProvider]) are
+ *   intercepted one layer up in ProfileWebView, because Google et al.
+ *   reject embedded WebViews (disallowed_useragent); the dashboard
+ *   offers the system browser + Cookie-import route instead. No user
+ *   agent is spoofed and no verification is bypassed.
  * - Login probe matches CfWebViewPlugin.reportLogin: scoped to
  *   dash.cloudflare.com, `/login*` => EXPIRED, any other dashboard path
  *   => UNKNOWN, off-host => null (emit nothing). It never claims
@@ -149,6 +152,106 @@ object WebNavPolicy {
      * Never LOGGED_IN: a URL alone does not prove a valid session, and no
      * session-cookie name is hardcoded or inspected.
      */
+    /**
+     * Third-party identity-provider recognition (2027-01-01 owner
+     * order). Google and friends reject embedded WebViews with
+     * `disallowed_useragent`, so a navigation to a known IdP login
+     * surface is intercepted by the caller, which offers the system
+     * browser + Cookie-import route instead. This only *recognizes*;
+     * it never spoofs a user agent or bypasses any verification.
+     *
+     * Returns the provider display name, or null when [url] is not a
+     * known IdP login navigation. Host matching is exact or a true
+     * subdomain of a listed tenant suffix — lookalikes such as
+     * `accounts.google.com.evil.com` or `evilaccounts.google.com`
+     * never match. Shared hosts (github.com, facebook.com, x.com...)
+     * additionally require a login/oauth path, so ordinary browsing
+     * of those sites is not mistaken for a login hop. Cloudflare's
+     * own login and Cloudflare Access are deliberately absent: they
+     * work in the isolated WebView.
+     */
+    fun thirdPartyLoginProvider(url: String?): String? {
+        val uri = parse(url) ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
+        val host = hostOf(uri)?.trimEnd('.') ?: return null
+        val path = (uri.path ?: "").lowercase(Locale.ROOT)
+
+        // Dedicated login hosts: any path is a login surface.
+        EXACT_IDP_HOSTS[host]?.let { return it }
+        // Tenant hosts: <tenant>.okta.com, <tenant>.auth0.com, ...
+        for ((suffix, provider) in TENANT_IDP_SUFFIXES) {
+            if (host.endsWith(".$suffix")) return provider
+        }
+        // Shared hosts: login/oauth paths only.
+        for ((hosts, provider, pathPrefixes) in SHARED_IDP_HOSTS) {
+            if (host in hosts &&
+                pathPrefixes.any { path == it || path.startsWith("$it/") ||
+                    path.startsWith("$it?") }
+            ) {
+                return provider
+            }
+        }
+        return null
+    }
+
+    private val EXACT_IDP_HOSTS = mapOf(
+        "accounts.google.com" to "Google",
+        "appleid.apple.com" to "Apple",
+        "login.microsoftonline.com" to "Microsoft",
+        "login.live.com" to "Microsoft",
+        "login.microsoft.com" to "Microsoft",
+        "login.yahoo.com" to "Yahoo",
+        "id.atlassian.com" to "Atlassian",
+        "login.salesforce.com" to "Salesforce",
+        "accounts.spotify.com" to "Spotify",
+    )
+
+    private val TENANT_IDP_SUFFIXES = listOf(
+        "okta.com" to "Okta",
+        "oktapreview.com" to "Okta",
+        "auth0.com" to "Auth0",
+        "onelogin.com" to "OneLogin",
+    )
+
+    private data class SharedIdpHost(
+        val hosts: Set<String>,
+        val provider: String,
+        val pathPrefixes: List<String>,
+    )
+
+    private val SHARED_IDP_HOSTS = listOf(
+        SharedIdpHost(
+            setOf("github.com"), "GitHub",
+            listOf("/login", "/session"),
+        ),
+        SharedIdpHost(
+            setOf("gitlab.com"), "GitLab",
+            listOf("/users/sign_in", "/oauth"),
+        ),
+        SharedIdpHost(
+            setOf("bitbucket.org"), "Bitbucket",
+            listOf("/account/signin", "/site/oauth2"),
+        ),
+        SharedIdpHost(
+            setOf("facebook.com", "www.facebook.com", "m.facebook.com"),
+            "Facebook",
+            listOf("/login", "/login.php", "/dialog/oauth", "/v18.0/dialog/oauth",
+                "/v19.0/dialog/oauth", "/v20.0/dialog/oauth",
+                "/v21.0/dialog/oauth", "/v22.0/dialog/oauth"),
+        ),
+        SharedIdpHost(
+            setOf("twitter.com", "www.twitter.com", "x.com", "www.x.com",
+                "api.twitter.com"),
+            "X",
+            listOf("/i/flow/login", "/login", "/oauth", "/oauth2"),
+        ),
+        SharedIdpHost(
+            setOf("discord.com", "www.discord.com"), "Discord",
+            listOf("/login", "/oauth2"),
+        ),
+    )
+
     fun probeLoginState(url: String?): LoginState? {
         val uri = parse(url) ?: return null
         if (hostOf(uri) != DASHBOARD_HOST) return null

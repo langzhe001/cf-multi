@@ -418,7 +418,10 @@ class CfSheet(
         var host: ViewGroup = parent
         var v: View? = parent
         while (v != null) {
-            if (v is FrameLayout) host = v
+            // Highest app FrameLayout, but not the window decor or
+            // android.R.id.content above it.
+            if (v is FrameLayout && v.id != android.R.id.content &&
+                v.parent is View) host = v
             v = v.parent as? View
         }
         return host

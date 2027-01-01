@@ -1,7 +1,7 @@
-# cf-multi native (v0.2.3)
+# cf-multi native (v0.2.4)
 
 原生版：纯 Kotlin + Android Views 重写，替代 Flutter 版（v0.1.15 已从本仓移除）。
-同包名 `io.github.cfmulti.cf_multi`、versionCode 23，直接覆盖安装 Flutter 版
+同包名 `io.github.cfmulti.cf_multi`、versionCode 24，直接覆盖安装 Flutter 版
 即可，账号/设置/登录态数据格式字节兼容、零迁移（见 docs/data-compat.md）。
 当前 APK 为 debug 签名（未配正式签名密钥），仅供自用安装，勿对外发布。
 
@@ -9,7 +9,7 @@
 Pure native Kotlin + Android Views rewrite of cf-multi (Cloudflare multi-account
 isolated WebView). Zero third-party runtime dependencies except AndroidX WebKit
 (MULTI_PROFILE per-account profiles). No Compose/appcompat/material.
-Same package `io.github.cfmulti.cf_multi`, versionCode 23: install-over the
+Same package `io.github.cfmulti.cf_multi`, versionCode 24: install-over the
 Flutter v0.1.15 build keeps accounts/settings/login state (storage format,
 Keystore single-master envelope, ui-state/settings and WebView profile naming
 are byte-compatible; see docs/data-compat.md).

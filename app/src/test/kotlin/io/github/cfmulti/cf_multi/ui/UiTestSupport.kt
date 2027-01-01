@@ -88,9 +88,11 @@ class FakeAccountGateway(seed: List<AccountUi> = emptyList()) :
         }
 
     private fun renumber() {
-        val sorted = items.sortedBy { it.sortOrder }
+        // Preserve current list order (reorder() already arranged items);
+        // sorting by the old sortOrder here would undo every reorder.
+        val ordered = items.toList()
         items.clear()
-        items.addAll(sorted.mapIndexed { i, a -> a.copy(sortOrder = i) })
+        items.addAll(ordered.mapIndexed { i, a -> a.copy(sortOrder = i) })
     }
 }
 

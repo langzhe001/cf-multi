@@ -4,7 +4,7 @@ name: Build APK
 on:
   push: { branches: [main] }
   workflow_dispatch:
-permissions: { contents: read }
+permissions: { contents: write }
 concurrency: { group: "build-apk-${{ github.sha }}", cancel-in-progress: false }
 env:
   GRADLE_VERSION: 9.3.1
@@ -128,3 +128,24 @@ jobs:
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
           retention-days: 14
+
+      - name: Publish GitHub Release (signed APK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: "${{ steps.ver.outputs.version }}"
+          OUT: "${{ steps.assets.outputs.out }}"
+          APK: "${{ steps.assets.outputs.apk }}"
+        run: |
+          set -euo pipefail
+          if [ "$HAS_KEYSTORE" != "true" ]; then
+            echo "::warning::debug fallback build; skipping GitHub Release publish"
+            exit 0
+          fi
+          tag="v$VERSION_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists; uploading assets with --clobber"
+            gh release upload "$tag" "$OUT/$APK" "$OUT/SHA256SUMS" --clobber
+          else
+            gh release create "$tag" "$OUT/$APK" "$OUT/SHA256SUMS" --title "cf-multi $tag" --notes "Signed release APK. Verify with SHA256SUMS."
+          fi
+          gh release view "$tag" --json url,assets --jq '{url, assets: [.assets[].name]}'

@@ -1,15 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Cloud (multi-account console) with three account dots, inside the
-     adaptive-icon safe zone. -->
+<!-- Layered isolation cards behind a white cloud; three account dots
+     in identity colors. Safe zone respected. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M36,74 L72,74 A13,13 0 0,0 74,48.2 A19,19 0 0,0 37,41 A15,15 0 0,0 36,74 Z"
-        android:fillColor="#FFFFFF"/>
-    <path android:pathData="M42.5,62 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0"
-        android:fillColor="#4B67B4"/>
-    <path android:pathData="M50.5,62 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0"
-        android:fillColor="#726291"/>
-    <path android:pathData="M58.5,62 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0"
-        android:fillColor="#34766F"/>
+    <path android:pathData="M30,34 L78,34 A6,6 0 0,1 84,40 L84,74 A6,6 0 0,1 78,80 L30,80 A6,6 0 0,1 24,74 L24,40 A6,6 0 0,1 30,34 Z"
+        android:fillColor="#33FFFFFF"/>
+    <path android:pathData="M33,76 L75,76 A14,14 0 0,0 77,48.4 A20,20 0 0,0 38.5,40.5 A16,16 0 0,0 33,76 Z" android:fillColor="#FFFFFF"/>
+    <path android:pathData="M41,63 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" android:fillColor="#4B67B4"/>
+    <path android:pathData="M50,63 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" android:fillColor="#726291"/>
+    <path android:pathData="M59,63 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" android:fillColor="#34766F"/>
 </vector>

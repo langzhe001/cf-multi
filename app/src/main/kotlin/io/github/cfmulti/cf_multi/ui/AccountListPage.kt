@@ -137,15 +137,7 @@ class AccountListPage(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(CfTheme.dp(activity, CfTheme.GUTTER), 0,
                 CfTheme.dp(activity, CfTheme.GUTTER), CfTheme.dp(activity, 8))
-            addView(CfWidgets.icon(activity, R.drawable.ic_drag_indicator,
-                p.onSurfaceVariant, 16))
-            addView(View(activity), LinearLayout.LayoutParams(
-                CfTheme.dp(activity, 6), 1))
-            addView(CfTheme.text(activity,
-                "用上下箭头或长按手柄拖动调整顺序，完成后点右上角对勾",
-                13f, color = p.onSurfaceVariant),
-                LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            visibility = View.GONE
         }
         column.addView(reorderHint)
 
@@ -211,8 +203,25 @@ class AccountListPage(
             R.drawable.ic_add, "添加账号") { showEditDialog(null) })
 
         clearSearch.visibility = if (searching) View.VISIBLE else View.GONE
-        reorderHint.visibility =
-            if (effectiveReorder) View.VISIBLE else View.GONE
+        // Hint content exists only in reorder mode (not just GONE), so
+        // stale hint text never lingers in the view tree / a11y.
+        if (effectiveReorder) {
+            if (reorderHint.childCount == 0) {
+                reorderHint.addView(CfWidgets.icon(activity,
+                    R.drawable.ic_drag_indicator, p.onSurfaceVariant, 16))
+                reorderHint.addView(View(activity),
+                    LinearLayout.LayoutParams(CfTheme.dp(activity, 6), 1))
+                reorderHint.addView(CfTheme.text(activity,
+                    "用上下箭头或长按手柄拖动调整顺序，完成后点右上角对勾",
+                    13f, color = p.onSurfaceVariant),
+                    LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            reorderHint.visibility = View.VISIBLE
+        } else {
+            reorderHint.removeAllViews()
+            reorderHint.visibility = View.GONE
+        }
 
         listColumn.removeAllViews()
         if (visible.isEmpty()) {

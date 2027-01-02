@@ -21,7 +21,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.ui.CfDialogs
+import io.github.cfmulti.cf_multi.ui.CfWidgets
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import java.util.concurrent.Executors
 
@@ -108,6 +110,9 @@ class ImportPage(
     private var cookieFormat = CookieFormat.AUTO
     private var detectedFormat: CookieFormat? = null
     private var credentialKind = ApiCredentialKind.API_TOKEN
+
+    /** Routes whose 安全说明 is expanded; all collapsed by default. */
+    private val expandedSecurity = mutableSetOf<Int>()
     private var showToken = false
 
     /** Opt-in only; default unsaved, reset after every submit/leave. */
@@ -206,7 +211,9 @@ class ImportPage(
         root.addView(pageTitle("导入"))
         root.addView(sectionHeader("目标账号", "下面的登录方式都会写入所选账号的隔离空间。"))
         root.addView(accountPickerCard(accounts, selected))
-        root.addView(sectionHeader("登录方式", null))
+        root.addView(sectionHeader("登录方式",
+            "按推荐顺序排列，不确定就选第一种；" +
+                "点开任意一种看优缺点与步骤。"))
         root.addView(webLoginCard(selected))
         root.addView(tokenCard(selected, saved))
         root.addView(cookieCard(selected, saved))
@@ -250,10 +257,9 @@ class ImportPage(
                 }
             })
             row.addView(chip(selected.loginStateLabel))
-            row.addView(TextView(activity).apply {
-                text = "▾"
-                setTextColor(inkMuted)
-                setPadding(dp(8), 0, 0, 0)
+            row.addView(CfWidgets.icon(activity,
+                R.drawable.ic_expand_more, inkMuted, 20).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
             })
             card.addView(row)
         }
@@ -261,15 +267,29 @@ class ImportPage(
     }
 
     private fun webLoginCard(selected: ImportAccountRef?): View =
-        routeCard(0, "WebView 登录", "在隔离的内置浏览器里登录 Cloudflare 控制台") { body ->
-            body.addView(bodyText(
+        routeCard(
+            0, "WebView 登录", "在隔离的内置浏览器里登录 Cloudflare 控制台",
+            badge = "推荐", recommended = true,
+            guide = RouteGuide(
+                pros = "不用粘贴任何凭据，直接在该账号的隔离空间里登录，" +
+                    "登录状态与其他账号互不影响。",
+                cons = "Google 登录会被 Google 拦截（disallowed_useragent），" +
+                    "passkey / 安全密钥二次验证也无法在内置浏览器完成；" +
+                    "这类账号改用 Cookie 导入，或先设置密码再用邮箱密码登录。",
+                steps = listOf(
+                    "确认上方目标账号无误",
+                    "点「打开控制台登录」",
+                    "在控制台完成登录，遇到验证按页面提示完成",
+                    "返回后确认该账号显示已登录",
+                ),
+            ),
+        ) { body ->
+            body.addView(securityBlock(0, listOf(
                 "推荐方式。登录状态只保存在该账号自己的空间里，与其他账号互不影响；遇到验证时按页面提示完成即可。",
-            ))
-            body.addView(bodyText(
                 "注意：Google 登录在内置浏览器中会被 Google 拦截（disallowed_useragent），" +
                     "passkey / 安全密钥二次验证在内置浏览器中也无法完成；这类账号请改用 Cookie 导入，" +
                     "或先为账号设置密码再用邮箱密码登录。",
-            ))
+            )))
             body.addView(spacer(12))
             body.addView(primaryButton("打开控制台登录", selected != null && !busy) {
                 val account = selected ?: return@primaryButton
@@ -287,6 +307,20 @@ class ImportPage(
     ): View = routeCard(
         1, "API Token 预填",
         "验证 Token 并预填邮箱 / Account ID，默认不保存 Token、不等于登录",
+        badge = "仅预填 · 不等于登录",
+        guide = RouteGuide(
+            pros = "用权限最小的 Token 验证身份，自动预填邮箱与 " +
+                "Account ID；返回多个账号时由你手动选择，不会自动取第一个。",
+            cons = "不等于登录，之后仍需 WebView 登录或 Cookie 导入；" +
+                "Global API Key 拥有账号全部权限且无法限权，能不用就不用。",
+            steps = listOf(
+                "选择 API Token（优先）或 Global API Key",
+                "粘贴凭据，不要带 Bearer 前缀",
+                "需要时勾选加密保存（仅 API Token 可保存）",
+                "点「验证并预填」，多账号时手动选择",
+                "再用 WebView 登录或 Cookie 导入完成登录",
+            ),
+        ),
     ) { body ->
         body.addView(segmented(
             listOf("API Token", "Global API Key"),
@@ -326,7 +360,7 @@ class ImportPage(
             showToken = !showToken
             rebuild()
         })
-        body.addView(bodyText(
+        body.addView(securityBlock(1, listOf(
             if (credentialKind == ApiCredentialKind.API_TOKEN) {
                 "Token 只在内存中用于本次验证，验证后立即清除输入框；默认不落盘、" +
                     "不等于 Dashboard 登录；登录仍需 WebView 登录或 Cookie 导入。" +
@@ -337,7 +371,7 @@ class ImportPage(
                     "能用权限最小的 API Token 就不要用它。它同样只在内存中用于本次验证，验证后立即清除，" +
                     "不落盘、不等于 Dashboard 登录；登录仍需 WebView 登录或 Cookie 导入。"
             },
-        ))
+        )))
         body.addView(spacer(8))
         // Opt-in save entry: unchecked by default, API token only.
         val isApiToken = credentialKind == ApiCredentialKind.API_TOKEN
@@ -389,6 +423,19 @@ class ImportPage(
         saved: Map<String, String>,
     ): View = routeCard(
         2, "Cookie 导入", "粘贴 JSON / Netscape / Header 格式的 Cookie",
+        badge = "Google / passkey 账号适用",
+        guide = RouteGuide(
+            pros = "适合 Google 登录或 passkey 账号；支持 JSON / " +
+                "Netscape / Header 三种常见导出格式，可自动识别。",
+            cons = "Cookie 等同于登录凭据，来源必须可信；" +
+                "Cookie 过期后需要重新导入。",
+            steps = listOf(
+                "在自己的浏览器登录 Cloudflare 并导出 Cookie",
+                "确认上方目标账号无误",
+                "选择格式（或保持自动识别）并粘贴 Cookie 内容",
+                "点「导入 Cookie」",
+            ),
+        ),
     ) { body ->
         body.addView(segmented(
             CookieFormat.entries.map { it.label },
@@ -447,6 +494,12 @@ class ImportPage(
         row.addView(textButton("从剪贴板粘贴") { pasteCookies() })
         body.addView(row)
         body.addView(spacer(4))
+        body.addView(securityBlock(2, listOf(
+            "Cookie 等同于登录凭据：只粘贴你自己浏览器导出的内容，" +
+                "不要从不可信来源粘贴，也不要分享给他人。" +
+                "导入后只写入上方所选账号的隔离空间。",
+        )))
+        body.addView(spacer(4))
         body.addView(primaryButton("导入 Cookie", selected != null && !busy) {
             if (selected != null) submitCookies(selected)
         })
@@ -454,10 +507,25 @@ class ImportPage(
 
     private fun metadataCard(saved: Map<String, String>): View = routeCard(
         3, "元数据导入 / 导出", "账号清单加密备份，口令保护，不含登录凭据",
+        badge = "仅备份清单 · 不含凭据",
+        guide = RouteGuide(
+            pros = "把账号清单加密备份，或迁移到另一台设备，口令保护。",
+            cons = "不包含 Cookie、Token 或密码，不能代替登录；" +
+                "导入是整表替换，不在清单里的账号会被删除" +
+                "（导入前有确认弹窗）。",
+            steps = listOf(
+                "导出：设置至少 12 位口令，点「加密导出并复制」并妥善保存",
+                "导入：粘贴之前导出的加密文本",
+                "导入：输入导出时设置的口令，点「解密并导入」",
+                "导入后仍需逐个账号重新登录",
+            ),
+        ),
     ) { body ->
-        body.addView(bodyText(
+        body.addView(securityBlock(3, listOf(
             "导出内容只有账号名称、颜色、邮箱提示与 Account ID，不包含 Cookie、Token 或密码。文件用你设置的口令加密。",
-        ))
+        )))
+        body.addView(spacer(12))
+        body.addView(subHead("导出备份"))
         body.addView(spacer(12))
         exportPassField = field(
             label = "导出口令",
@@ -469,6 +537,8 @@ class ImportPage(
         body.addView(spacer(12))
         body.addView(outlineButton("加密导出并复制", !busy) { exportMetadata() })
         body.addView(spacer(20))
+        body.addView(subHead("导入备份"))
+        body.addView(spacer(8))
         metadataField = field(
             label = "待导入的元数据",
             hint = "粘贴之前导出的加密文本",
@@ -987,10 +1057,27 @@ class ImportPage(
         ))
     }
 
+    /** Tutorial copy for one import route: pros / cons / steps. */
+    private data class RouteGuide(
+        val pros: String,
+        val cons: String,
+        val steps: List<String>,
+    )
+
+    /**
+     * One numbered import method. Header carries the method number,
+     * title, badge (推荐 stands out; the rest are neutral) and an
+     * expand chevron. The expanded body starts with the tutorial
+     * guide, then the route's own controls ([body], handlers
+     * unchanged).
+     */
     private fun routeCard(
         index: Int,
         title: String,
         subtitle: String,
+        badge: String,
+        guide: RouteGuide,
+        recommended: Boolean = false,
         body: (LinearLayout) -> Unit,
     ): View {
         val open = openRoute == index
@@ -1000,6 +1087,9 @@ class ImportPage(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
             isClickable = true
+            isFocusable = true
+            contentDescription =
+                if (open) "收起$title" else "展开$title"
             setOnClickListener {
                 clearFocus()
                 if (open || index != 1) showToken = false
@@ -1007,20 +1097,40 @@ class ImportPage(
                 rebuild()
             }
         }
+        header.addView(numberDisc(index + 1, active = open))
+        header.addView(View(activity), LinearLayout.LayoutParams(dp(12), 1))
         val texts = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        texts.addView(titleText(title))
+        texts.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(titleText(title))
+            addView(View(activity), LinearLayout.LayoutParams(dp(8), 1))
+            addView(CfTheme.chip(activity, palette, badge,
+                fill = if (recommended) {
+                    palette.successContainer
+                } else {
+                    palette.secondaryContainer
+                },
+                fg = if (recommended) {
+                    palette.onSuccessContainer
+                } else {
+                    palette.onSurfaceVariant
+                }))
+        })
         texts.addView(TextView(activity).apply {
             text = subtitle
             textSize = 13f
             setTextColor(inkMuted)
+            setPadding(0, dp(2), 0, 0)
         })
         header.addView(texts)
-        header.addView(TextView(activity).apply {
-            text = if (open) "▴" else "▾"
-            setTextColor(inkMuted)
+        header.addView(CfWidgets.icon(activity,
+            R.drawable.ic_expand_more, inkMuted, 20).apply {
+            rotation = if (open) 180f else 0f
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
         })
         card.addView(header)
         if (open) {
@@ -1028,11 +1138,170 @@ class ImportPage(
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16), 0, dp(16), dp(16))
             }
+            bodyLayout.addView(guideBlock(guide))
+            bodyLayout.addView(View(activity).apply {
+                setBackgroundColor(palette.hairline)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    topMargin = dp(12)
+                    bottomMargin = dp(12)
+                }
+            })
             body(bodyLayout)
             card.addView(bodyLayout)
         }
         return gutterWrap(card)
     }
+
+    /** 优点 / 注意 / 编号步骤 tutorial block above a route's controls. */
+    private fun guideBlock(guide: RouteGuide): View =
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(guideRow(R.drawable.ic_check_circle, "优点",
+                guide.pros, accent))
+            addView(spacer(8))
+            addView(guideRow(R.drawable.ic_warning, "注意",
+                guide.cons, palette.onWarningContainer))
+            addView(spacer(12))
+            addView(subHead("步骤"))
+            guide.steps.forEachIndexed { i, step ->
+                addView(spacer(8))
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(numberDisc(i + 1, active = false, sizeDp = 22))
+                    addView(View(activity),
+                        LinearLayout.LayoutParams(dp(10), 1))
+                    addView(TextView(activity).apply {
+                        text = step
+                        textSize = 13f
+                        setTextColor(ink)
+                        layoutParams =
+                            LinearLayout.LayoutParams(0, -2, 1f)
+                    })
+                })
+            }
+        }
+
+    private fun guideRow(iconRes: Int, label: String, text: String,
+                         iconTint: Int): View =
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(CfWidgets.icon(activity, iconRes, iconTint, 18))
+            addView(View(activity), LinearLayout.LayoutParams(dp(10), 1))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                addView(TextView(activity).apply {
+                    this.text = label
+                    textSize = 13f
+                    typeface = Typeface.create(
+                        Typeface.DEFAULT, Typeface.BOLD)
+                    setTextColor(ink)
+                })
+                addView(TextView(activity).apply {
+                    this.text = text
+                    textSize = 13f
+                    setTextColor(inkMuted)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            })
+        }
+
+    /**
+     * Collapsed-by-default 安全说明 inside a route card: one tappable
+     * header row; [notes] render only after a tap (one tap away).
+     * Toggling rebuilds, which preserves in-progress secret input.
+     */
+    private fun securityBlock(routeIndex: Int,
+                              notes: List<String>): View {
+        val expanded = routeIndex in expandedSecurity
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(fieldBg)
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+                isClickable = true
+                isFocusable = true
+                tag = securityToggleTag(routeIndex)
+                contentDescription =
+                    if (expanded) "收起安全说明" else "展开安全说明"
+                setOnClickListener {
+                    if (expanded) {
+                        expandedSecurity.remove(routeIndex)
+                    } else {
+                        expandedSecurity.add(routeIndex)
+                    }
+                    rebuild()
+                }
+                addView(CfWidgets.icon(activity, R.drawable.ic_lock,
+                    inkMuted, 18))
+                addView(View(activity),
+                    LinearLayout.LayoutParams(dp(10), 1))
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    addView(TextView(activity).apply {
+                        text = "安全说明"
+                        textSize = 14f
+                        typeface = Typeface.create(
+                            Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(ink)
+                    })
+                    addView(TextView(activity).apply {
+                        text = if (expanded) {
+                            "点按收起"
+                        } else {
+                            "共 ${notes.size} 条 · 点开查看"
+                        }
+                        textSize = 12f
+                        setTextColor(inkMuted)
+                    })
+                })
+                addView(CfWidgets.icon(activity,
+                    R.drawable.ic_expand_more, inkMuted, 20).apply {
+                    rotation = if (expanded) 180f else 0f
+                })
+            })
+            if (expanded) {
+                notes.forEach { note ->
+                    addView(bodyText(note).apply {
+                        setPadding(dp(28), 0, 0, dp(8))
+                    })
+                }
+            }
+        }
+    }
+
+    private fun subHead(text: String): TextView =
+        TextView(activity).apply {
+            this.text = text
+            textSize = 14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(ink)
+        }
+
+    /** Numbered disc (method / step), palette tokens only. */
+    private fun numberDisc(number: Int, active: Boolean,
+                           sizeDp: Int = 28): View =
+        TextView(activity).apply {
+            text = number.toString()
+            textSize = if (sizeDp >= 28) 14f else 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(if (active) onAccent else palette.onPrimaryContainer)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (active) accent else palette.primaryContainer)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
 
     private fun titleText(text: String): TextView = TextView(activity).apply {
         this.text = text
@@ -1190,5 +1459,9 @@ class ImportPage(
     companion object {
         const val TAG_SAVE_TOKEN = "import-save-token"
         const val TAG_DELETE_SAVED_TOKEN = "import-delete-saved-token"
+
+        /** Tag of a route card's 安全说明 toggle (route index 0..3). */
+        fun securityToggleTag(routeIndex: Int): String =
+            "import-security-toggle-$routeIndex"
     }
 }

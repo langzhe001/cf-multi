@@ -170,6 +170,34 @@ object CfTheme {
     const val ICON_TEXT_GAP = 12
     const val DIVIDER_INDENT = 60
 
+    // THEME-DECISION-BEGIN (pure, no Android deps; harness-extractable)
+    /** What a theme-mode / system-night change must do to the shell. */
+    enum class ThemeAction { NO_OP, REBUILD_SHELL }
+
+    /**
+     * Effective dark state for a stored theme mode
+     * (0 = follow system, 1 = light, 2 = dark; anything else is
+     * treated as follow-system, matching the persisted clamp).
+     */
+    fun resolveDark(modeIndex: Int, systemNight: Boolean): Boolean =
+        when (modeIndex) {
+            1 -> false
+            2 -> true
+            else -> systemNight
+        }
+
+    /**
+     * A switch that does not flip the effective palette (e.g.
+     * follow-system-in-light -> light) must not rebuild anything:
+     * rebuilding the shell for a no-op switch is what tore down
+     * resident pages (and crashed on retained views) for no visual
+     * change. [appliedDark] null (nothing built yet) always builds.
+     */
+    fun themeAction(appliedDark: Boolean?, newDark: Boolean): ThemeAction =
+        if (appliedDark == newDark) ThemeAction.NO_OP
+        else ThemeAction.REBUILD_SHELL
+    // THEME-DECISION-END
+
     fun palette(dark: Boolean): Palette = if (dark) DARK else LIGHT
 
     val LIGHT = Palette(

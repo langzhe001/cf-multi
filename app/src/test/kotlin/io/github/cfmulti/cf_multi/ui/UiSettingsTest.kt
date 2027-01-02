@@ -5,6 +5,7 @@ import android.view.View
 import android.widget.EditText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -64,17 +65,49 @@ class UiSettingsTest {
             "外观", "主题", "跟随系统", "浅色", "深色",
             "存储", "清除网页缓存",
             "只清缓存，不影响各账号登录状态 · 共享静态缓存 0 B",
-            "安全说明",
-            "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
-            "列表里的邮箱提示仅用于识别账号，本应用不保存 Cloudflare 密码。",
+            "安全说明", "账号隔离与凭据说明",
             "关于", "CF Multi", "Cloudflare 多账号隔离控制台", "版本 0.2.0",
             "说明", "非 Cloudflare 官方应用，与 Cloudflare, Inc. 无关联",
         )
         expected.forEach {
             assertNotNull(it, UiTestSupport.findText(page, it))
         }
+        // 安全说明默认收起：全文不在首屏，点开才出现（原文保留）。
+        assertNull(UiTestSupport.findTextContaining(
+            page, "每个账号的 Cookie 与网页存储互相隔离"))
+        val toggle = UiTestSupport.findByTag(
+            page, SettingsPage.TAG_SECURITY_TOGGLE)
+        assertNotNull(toggle)
+        assertTrue(toggle!!.performClick())
+        UiTestSupport.layout(page)
+        assertNotNull(UiTestSupport.findText(page,
+            "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。"))
+        assertNotNull(UiTestSupport.findText(page,
+            "列表里的邮箱提示仅用于识别账号，本应用不保存 Cloudflare 密码。"))
         assertNotNull(UiTestSupport.findTextContaining(page, "API Token 只在内存中"))
         assertNotNull(UiTestSupport.findTextContaining(page, "导入的 Cookie 等同于登录凭据"))
+    }
+
+    @Test
+    fun templateAndMcpHaveOwnSections() {
+        var templateOpens = 0
+        var mcpOpens = 0
+        val wired = SettingsPage(activity, gateway,
+            paletteProvider = { CfTheme.palette(false) },
+            onOpenTemplate = { templateOpens++ },
+            onOpenMcp = { mcpOpens++ },
+            version = "0.2.0")
+        activity.setContentView(wired)
+        UiTestSupport.layout(wired)
+        // 各自独立的节标题 + 行，不再与主题/彼此混排。
+        listOf("模板", "界面模板", "MCP 中继", "MCP 多账号中继")
+            .forEach {
+                assertNotNull(it, UiTestSupport.findText(wired, it))
+            }
+        assertTrue(UiTestSupport.clickText(wired, "界面模板"))
+        assertEquals(1, templateOpens)
+        assertTrue(UiTestSupport.clickText(wired, "MCP 多账号中继"))
+        assertEquals(1, mcpOpens)
     }
 
     @Test

@@ -627,6 +627,9 @@ class McpSettingsPage(
     private val palette: CfTheme.Palette get() = paletteProvider()
     private var loadError: String? = null
 
+    /** 安全说明默认收起，点开才展开全文（不占首屏高度）。 */
+    private var securityExpanded: Boolean = false
+
     init {
         reload()
     }
@@ -895,6 +898,10 @@ class McpSettingsPage(
         body.addView(group(rows))
     }
 
+    /**
+     * 安全说明, collapsed by default: one tappable header row; the
+     * full notes render only after a tap (verbatim, one tap away).
+     */
     private fun securitySection(body: LinearLayout, p: CfTheme.Palette) {
         body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
         val notes = listOf(
@@ -910,8 +917,50 @@ class McpSettingsPage(
             R.drawable.ic_visibility_off to
                 "默认关闭。不需要时请关闭开关，关闭后不接收任何请求。",
         )
-        body.addView(group(listOf(
-            LinearLayout(activity).apply {
+        val block = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        block.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12))
+            minimumHeight = CfTheme.dp(activity, 64)
+            isClickable = true
+            isFocusable = true
+            tag = TAG_SECURITY_TOGGLE
+            contentDescription =
+                if (securityExpanded) "收起安全说明" else "展开安全说明"
+            setOnClickListener {
+                securityExpanded = !securityExpanded
+                refresh()
+            }
+            addView(CfWidgets.iconDisc(activity, p,
+                R.drawable.ic_lock, tint = 6))
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, CfTheme.ICON_TEXT_GAP), 1))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(CfTheme.text(activity, "中继与加密说明", 15f,
+                    color = p.onSurface))
+                addView(CfTheme.text(activity,
+                    if (securityExpanded) {
+                        "点按收起"
+                    } else {
+                        "共 ${notes.size} 条 · 点开查看"
+                    }, 13f, color = p.onSurfaceVariant).apply {
+                    setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(CfWidgets.icon(activity, R.drawable.ic_expand_more,
+                p.onSurfaceVariant, 20).apply {
+                rotation = if (securityExpanded) 180f else 0f
+            })
+        })
+        if (securityExpanded) {
+            block.addView(CfTheme.divider(activity, p))
+            block.addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
                     CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
@@ -932,8 +981,9 @@ class McpSettingsPage(
                                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     })
                 }
-            },
-        )))
+            })
+        }
+        body.addView(group(listOf(block)))
     }
 
     // ---- actions -----------------------------------------------------
@@ -1377,6 +1427,7 @@ class McpSettingsPage(
     companion object {
         const val TAG_ENABLED_SWITCH = "mcp-enabled-switch"
         const val TAG_CONNECTION_STATE = "mcp-connection-state"
+        const val TAG_SECURITY_TOGGLE = "mcp-security-toggle"
         private const val MAX_AUDIT_ROWS = 50
     }
 }

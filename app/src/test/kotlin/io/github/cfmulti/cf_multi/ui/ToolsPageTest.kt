@@ -45,10 +45,9 @@ class ToolsPageTest {
     }
 
     @Test
-    fun listShowsAllTenTools() {
+    fun listShowsBothTools() {
         val p = page(dark = false)
-        for (id in listOf("password", "uuid", "hash", "codec", "jwt",
-            "time", "json", "regex", "color", "cidr")) {
+        for (id in listOf("password", "uuid")) {
             assertNotNull("tool-$id", findByTag(p, "tool-$id"))
         }
         assertFalse(p.handleBack())
@@ -59,14 +58,14 @@ class ToolsPageTest {
         val p = page(dark = false)
         findByTag(p, "tool-password")!!.performClick()
         assertTrue(p.handleBack())
-        assertNotNull(findByTag(p, "tool-jwt"))
+        assertNotNull(findByTag(p, "tool-uuid"))
         assertFalse(p.handleBack())
     }
 
     @Test
     fun clearSecretsWipesInputsAndReturnsToList() {
         val p = page(dark = true)
-        findByTag(p, "tool-jwt")!!.performClick()
+        findByTag(p, "tool-password")!!.performClick()
         val edits = mutableListOf<EditText>()
         editTexts(p, edits)
         assertTrue(edits.isNotEmpty())
@@ -81,7 +80,7 @@ class ToolsPageTest {
     @Test
     fun darkThemeBuilds() {
         val p = page(dark = true)
-        findByTag(p, "tool-color")!!.performClick()
+        findByTag(p, "tool-uuid")!!.performClick()
         assertTrue(p.handleBack())
         assertEquals(View.VISIBLE, p.visibility)
         assertNotNull(RuntimeEnvironment.getApplication())

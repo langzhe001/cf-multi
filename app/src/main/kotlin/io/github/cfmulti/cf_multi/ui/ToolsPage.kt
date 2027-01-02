@@ -2,7 +2,6 @@ package io.github.cfmulti.cf_multi.ui
 
 import android.app.Activity
 import android.content.res.ColorStateList
-import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
 import android.text.InputType
@@ -19,12 +18,11 @@ import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.DevTools
 import java.util.Locale
-import java.util.TimeZone
 
 /**
- * Developer tools page: ten purely local utilities (password / UUID /
- * hash / codec / JWT / timestamp / JSON / regex / colour / CIDR) in the
- * existing dsh geometry. All computation goes through
+ * Developer tools page: two purely local utilities (password/token
+ * generation and UUID / random generation) in the existing dsh
+ * geometry. All computation goes through
  * [DevTools]; this page owns only presentation and input state.
  *
  * Privacy contract: nothing typed or produced here is persisted — no
@@ -50,13 +48,6 @@ class ToolsPage(
     /** Open tool id, null = tool list. */
     private var openToolId: String? = null
 
-    /**
-     * Bumped on every rebuild / wipe / detach. Background work
-     * (hash / JSON / regex / codec-sized jobs) captures the current
-     * generation and drops its result if the page moved on, so a
-     * stale result can never land in a fresh (or cleared) page.
-     */
-    private var generation: Int = 0
 
     private data class ToolDef(
         val id: String,
@@ -74,30 +65,6 @@ class ToolsPage(
         ToolDef("uuid", "生成", "UUID/随机数",
             "UUID v4、随机 Hex 与随机 Base64",
             R.drawable.ic_fingerprint_id, 1),
-        ToolDef("hash", "编码与摘要", "哈希/HMAC",
-            "SHA-1/256/384/512，Hex 与 Base64 双输出",
-            R.drawable.ic_hash, 2),
-        ToolDef("codec", "编码与摘要", "Base64/URL/Hex",
-            "三种编码互转，含 URL-safe 与组件编码",
-            R.drawable.ic_swap_horiz, 3),
-        ToolDef("jwt", "编码与摘要", "JWT 解码",
-            "只解码 Header/Payload，不验证签名",
-            R.drawable.ic_token, 4),
-        ToolDef("time", "数据与文本", "时间戳",
-            "秒/毫秒与本地、UTC 日期时间互转",
-            R.drawable.ic_schedule, 5),
-        ToolDef("json", "数据与文本", "JSON 格式化",
-            "格式化、压缩与校验，错误位置明示",
-            R.drawable.ic_code, 6),
-        ToolDef("regex", "数据与文本", "正则测试",
-            "匹配列表、区间与捕获组，i/m/s 开关",
-            R.drawable.ic_search, 7),
-        ToolDef("color", "颜色与网络", "颜色转换",
-            "HEX/RGB/HSL/HSV 与黑白对比度、AA 判定",
-            R.drawable.ic_brightness, 0),
-        ToolDef("cidr", "颜色与网络", "CIDR 子网",
-            "IPv4/IPv6 网络、主机范围与地址数量",
-            R.drawable.ic_globe, 1),
     )
 
     init {
@@ -112,7 +79,6 @@ class ToolsPage(
     }
 
     override fun onDetachedFromWindow() {
-        generation++
         wipeTree(this)
         openToolId = null
         super.onDetachedFromWindow()
@@ -124,7 +90,6 @@ class ToolsPage(
      * never resurrect a secret into a new view tree.
      */
     fun refresh() {
-        generation++
         removeAllViews()
         val p = palette
         val backdrop = CfWidgets.backdrop(activity, p)
@@ -169,7 +134,6 @@ class ToolsPage(
 
     /** Wipe every input/output and return to the tool list. */
     fun clearSecrets() {
-        generation++
         wipeTree(this)
         openToolId = null
         refresh()
@@ -183,7 +147,6 @@ class ToolsPage(
     }
 
     private fun openTool(id: String) {
-        generation++
         wipeTree(this)
         openToolId = id
         refresh()
@@ -262,14 +225,6 @@ class ToolsPage(
         when (tool.id) {
             "password" -> buildPassword(body, p)
             "uuid" -> buildUuid(body, p)
-            "hash" -> buildHash(body, p)
-            "codec" -> buildCodec(body, p)
-            "jwt" -> buildJwt(body, p)
-            "time" -> buildTime(body, p)
-            "json" -> buildJson(body, p)
-            "regex" -> buildRegex(body, p)
-            "color" -> buildColor(body, p)
-            "cidr" -> buildCidr(body, p)
         }
     }
 
@@ -338,17 +293,9 @@ class ToolsPage(
                           initial: String = "",
                           inputType: Int = InputType.TYPE_CLASS_TEXT or
                               InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
-                          singleLine: Boolean = true,
-                          minLines: Int = 1,
                           mono: Boolean = false): EditText =
         CfWidgets.input(activity, p, hint, initial = initial,
-            inputType = if (singleLine) inputType else
-                inputType or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-            singleLine = singleLine).apply {
-            if (!singleLine) {
-                this.minLines = minLines
-                gravity = Gravity.TOP or Gravity.START
-            }
+            inputType = inputType, singleLine = true).apply {
             if (mono) {
                 typeface = Typeface.MONOSPACE
                 textSize = 13f
@@ -387,9 +334,8 @@ class ToolsPage(
         }
 
     /** Monospace, selectable, wipe-tagged value text. */
-    private fun mono(p: CfTheme.Palette, value: String = "",
-                     sizeSp: Float = 13f): TextView =
-        CfTheme.text(activity, value, sizeSp, color = p.onSurface).apply {
+    private fun mono(p: CfTheme.Palette, value: String = ""): TextView =
+        CfTheme.text(activity, value, 13f, color = p.onSurface).apply {
             tag = TAG_SENSITIVE
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -410,29 +356,6 @@ class ToolsPage(
         CfSnack.show(activity, palette, "已复制 · 30 秒后自动清除")
     }
 
-    /**
-     * Output card: header row (label + copy icon) over a monospace
-     * selectable value. Empty value shows a faint placeholder hint
-     * that is never copied.
-     */
-    private fun outputCard(p: CfTheme.Palette,
-                           label: String): Pair<FrameLayout, TextView> {
-        val value = mono(p).apply {
-            hint = "暂无输出"
-            setHintTextColor(p.faint)
-        }
-        val header = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(CfTheme.text(activity, label, 13f, semibold = true,
-                color = p.onSurfaceVariant),
-                LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(copyButton(p, label) { value.text.toString() })
-        }
-        return card(p, pad(header, value, top = 8)) to value
-    }
-
     /** One copyable result line: mono value + copy icon. */
     private fun resultRow(p: CfTheme.Palette, label: String,
                           value: String): LinearLayout =
@@ -444,24 +367,6 @@ class ToolsPage(
             addView(mono(p, value), LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(copyButton(p, label) { value })
-        }
-
-    /** Label over copyable mono value (meta / conversion results). */
-    private fun kvRow(p: CfTheme.Palette, label: String,
-                      value: String): LinearLayout =
-        LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 10),
-                CfTheme.dp(activity, 8), CfTheme.dp(activity, 10))
-            addView(CfTheme.text(activity, label, 12f, semibold = true,
-                color = p.onSurfaceVariant))
-            addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(mono(p, value), LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(copyButton(p, label) { value })
-            })
         }
 
     /** Dynamic results container (wiped wholesale by clearSecrets). */
@@ -567,34 +472,6 @@ class ToolsPage(
         }
     }
 
-    /**
-     * Background action for heavy work (hash / JSON / regex always;
-     * anything that could jank on large input). The result is
-     * dropped if the page was cleared, rebuilt or detached meanwhile.
-     */
-    private fun <T> runAsync(p: CfTheme.Palette, error: TextView,
-                             compute: () -> T, onOk: (T) -> Unit) {
-        val gen = generation
-        error.setTextColor(p.onSurfaceVariant)
-        CfWidgets.showError(error, "处理中…")
-        Thread {
-            try {
-                val result = compute()
-                post {
-                    if (gen == generation) {
-                        CfWidgets.showError(error, null)
-                        onOk(result)
-                    }
-                }
-            } catch (e: Exception) {
-                post { if (gen == generation) showErr(p, error, e) }
-            }
-        }.apply {
-            isDaemon = true
-            name = "cf-tools"
-        }.start()
-    }
-
     private fun parseInt(input: EditText, label: String,
                          min: Int, max: Int): Int {
         val raw = input.text.toString().trim()
@@ -618,15 +495,14 @@ class ToolsPage(
         }
 
     /** Format a core numeric (Double/Int/Long) without type guessing. */
-    private fun fmt(value: Any?, digits: Int = 1): String {
+    private fun fmt(value: Any?): String {
         val d = (value as? Number)?.toDouble() ?: return value.toString()
-        return String.format(Locale.US, "%.${digits}f", d)
+        return String.format(Locale.US, "%.1f", d)
     }
 
     companion object {
         private const val TAG_SENSITIVE = "tool-sensitive"
         private const val TAG_RESULTS = "tool-results"
-        private const val MAX_RENDERED_MATCHES = 200
     }
 
     // ------------------------------------------------------------------
@@ -856,743 +732,6 @@ class ToolsPage(
         body.addView(errorFrame)
 
         section(body, p, "结果")
-        body.addView(card(p, results))
-    }
-
-    // ------------------------------------------------------------------
-    // 哈希/HMAC
-    // ------------------------------------------------------------------
-
-    private fun buildHash(body: LinearLayout, p: CfTheme.Palette) {
-        var algo = DevTools.HashAlgo.SHA256
-        var hmac = false
-
-        val input = textInput(p, "输入要计算哈希的文本",
-            singleLine = false, minLines = 3, mono = true)
-        val keyInput = textInput(p, "HMAC 密钥（按 UTF-8）",
-            inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
-            mono = true).apply {
-            isEnabled = false
-            alpha = 0.45f
-        }
-
-        section(body, p, "算法与输入")
-        body.addView(card(p,
-            pad(
-                CfWidgets.segmented(activity, p, listOf(
-                    Triple(0, R.drawable.ic_hash, "SHA-1"),
-                    Triple(1, R.drawable.ic_hash, "SHA-256"),
-                    Triple(2, R.drawable.ic_hash, "SHA-384"),
-                    Triple(3, R.drawable.ic_hash, "SHA-512"),
-                ), selected = algo.ordinal) { value ->
-                    algo = DevTools.HashAlgo.entries[value]
-                },
-                spacer(14),
-                field(p, "输入文本", input, "按 UTF-8 编码；可为空文本"),
-                spacer(14),
-                field(p, "HMAC 密钥", keyInput,
-                    "仅开启下方 HMAC 开关时使用"),
-                bottom = 8),
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_key, 4, "HMAC",
-                "用密钥计算消息认证码，而非裸哈希", hmac) { value ->
-                hmac = value
-                keyInput.isEnabled = value
-                keyInput.alpha = if (value) 1f else 0.45f
-            },
-        ))
-
-        val (errorFrame, error) = errorBlock(p)
-        val (hexCard, hexOut) = outputCard(p, "Hex 输出")
-        val (b64Card, b64Out) = outputCard(p, "Base64 输出")
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "计算",
-                iconRes = R.drawable.ic_hash) {
-                val text = input.text.toString()
-                val key = keyInput.text.toString()
-                val useHmac = hmac
-                val selectedAlgo = algo
-                if (useHmac && key.isEmpty()) {
-                    showErr(p, error,
-                        IllegalArgumentException("HMAC 密钥不能为空"))
-                    return@primaryButton
-                }
-                runAsync(p, error, compute = {
-                    val data = text.toByteArray(Charsets.UTF_8)
-                    val digest = if (useHmac) {
-                        DevTools.hmac(selectedAlgo,
-                            key.toByteArray(Charsets.UTF_8), data)
-                    } else {
-                        DevTools.hash(selectedAlgo, data)
-                    }
-                    DevTools.hexEncode(digest, false) to
-                        DevTools.base64Encode(digest, false, true)
-                }) { (hex, b64) ->
-                    hexOut.text = hex
-                    b64Out.text = b64
-                }
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "输出")
-        body.addView(hexCard)
-        body.addView(spacer(12))
-        body.addView(b64Card)
-    }
-
-    // ------------------------------------------------------------------
-    // Base64/URL/Hex
-    // ------------------------------------------------------------------
-
-    private fun buildCodec(body: LinearLayout, p: CfTheme.Palette) {
-        var mode = 0 // 0 Base64, 1 URL, 2 Hex
-        var urlSafe = false
-        var padding = true
-        var upperHex = false
-        var component = true
-
-        val input = textInput(p, "输入要编码或解码的文本",
-            singleLine = false, minLines = 3, mono = true)
-
-        section(body, p, "模式与选项")
-        body.addView(card(p,
-            pad(
-                CfWidgets.segmented(activity, p, listOf(
-                    Triple(0, R.drawable.ic_code, "Base64"),
-                    Triple(1, R.drawable.ic_globe, "URL"),
-                    Triple(2, R.drawable.ic_hash, "Hex"),
-                ), selected = mode) { mode = it },
-                spacer(14),
-                field(p, "输入", input, "文本按 UTF-8 编码"),
-                bottom = 8),
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_globe, 6, "URL-safe Base64",
-                "用 -_ 代替 +/，仅 Base64 模式",
-                urlSafe) { urlSafe = it },
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_code, 1, "Base64 填充",
-                "保留末尾 = 填充，仅 Base64 编码",
-                padding) { padding = it },
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_hash, 2, "Hex 大写",
-                "A–F 大写输出，仅 Hex 编码",
-                upperHex) { upperHex = it },
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_swap_horiz, 3, "URL 组件编码",
-                "连 / ? & = 一并编码，仅 URL 编码",
-                component) { component = it },
-        ))
-
-        val (errorFrame, error) = errorBlock(p)
-        val (outCard, out) = outputCard(p, "输出")
-
-        fun convert(encode: Boolean) {
-            guard(p, error) {
-                val text = input.text.toString()
-                out.text = when (mode) {
-                    0 -> if (encode) {
-                        DevTools.base64Encode(
-                            text.toByteArray(Charsets.UTF_8),
-                            urlSafe, padding)
-                    } else {
-                        String(DevTools.base64Decode(text.trim(), urlSafe),
-                            Charsets.UTF_8)
-                    }
-                    1 -> if (encode) {
-                        DevTools.urlEncode(text, component)
-                    } else {
-                        DevTools.urlDecode(text)
-                    }
-                    else -> if (encode) {
-                        DevTools.hexEncode(
-                            text.toByteArray(Charsets.UTF_8), upperHex)
-                    } else {
-                        String(DevTools.hexDecode(text.trim()),
-                            Charsets.UTF_8)
-                    }
-                }
-            }
-        }
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "编码") { convert(true) },
-            secondaryButton(p, "解码") { convert(false) },
-            secondaryButton(p, "交换", R.drawable.ic_swap_horiz) {
-                val oldInput = input.text.toString()
-                input.setText(out.text.toString())
-                input.setSelection(input.text.length)
-                out.text = oldInput
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "输出")
-        body.addView(outCard)
-    }
-
-    // ------------------------------------------------------------------
-    // JWT 解码
-    // ------------------------------------------------------------------
-
-    private fun buildJwt(body: LinearLayout, p: CfTheme.Palette) {
-        val input = textInput(p, "粘贴 JWT（header.payload.signature）",
-            singleLine = false, minLines = 3, mono = true)
-
-        // Prominent, non-dismissible warning: decode-only, never trust.
-        body.addView(spacer(16))
-        body.addView(gutterFrame(LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(CfTheme.chip(activity, p, "不验证签名 · 仅解码",
-                p.warningContainer, p.onWarningContainer,
-                iconRes = R.drawable.ic_warning))
-            addView(CfTheme.text(activity,
-                "以下内容未经签名校验，任何人都可以伪造；" +
-                    "不要据此信任令牌中的身份或权限声明。",
-                13f, color = p.onWarningContainer).apply {
-                setPadding(0, CfTheme.dp(activity, 8), 0, 0)
-            })
-        }))
-
-        section(body, p, "令牌")
-        body.addView(card(p, pad(field(p, "JWT", input))))
-
-        val (errorFrame, error) = errorBlock(p)
-        val status = CfTheme.text(activity, "", 14f, semibold = true,
-            color = p.onSurface).apply {
-            tag = TAG_SENSITIVE
-            visibility = View.GONE
-        }
-        val meta = resultsContainer()
-        fillRows(p, meta, emptyList(), "尚未解码")
-        val (headerCard, headerOut) = outputCard(p, "Header JSON")
-        val (payloadCard, payloadOut) = outputCard(p, "Payload JSON")
-
-        fun jwtTime(sec: Long?): String =
-            sec?.let {
-                DevTools.formatTimestamp(it * 1000,
-                    TimeZone.getDefault()) + "（本地）"
-            } ?: "—（未提供）"
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "解码",
-                iconRes = R.drawable.ic_token) {
-                guard(p, error) {
-                    val token = input.text.toString().trim()
-                    if (token.isEmpty()) {
-                        throw IllegalArgumentException("请输入 JWT")
-                    }
-                    val result = DevTools.decodeJwt(token)
-                    headerOut.text = result.headerJson
-                    payloadOut.text = result.payloadJson
-                    val nowSec = System.currentTimeMillis() / 1000
-                    val exp = result.expiresAtSec
-                    val nbf = result.notBeforeSec
-                    val (statusText, statusColor) = when {
-                        exp != null && nowSec >= exp ->
-                            "已过期（exp 已到）" to p.error
-                        nbf != null && nowSec < nbf ->
-                            "尚未生效（nbf 未到）" to p.error
-                        exp != null ->
-                            "未过期（仅时间判断，签名未验证）" to
-                                p.onSuccessContainer
-                        else ->
-                            "无 exp，无法判断是否过期（签名未验证）" to
-                                p.onSurfaceVariant
-                    }
-                    status.text = statusText
-                    status.setTextColor(statusColor)
-                    status.visibility = View.VISIBLE
-                    fillRows(p, meta, listOf(
-                        kvRow(p, "算法 alg",
-                            result.algorithm?.takeIf { it.isNotEmpty() }
-                                ?: "—（未提供）"),
-                        kvRow(p, "类型 typ",
-                            result.type?.takeIf { it.isNotEmpty() }
-                                ?: "—（未提供）"),
-                        kvRow(p, "签名段",
-                            if (result.signaturePresent) {
-                                "有（未验证）"
-                            } else {
-                                "无"
-                            }),
-                        kvRow(p, "过期 exp", jwtTime(exp)),
-                        kvRow(p, "签发 iat", jwtTime(result.issuedAtSec)),
-                        kvRow(p, "生效 nbf", jwtTime(nbf)),
-                    ), "尚未解码")
-                }
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "声明摘要")
-        body.addView(gutterFrame(status).apply {
-            setPadding(CfTheme.dp(activity, CfTheme.GUTTER), 0,
-                CfTheme.dp(activity, CfTheme.GUTTER),
-                CfTheme.dp(activity, 8))
-        })
-        body.addView(card(p, meta))
-        body.addView(spacer(12))
-        body.addView(headerCard)
-        body.addView(spacer(12))
-        body.addView(payloadCard)
-    }
-
-    // ------------------------------------------------------------------
-    // 时间戳
-    // ------------------------------------------------------------------
-
-    private fun buildTime(body: LinearLayout, p: CfTheme.Palette) {
-        val localTz = TimeZone.getDefault()
-        val utcTz = TimeZone.getTimeZone("UTC")
-
-        fun secondsText(millis: Long): String =
-            if (millis % 1000L == 0L) {
-                (millis / 1000).toString()
-            } else {
-                String.format(Locale.US, "%.3f", millis / 1000.0)
-            }
-
-        fun timeRows(millis: Long): List<View> = listOf(
-            kvRow(p, "本地时间（${localTz.id}）",
-                DevTools.formatTimestamp(millis, localTz)),
-            kvRow(p, "UTC 时间",
-                DevTools.formatTimestamp(millis, utcTz)),
-            kvRow(p, "秒级时间戳", secondsText(millis)),
-            kvRow(p, "毫秒级时间戳", millis.toString()),
-        )
-
-        // Timestamp -> date time
-        val tsInput = textInput(p, "例如 1767225600 或 1767225600000",
-            mono = true)
-        section(body, p, "时间戳转日期")
-        body.addView(card(p, pad(field(p, "时间戳（秒或毫秒）", tsInput,
-            "本地时区：${localTz.id}"))))
-        val (tsErrorFrame, tsError) = errorBlock(p)
-        val tsResults = resultsContainer()
-        fillRows(p, tsResults, emptyList(), "尚未转换")
-
-        fun convertTimestamp() {
-            guard(p, tsError) {
-                val raw = tsInput.text.toString().trim()
-                if (raw.isEmpty()) {
-                    throw IllegalArgumentException("请输入时间戳")
-                }
-                val millis = DevTools.parseTimestampMillis(raw)
-                fillRows(p, tsResults, timeRows(millis), "尚未转换")
-            }
-        }
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "转换") {
-                convertTimestamp()
-            },
-            secondaryButton(p, "填入当前时间",
-                R.drawable.ic_schedule) {
-                tsInput.setText(System.currentTimeMillis().toString())
-                tsInput.setSelection(tsInput.text.length)
-                convertTimestamp()
-            },
-        ))
-        body.addView(tsErrorFrame)
-        body.addView(spacer(12))
-        body.addView(card(p, tsResults))
-
-        // Date time -> timestamp
-        val dtInput = textInput(p, "例如 2027-01-02 15:52:21",
-            mono = true)
-        section(body, p, "日期转时间戳")
-        body.addView(card(p, pad(field(p, "日期时间（本地时区）", dtInput,
-            "按本地时区 ${localTz.id} 解析"))))
-        val (dtErrorFrame, dtError) = errorBlock(p)
-        val dtResults = resultsContainer()
-        fillRows(p, dtResults, emptyList(), "尚未转换")
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "转换") {
-                guard(p, dtError) {
-                    val raw = dtInput.text.toString().trim()
-                    if (raw.isEmpty()) {
-                        throw IllegalArgumentException("请输入日期时间")
-                    }
-                    val millis =
-                        DevTools.parseDateTimeToMillis(raw, localTz)
-                    fillRows(p, dtResults, timeRows(millis), "尚未转换")
-                }
-            },
-            secondaryButton(p, "填入当前时间",
-                R.drawable.ic_schedule) {
-                dtInput.setText(DevTools.formatTimestamp(
-                    System.currentTimeMillis(), localTz))
-                dtInput.setSelection(dtInput.text.length)
-            },
-        ))
-        body.addView(dtErrorFrame)
-        body.addView(spacer(12))
-        body.addView(card(p, dtResults))
-    }
-
-    // ------------------------------------------------------------------
-    // JSON 格式化
-    // ------------------------------------------------------------------
-
-    private fun buildJson(body: LinearLayout, p: CfTheme.Palette) {
-        var indent = 2
-        val input = textInput(p, "粘贴 JSON 文本",
-            singleLine = false, minLines = 5, mono = true)
-
-        section(body, p, "输入与缩进")
-        body.addView(card(p, pad(
-            CfWidgets.segmented(activity, p, listOf(
-                Triple(2, R.drawable.ic_code, "2 空格"),
-                Triple(4, R.drawable.ic_code, "4 空格"),
-            ), selected = indent) { indent = it },
-            spacer(14),
-            field(p, "JSON", input),
-        )))
-
-        val (errorFrame, error) = errorBlock(p)
-        val (outCard, out) = outputCard(p, "输出")
-
-        fun runJson(action: (String) -> String, validateOnly: Boolean) {
-            val text = input.text.toString()
-            if (text.isBlank()) {
-                showErr(p, error,
-                    IllegalArgumentException("请输入 JSON"))
-                return
-            }
-            runAsync(p, error, compute = { action(text) }) { result ->
-                if (validateOnly) {
-                    error.setTextColor(p.onSuccessContainer)
-                    CfWidgets.showError(error, "JSON 有效")
-                } else {
-                    out.text = result
-                }
-            }
-        }
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "格式化") {
-                val useIndent = indent
-                runJson({ DevTools.jsonFormat(it, useIndent) },
-                    validateOnly = false)
-            },
-            secondaryButton(p, "压缩") {
-                runJson({ DevTools.jsonMinify(it) }, validateOnly = false)
-            },
-            secondaryButton(p, "校验") {
-                val useIndent = indent
-                runJson({ DevTools.jsonFormat(it, useIndent) },
-                    validateOnly = true)
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "输出")
-        body.addView(outCard)
-        body.addView(gutterFrame(
-            CfWidgets.textButton(activity, p, "输出回填到输入") {
-                if (out.text.isNotEmpty()) {
-                    input.setText(out.text.toString())
-                    input.setSelection(input.text.length)
-                } else {
-                    CfSnack.show(activity, palette, "暂无输出可回填")
-                }
-            }).apply {
-            setPadding(CfTheme.dp(activity, CfTheme.GUTTER),
-                CfTheme.dp(activity, 4),
-                CfTheme.dp(activity, CfTheme.GUTTER), 0)
-        })
-    }
-
-    // ------------------------------------------------------------------
-    // 正则测试
-    // ------------------------------------------------------------------
-
-    private fun buildRegex(body: LinearLayout, p: CfTheme.Palette) {
-        var ignoreCase = false
-        var multiline = false
-        var dotAll = false
-
-        val patternInput = textInput(p, "例如 (\\d{4})-(\\d{2})-(\\d{2})",
-            mono = true)
-        val textInputView = textInput(p, "输入要测试的文本",
-            singleLine = false, minLines = 4, mono = true)
-
-        section(body, p, "表达式与文本")
-        body.addView(card(p,
-            pad(
-                field(p, "正则表达式", patternInput),
-                spacer(14),
-                field(p, "测试文本", textInputView),
-                bottom = 8),
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_search, 7, "忽略大小写 i",
-                "IGNORE_CASE", ignoreCase) { ignoreCase = it },
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_code, 6, "多行模式 m",
-                "^ 与 $ 匹配每行首尾", multiline) { multiline = it },
-            CfTheme.divider(activity, p),
-            switchRow(p, R.drawable.ic_bolt, 3, "dotAll s",
-                ". 同时匹配换行符", dotAll) { dotAll = it },
-        ))
-
-        val (errorFrame, error) = errorBlock(p)
-        val countText = CfTheme.text(activity, "共 0 处匹配", 13f,
-            semibold = true, color = p.onSurfaceVariant).apply {
-            tag = TAG_SENSITIVE
-        }
-        val results = resultsContainer()
-        fillRows(p, results, emptyList(), "尚未测试")
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "测试",
-                iconRes = R.drawable.ic_search) {
-                val pattern = patternInput.text.toString()
-                val text = textInputView.text.toString()
-                if (pattern.isEmpty()) {
-                    showErr(p, error,
-                        IllegalArgumentException("请输入正则表达式"))
-                    return@primaryButton
-                }
-                val i = ignoreCase
-                val m = multiline
-                val s = dotAll
-                runAsync(p, error, compute = {
-                    DevTools.regexTest(pattern, text, i, m, s)
-                }) { matches ->
-                    countText.text = if (matches.size >
-                        MAX_RENDERED_MATCHES) {
-                        "共 ${matches.size} 处匹配" +
-                            "（仅显示前 $MAX_RENDERED_MATCHES 处）"
-                    } else {
-                        "共 ${matches.size} 处匹配"
-                    }
-                    fillRows(p, results,
-                        matches.take(MAX_RENDERED_MATCHES).map { match ->
-                            LinearLayout(activity).apply {
-                                orientation = LinearLayout.VERTICAL
-                                setPadding(CfTheme.dp(activity, 16),
-                                    CfTheme.dp(activity, 10),
-                                    CfTheme.dp(activity, 8),
-                                    CfTheme.dp(activity, 10))
-                                addView(LinearLayout(activity).apply {
-                                    orientation = LinearLayout.HORIZONTAL
-                                    gravity = Gravity.CENTER_VERTICAL
-                                    addView(mono(p, match.value),
-                                        LinearLayout.LayoutParams(0,
-                                            ViewGroup.LayoutParams
-                                                .WRAP_CONTENT, 1f))
-                                    addView(copyButton(p, "匹配文本") {
-                                        match.value
-                                    })
-                                })
-                                val groupsText = if (match.groups
-                                        .isEmpty()) {
-                                    "无捕获组"
-                                } else {
-                                    match.groups.mapIndexed { index, g ->
-                                        "组${index + 1}：" +
-                                            (g ?: "∅（未参与）")
-                                    }.joinToString(" · ")
-                                }
-                                addView(mono(p,
-                                    "区间 [${match.start}, ${match.end})" +
-                                        " · $groupsText", 12f).apply {
-                                    setTextColor(p.onSurfaceVariant)
-                                })
-                            }
-                        }, "无匹配")
-                }
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "匹配结果")
-        body.addView(gutterFrame(countText).apply {
-            setPadding(CfTheme.dp(activity, CfTheme.GUTTER), 0,
-                CfTheme.dp(activity, CfTheme.GUTTER),
-                CfTheme.dp(activity, 8))
-        })
-        body.addView(card(p, results))
-    }
-
-    // ------------------------------------------------------------------
-    // 颜色转换
-    // ------------------------------------------------------------------
-
-    private fun buildColor(body: LinearLayout, p: CfTheme.Palette) {
-        val input = textInput(p, "#4B67B4 / rgb(75,103,180) / hsl(...)",
-            initial = "#4B67B4", mono = true)
-
-        section(body, p, "颜色输入")
-        body.addView(card(p, pad(field(p, "颜色值", input,
-            "支持 HEX、RGB、HSL、HSV 等常见写法"))))
-
-        val (errorFrame, error) = errorBlock(p)
-
-        val swatch = View(activity).apply {
-            background = CfTheme.rounded(p.surfaceContainer,
-                CfTheme.RADIUS_MD, activity, p.hairline)
-            layoutParams = LinearLayout.LayoutParams(
-                CfTheme.dp(activity, 72), CfTheme.dp(activity, 72))
-        }
-        val swatchHex = mono(p, "—", 16f)
-        val swatchRgb = CfTheme.text(activity, "尚未转换", 13f,
-            color = p.onSurfaceVariant).apply { tag = TAG_SENSITIVE }
-        val values = resultsContainer()
-        fillRows(p, values, emptyList(), "尚未转换")
-        val contrast = resultsContainer()
-        fillRows(p, contrast, emptyList(), "尚未转换")
-
-        fun contrastRow(label: String, ratio: Any?): LinearLayout {
-            val value = (ratio as? Number)?.toDouble() ?: 0.0
-            val aaPass = value >= 4.5
-            return LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(CfTheme.dp(activity, 16),
-                    CfTheme.dp(activity, 12),
-                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 12))
-                addView(LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(CfTheme.text(activity, label, 14f,
-                        color = p.onSurface))
-                    addView(mono(p, "${fmt(ratio, 2)} : 1", 12f).apply {
-                        setTextColor(p.onSurfaceVariant)
-                    })
-                }, LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(CfTheme.chip(activity, p,
-                    if (aaPass) "AA 通过" else "AA 未通过",
-                    if (aaPass) p.successContainer
-                    else p.warningContainer,
-                    if (aaPass) p.onSuccessContainer
-                    else p.onWarningContainer,
-                    iconRes = if (aaPass) R.drawable.ic_check
-                    else R.drawable.ic_warning))
-            }
-        }
-
-        fun convert() {
-            guard(p, error) {
-                val raw = input.text.toString().trim()
-                if (raw.isEmpty()) {
-                    throw IllegalArgumentException("请输入颜色值")
-                }
-                val result = DevTools.parseColor(raw)
-                swatch.background = CfTheme.rounded(
-                    Color.argb(result.a, result.r, result.g, result.b),
-                    CfTheme.RADIUS_MD, activity, p.hairline)
-                swatchHex.text = result.hex
-                swatchRgb.text = result.rgbText +
-                    if (result.a < 255) " · Alpha ${result.a}" else ""
-                val rows = mutableListOf(
-                    kvRow(p, "HEX", result.hex),
-                    kvRow(p, "RGB", result.rgbText),
-                    kvRow(p, "HSL", result.hslText),
-                    kvRow(p, "HSV", result.hsvText),
-                )
-                if (result.a < 255) {
-                    rows.add(kvRow(p, "Alpha", result.a.toString()))
-                }
-                fillRows(p, values, rows, "尚未转换")
-                fillRows(p, contrast, listOf(
-                    contrastRow("与黑色文字对比度",
-                        result.contrastBlack),
-                    contrastRow("与白色文字对比度",
-                        result.contrastWhite),
-                ), "尚未转换")
-            }
-        }
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "转换",
-                iconRes = R.drawable.ic_brightness) { convert() },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "预览")
-        body.addView(card(p, pad(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(swatch)
-            addView(spacerW(16))
-            addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(swatchHex)
-                addView(swatchRgb)
-            })
-        })))
-
-        section(body, p, "各格式（逐行可复制）")
-        body.addView(card(p, values))
-
-        section(body, p, "对比度（AA 正文需 ≥ 4.5 : 1）")
-        body.addView(card(p, contrast))
-
-        // Show the prefilled example immediately so the swatch and
-        // contrast chips are meaningful on first open.
-        convert()
-    }
-
-    // ------------------------------------------------------------------
-    // CIDR 子网
-    // ------------------------------------------------------------------
-
-    private fun buildCidr(body: LinearLayout, p: CfTheme.Palette) {
-        val input = textInput(p, "例如 192.168.1.0/24 或 2001:db8::/32",
-            mono = true)
-
-        section(body, p, "网段输入")
-        body.addView(card(p, pad(field(p, "CIDR", input,
-            "IPv4 或 IPv6 地址加前缀长度"))))
-
-        val (errorFrame, error) = errorBlock(p)
-        val results = resultsContainer()
-        fillRows(p, results, emptyList(), "尚未计算")
-
-        body.addView(buttonRow(
-            CfWidgets.primaryButton(activity, p, "计算",
-                iconRes = R.drawable.ic_globe) {
-                guard(p, error) {
-                    val raw = input.text.toString().trim()
-                    if (raw.isEmpty()) {
-                        throw IllegalArgumentException("请输入 CIDR 网段")
-                    }
-                    val result = DevTools.cidr(raw)
-                    val versionText = when (result.version.toString()) {
-                        "4" -> "IPv4"
-                        "6" -> "IPv6"
-                        else -> result.version.toString()
-                    }
-                    val prefixText = result.prefix.toString().let {
-                        if (it.startsWith("/")) it else "/$it"
-                    }
-                    fillRows(p, results, listOf(
-                        kvRow(p, "协议版本", versionText),
-                        kvRow(p, "网络地址 network", result.network),
-                        kvRow(p, "末地址 lastAddress",
-                            result.lastAddress),
-                        kvRow(p, "首个主机 firstHost", result.firstHost),
-                        kvRow(p, "末个主机 lastHost", result.lastHost),
-                        kvRow(p, "前缀长度 prefix", prefixText),
-                        kvRow(p, "地址总数 totalAddresses",
-                            result.totalAddresses.toString()),
-                        kvRow(p, "可用主机 usableHosts",
-                            result.usableHosts.toString()),
-                        kvRow(p, "子网掩码 netmask",
-                            result.netmask ?: "—（IPv6 无子网掩码）"),
-                    ), "尚未计算")
-                }
-            },
-        ))
-        body.addView(errorFrame)
-
-        section(body, p, "计算结果（逐行可复制）")
         body.addView(card(p, results))
     }
 }

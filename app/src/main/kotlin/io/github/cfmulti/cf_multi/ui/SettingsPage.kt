@@ -45,6 +45,9 @@ class SettingsPage(
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
+
+    /** 安全说明默认收起，点开才展开全文（不占首屏高度）。 */
+    private var securityExpanded: Boolean = false
     private val palette: CfTheme.Palette get() = paletteProvider()
 
     init {
@@ -174,6 +177,34 @@ class SettingsPage(
             },
         )))
 
+        // 界面模板：独立成节，不再与主题混在同一张卡里。
+        if (onOpenTemplate != null) {
+            body.addView(CfTheme.sectionTitle(activity, p, "模板",
+                subtitle = "只改变资源页外观，不影响账号与登录状态"))
+            body.addView(group(listOf(
+                CfWidgets.row(activity, p,
+                    R.drawable.ic_dashboard, tint = 3,
+                    title = "界面模板",
+                    subtitle = runCatching { templateSummaryProvider() }
+                        .getOrDefault("内置模板 · 可拉取 HTML+CSS 主题")) {
+                    onOpenTemplate.invoke()
+                },
+            )))
+        }
+
+        // MCP 多账号中继：独立成节，与界面模板互不混排。
+        if (onOpenMcp != null) {
+            body.addView(CfTheme.sectionTitle(activity, p, "MCP 中继",
+                subtitle = "主号经端到端加密中继请求本机操作，默认关闭"))
+            body.addView(group(listOf(
+                CfWidgets.row(activity, p, R.drawable.ic_lock, tint = 1,
+                    title = "MCP 多账号中继",
+                    subtitle = "端到端加密 · 默认关闭 · 写操作指纹确认") {
+                    onOpenMcp.invoke()
+                },
+            )))
+        }
+
         // 存储
         body.addView(CfTheme.sectionTitle(activity, p, "存储"))
         body.addView(group(listOf(
@@ -188,29 +219,95 @@ class SettingsPage(
             },
         )))
 
-        // 安全说明
+        // 安全说明：默认收起为一行，点开查看全部条目（原文保留）。
         body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
+        body.addView(group(listOf(securityBlock(p))))
+
+        // 关于
+        body.addView(CfTheme.sectionTitle(activity, p, "关于"))
         body.addView(group(listOf(
-            LinearLayout(activity).apply {
+            CfWidgets.row(activity, p, R.drawable.ic_cloud, tint = 0,
+                title = "CF Multi",
+                subtitle = "Cloudflare 多账号隔离控制台",
+                trailing = CfTheme.text(activity, "版本 $version", 13f,
+                    color = p.onSurfaceVariant)),
+            CfWidgets.row(activity, p, R.drawable.ic_info, tint = 3,
+                title = "说明",
+                subtitle = "非 Cloudflare 官方应用，与 Cloudflare, Inc. 无关联") {
+                showAbout()
+            },
+        )))
+    }
+
+    /**
+     * Collapsed-by-default 安全说明: one tappable header row; the full
+     * notes render only after a tap, so they cost no first-screen
+     * height yet stay one tap away, verbatim.
+     */
+    private fun securityBlock(p: CfTheme.Palette): View {
+        val notes = listOf(
+            R.drawable.ic_lock to
+                "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
+            R.drawable.ic_cleaning to
+                "各账号仅共用 JS/CSS/图片/字体等静态资源缓存，" +
+                "取源不带任何账号的 Cookie，缓存里不含登录数据。",
+            R.drawable.ic_key to
+                "API Token 只在内存中验证后即清除、不落盘；Cookie 只存在" +
+                "各账号隔离空间里，两者都不会随元数据导出。",
+            R.drawable.ic_visibility_off to
+                "列表里的邮箱提示仅用于识别账号，本应用不保存 " +
+                "Cloudflare 密码。",
+            R.drawable.ic_warning to
+                "导入的 Cookie 等同于登录凭据，请勿从不可信来源粘贴，" +
+                "也不要分享给他人。",
+        )
+        val block = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        block.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12))
+            minimumHeight = CfTheme.dp(activity, 64)
+            isClickable = true
+            isFocusable = true
+            tag = TAG_SECURITY_TOGGLE
+            contentDescription =
+                if (securityExpanded) "收起安全说明" else "展开安全说明"
+            setOnClickListener {
+                securityExpanded = !securityExpanded
+                refresh()
+            }
+            addView(CfWidgets.iconDisc(activity, p,
+                R.drawable.ic_lock, tint = 6))
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, CfTheme.ICON_TEXT_GAP), 1))
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(CfTheme.text(activity, "账号隔离与凭据说明", 15f,
+                    color = p.onSurface))
+                addView(CfTheme.text(activity,
+                    if (securityExpanded) {
+                        "点按收起"
+                    } else {
+                        "共 ${notes.size} 条 · 点开查看"
+                    }, 13f, color = p.onSurfaceVariant).apply {
+                    setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(CfWidgets.icon(activity, R.drawable.ic_expand_more,
+                p.onSurfaceVariant, 20).apply {
+                rotation = if (securityExpanded) 180f else 0f
+            })
+        })
+        if (securityExpanded) {
+            block.addView(CfTheme.divider(activity, p))
+            block.addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
                     CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
-                val notes = listOf(
-                    R.drawable.ic_lock to
-                        "每个账号的 Cookie 与网页存储互相隔离，切换账号不会串号。",
-                    R.drawable.ic_cleaning to
-                        "各账号仅共用 JS/CSS/图片/字体等静态资源缓存，" +
-                        "取源不带任何账号的 Cookie，缓存里不含登录数据。",
-                    R.drawable.ic_key to
-                        "API Token 只在内存中验证后即清除、不落盘；Cookie 只存在" +
-                        "各账号隔离空间里，两者都不会随元数据导出。",
-                    R.drawable.ic_visibility_off to
-                        "列表里的邮箱提示仅用于识别账号，本应用不保存 " +
-                        "Cloudflare 密码。",
-                    R.drawable.ic_warning to
-                        "导入的 Cookie 等同于登录凭据，请勿从不可信来源粘贴，" +
-                        "也不要分享给他人。",
-                )
                 notes.forEachIndexed { index, (iconRes, text) ->
                     if (index > 0) {
                         addView(View(activity), LinearLayout.LayoutParams(
@@ -228,44 +325,9 @@ class SettingsPage(
                                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     })
                 }
-            },
-        )))
-
-        if (onOpenMcp != null) {
-            body.addView(CfTheme.sectionTitle(activity, p, "MCP 中继"))
-            body.addView(group(listOf(
-                CfWidgets.row(activity, p, R.drawable.ic_lock, tint = 1,
-                    title = "MCP 多账号中继",
-                    subtitle = "端到端加密 · 默认关闭 · 写操作指纹确认") {
-                    onOpenMcp.invoke()
-                },
-            )))
+            })
         }
-
-        if (onOpenTemplate != null) {
-            body.addView(group(listOf(
-                CfWidgets.row(activity, p, R.drawable.ic_bar_chart, tint = 2,
-                    title = "界面模板",
-                    subtitle = runCatching { templateSummaryProvider() }.getOrDefault("内置模板 · 可拉取 HTML+CSS 主题")) {
-                    onOpenTemplate.invoke()
-                },
-            )))
-        }
-
-        // 关于
-        body.addView(CfTheme.sectionTitle(activity, p, "关于"))
-        body.addView(group(listOf(
-            CfWidgets.row(activity, p, R.drawable.ic_cloud, tint = 0,
-                title = "CF Multi",
-                subtitle = "Cloudflare 多账号隔离控制台",
-                trailing = CfTheme.text(activity, "版本 $version", 13f,
-                    color = p.onSurfaceVariant)),
-            CfWidgets.row(activity, p, R.drawable.ic_info, tint = 3,
-                title = "说明",
-                subtitle = "非 Cloudflare 官方应用，与 Cloudflare, Inc. 无关联") {
-                showAbout()
-            },
-        )))
+        return block
     }
 
     /**
@@ -439,5 +501,6 @@ class SettingsPage(
 
     companion object {
         const val TAG_POOL_CAP_VALUE = "pool-cap-value"
+        const val TAG_SECURITY_TOGGLE = "settings-security-toggle"
     }
 }

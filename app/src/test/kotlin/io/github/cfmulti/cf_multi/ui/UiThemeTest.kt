@@ -1,14 +1,26 @@
 package io.github.cfmulti.cf_multi.ui
 
+import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.view.View
+import android.webkit.WebView
+import android.widget.TextView
+import io.github.cfmulti.cf_multi.MainActivity
 import io.github.cfmulti.cf_multi.R
+import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.web.DashboardAccountStore
+import io.github.cfmulti.cf_multi.web.DashboardPage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 
 /** Tokens exact from lib/theme.dart + widget tap paths. Not run locally
@@ -165,5 +177,224 @@ class UiThemeTest {
         assertNotNull(UiTestSupport.findText(section, "关于"))
         val header = CfTheme.pageHeader(activity, p, "账号")
         assertNotNull(UiTestSupport.findText(header, "账号"))
+    }
+
+    // ---- theme-switch exit regression ----------------------------------
+    // Bug: light<->dark and follow-system<->specific exited the app;
+    // re-entering showed the new theme (the setting was persisted
+    // before the callback). Root cause: applyTheme unconditionally
+    // rebuilt the shell and buildShell re-added the retained
+    // vaultPage while it was still a child of the old pageHost
+    // (IllegalStateException: child already has a parent), and it
+    // destroyed the resident dashboard pool / dropped import+tools.
+
+    @Test
+    fun themeDecisionResolvesModesAndNoOpsSamePalette() {
+        // 0 follow system, 1 light, 2 dark, other = follow system.
+        assertFalse(CfTheme.resolveDark(0, systemNight = false))
+        assertTrue(CfTheme.resolveDark(0, systemNight = true))
+        assertFalse(CfTheme.resolveDark(1, systemNight = true))
+        assertTrue(CfTheme.resolveDark(2, systemNight = false))
+        assertTrue(CfTheme.resolveDark(99, systemNight = true))
+        assertFalse(CfTheme.resolveDark(-1, systemNight = false))
+        // Same effective palette: never rebuild (follow<->specific).
+        assertEquals(CfTheme.ThemeAction.NO_OP,
+            CfTheme.themeAction(appliedDark = false, newDark = false))
+        assertEquals(CfTheme.ThemeAction.NO_OP,
+            CfTheme.themeAction(appliedDark = true, newDark = true))
+        // Real flip, and first build, rebuild the shell.
+        assertEquals(CfTheme.ThemeAction.REBUILD_SHELL,
+            CfTheme.themeAction(appliedDark = false, newDark = true))
+        assertEquals(CfTheme.ThemeAction.REBUILD_SHELL,
+            CfTheme.themeAction(appliedDark = true, newDark = false))
+        assertEquals(CfTheme.ThemeAction.REBUILD_SHELL,
+            CfTheme.themeAction(appliedDark = null, newDark = false))
+    }
+
+    @Test
+    fun themeSwitchAfterVaultImportDashboardKeepsPagesAndStays() {
+        val accounts = FakeAccountGateway()
+        accounts.seed("主账号")
+        val settings = FakeSettingsGateway()
+        var dashboardCreates = 0
+        var importCreates = 0
+        var vaultCreates = 0
+        MainActivity.dependenciesOverride = { activity ->
+            MainActivity.Dependencies(
+                accountGateway = accounts,
+                settingsGateway = settings,
+                multiProfileSupported = { true },
+                deleteProfile = {},
+                clearCache = {},
+                dashboardFactory = { accountId ->
+                    dashboardCreates++
+                    TextView(activity).apply {
+                        text = "控制台 $accountId"
+                        tag = "fake-dashboard"
+                    }
+                },
+                importFactory = {
+                    importCreates++
+                    TextView(activity).apply {
+                        text = "导入页"; tag = "fake-import"
+                    }
+                },
+                vaultFactory = {
+                    vaultCreates++
+                    TextView(activity).apply {
+                        text = "密码库页"; tag = "fake-vault"
+                    }
+                },
+                version = "0.7.14",
+            )
+        }
+        try {
+            val activity = Robolectric
+                .buildActivity(MainActivity::class.java).setup().get()
+            fun decor(): View = activity.window.decorView
+            fun barFill(): Int {
+                val bar = UiTestSupport.findByTag(decor(),
+                    MainActivity.TAG_BOTTOM_BAR)!!
+                return (bar.background as GradientDrawable)
+                    .color!!.defaultColor
+            }
+            UiTestSupport.layout(decor())
+            // Visit every retained page first: vault (the crash
+            // trigger), import, and the dashboard.
+            UiTestSupport.findByTag(decor(), "nav-vault")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            val vault = UiTestSupport.findByTag(decor(), "fake-vault")
+            assertNotNull(vault)
+            UiTestSupport.findByTag(decor(), "nav-import")
+                ?.performClick()
+            UiTestSupport.findByTag(decor(), "nav-accounts")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertTrue(UiTestSupport.clickText(decor(), "主账号"))
+            UiTestSupport.layout(decor())
+            val dashboard =
+                UiTestSupport.findByTag(decor(), "fake-dashboard")
+            assertNotNull(dashboard)
+            @Suppress("DEPRECATION")
+            activity.onBackPressed()
+            UiTestSupport.findByTag(decor(), "nav-settings")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertEquals(CfTheme.palette(false).navFill, barFill())
+
+            // follow-system(light) -> light: no effective flip.
+            UiTestSupport.findByTag(decor(), "segment-1")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertFalse(activity.isFinishing)
+            assertEquals(1, settings.settings().themeModeIndex)
+            assertEquals(CfTheme.palette(false).navFill, barFill())
+
+            // light -> dark -> follow-system(light): real flips,
+            // instant, same retained pages, no re-creation.
+            UiTestSupport.findByTag(decor(), "segment-2")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertFalse(activity.isFinishing)
+            assertEquals(2, settings.settings().themeModeIndex)
+            assertEquals(CfTheme.palette(true).navFill, barFill())
+            assertNotNull(UiTestSupport.findText(decor(), "控制台地址"))
+            assertSame(vault,
+                UiTestSupport.findByTag(decor(), "fake-vault"))
+            assertSame(dashboard,
+                UiTestSupport.findByTag(decor(), "fake-dashboard"))
+            assertEquals(1, vaultCreates)
+            assertEquals(1, importCreates)
+            assertEquals(1, dashboardCreates)
+
+            UiTestSupport.findByTag(decor(), "segment-0")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertFalse(activity.isFinishing)
+            assertEquals(0, settings.settings().themeModeIndex)
+            assertEquals(CfTheme.palette(false).navFill, barFill())
+            assertSame(vault,
+                UiTestSupport.findByTag(decor(), "fake-vault"))
+            assertEquals(1, dashboardCreates)
+            // Retained pages are still reachable after the flips.
+            UiTestSupport.findByTag(decor(), "nav-vault")
+                ?.performClick()
+            UiTestSupport.layout(decor())
+            assertEquals(View.VISIBLE,
+                UiTestSupport.findByTag(decor(), "fake-vault")
+                    ?.visibility)
+        } finally {
+            MainActivity.dependenciesOverride = null
+        }
+    }
+
+    private class ThemeFakeWebView(context: Context) : WebView(context) {
+        val loads = mutableListOf<String>()
+        var destroyed = false
+        override fun loadUrl(url: String) { loads.add(url) }
+        override fun destroy() {
+            destroyed = true
+            super.destroy()
+        }
+    }
+
+    @Test
+    fun dashboardApplyPaletteKeepsResidentWebViewAlive() {
+        val activity = UiTestSupport.activity()
+        val account = Account(id = "a", label = "主账号",
+            createdAtMillis = 1, updatedAtMillis = 1)
+        val store = object : DashboardAccountStore {
+            override fun accounts(): List<Account> = listOf(account)
+            override fun byId(id: String): Account? = account
+            override fun activeAccountId(): String? = "a"
+            override fun setActive(id: String?) {}
+            override fun setLoginState(id: String,
+                                       state: LoginState) {}
+        }
+        val created = mutableListOf<ThemeFakeWebView>()
+        val page = DashboardPage(
+            activity = activity,
+            accountStore = store,
+            onBack = {},
+            onSwitchAccount = {},
+            dark = false,
+            webViewFactory = { _, initialUrl, _ ->
+                ThemeFakeWebView(activity).also {
+                    it.loadUrl(initialUrl)
+                    created.add(it)
+                }
+            },
+            webViewDestroyer = { it?.destroy() },
+        )
+        activity.setContentView(page)
+        UiTestSupport.layout(page)
+        assertEquals(1, created.size)
+        val webView = created.single()
+        assertEquals(1, webView.loads.size)
+        assertFalse(page.paletteDark)
+
+        // Light -> dark -> light: chrome recolours, pool untouched.
+        page.applyPalette(CfTheme.palette(true))
+        assertTrue(page.paletteDark)
+        assertEquals(1, created.size)
+        assertFalse(webView.destroyed)
+        assertEquals(1, webView.loads.size)
+        assertEquals(setOf("a"), page.residentAccountIds())
+        assertEquals(CfTheme.palette(true).surface,
+            (page.background as ColorDrawable).color)
+        assertEquals(CfTheme.palette(true).onSurface,
+            UiTestSupport.findText(page, "主账号")?.currentTextColor)
+        assertEquals(View.VISIBLE, webView.visibility)
+
+        page.applyPalette(CfTheme.palette(false))
+        assertFalse(page.paletteDark)
+        assertEquals(1, created.size)
+        assertFalse(webView.destroyed)
+        assertEquals(1, webView.loads.size)
+        assertEquals(CfTheme.palette(false).surface,
+            (page.background as ColorDrawable).color)
+        page.destroy()
+        assertTrue(webView.destroyed)
     }
 }

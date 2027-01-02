@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -99,7 +100,9 @@ interface DashboardAccountStore {
  *
  * Lifecycle: [detach] on leaving (pool kept), [onHostResume] on return,
  * [onTrimMemory] forwarded from the Activity, [destroy] only when the
- * page is permanently removed (Activity destroy / theme rebuild).
+ * page is permanently removed (Activity destroy). A theme switch
+ * calls [applyPalette]: the native chrome is recoloured in place and
+ * the resident pool is kept alive, never torn down.
  * Before deleting an account or clearing its data elsewhere, call
  * [removeAccount]; after an external session change (Cookie import)
  * call [markDirty].
@@ -144,7 +147,9 @@ class DashboardPage(
     private val onOpenFingerprint: (Account) -> Unit = {},
 ) : LinearLayout(activity) {
 
-    private val palette: CfTheme.Palette = CfTheme.palette(
+    // Var, not val: a theme switch recolours this page in place
+    // (applyPalette) instead of destroying it and its resident pool.
+    private var palette: CfTheme.Palette = CfTheme.palette(
         dark ?: ((activity.resources.configuration.uiMode and
             Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES),
     )
@@ -162,6 +167,10 @@ class DashboardPage(
     private var fallbackIdpShown: Boolean = false
     private var fallbackPendingHint: Boolean = false
 
+    private lateinit var headerBackButton: android.widget.ImageView
+    private lateinit var switchButton: android.widget.ImageView
+    private lateinit var moreButton: android.widget.ImageView
+    private lateinit var totpDismissButton: TextView
     private lateinit var avatarView: TextView
     private lateinit var nameView: TextView
     private lateinit var subtitleView: TextView
@@ -195,7 +204,9 @@ class DashboardPage(
     }
     private var unsupportedPanel: View? = null
 
-    private val sheet = CfSheet(activity, palette)
+    // Provider-backed: a sheet shown after a theme switch reads the
+    // current palette instead of the construction-time one.
+    private val sheet = CfSheet(activity) { palette }
 
     // Built before the view tree so the snapshot getters above are
     // safe during init; callbacks only fire once a page is obtained,
@@ -272,7 +283,9 @@ class DashboardPage(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(4))
         }
-        header.addView(iconButton(R.drawable.ic_chevron_left, "返回") { onBack() })
+        headerBackButton =
+            iconButton(R.drawable.ic_chevron_left, "返回") { onBack() }
+        header.addView(headerBackButton)
         avatarView = TextView(activity).apply {
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -300,8 +313,12 @@ class DashboardPage(
         titles.addView(nameView)
         titles.addView(subtitleView)
         header.addView(titles, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(iconButton(R.drawable.ic_swap_horiz, "切换账号") { showSwitcher() })
-        header.addView(iconButton(R.drawable.ic_more_vert, "更多操作") { showOverflow() })
+        switchButton =
+            iconButton(R.drawable.ic_swap_horiz, "切换账号") { showSwitcher() }
+        header.addView(switchButton)
+        moreButton =
+            iconButton(R.drawable.ic_more_vert, "更多操作") { showOverflow() }
+        header.addView(moreButton)
         addView(header)
 
         // Address row: back / forward / refresh / address field.
@@ -357,6 +374,8 @@ class DashboardPage(
         ).apply {
             max = 1000
             visibility = View.INVISIBLE
+            progressTintList = ColorStateList.valueOf(palette.primary)
+            indeterminateTintList = ColorStateList.valueOf(palette.primary)
         }
         addView(progressBar, LayoutParams(LayoutParams.MATCH_PARENT, dp(2)))
 
@@ -384,10 +403,11 @@ class DashboardPage(
             setPadding(dp(12), dp(6), dp(6), dp(6))
             addView(totpBarText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             addView(totpFillButton)
-            addView(textButton("关闭", "关闭验证码提示") {
+            totpDismissButton = textButton("关闭", "关闭验证码提示") {
                 totpDismissedKey = totpBarKey()
                 totpBar.visibility = View.GONE
-            }.apply { tag = TAG_TOTP_DISMISS })
+            }.apply { tag = TAG_TOTP_DISMISS }
+            addView(totpDismissButton)
         }
         addView(totpBar, LayoutParams(
             LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -807,6 +827,59 @@ class DashboardPage(
 
     /** Resident account ids (switcher dot / diagnostics). */
     fun residentAccountIds(): Set<String> = pool.residentIds()
+
+    /** Dark state of the palette the native chrome currently wears. */
+    internal val paletteDark: Boolean get() = palette.dark
+
+    /**
+     * Theme switch: recolour the native chrome in place and keep
+     * every resident WebView alive — no destroy, no reload, no
+     * re-create, page/SPA/scroll state untouched. The host has
+     * already moved this page from the old shell into the new one;
+     * [WebViewPool.onHostReattached] re-asserts the current page
+     * (and stays paused while the dashboard is hidden). A showing
+     * sheet captured the old palette in the old tree, so it is
+     * dismissed; the next show reads the new palette via the
+     * provider. Web content itself follows the system night mode
+     * (prefers-color-scheme), as before; only its backdrop colour
+     * follows the in-app palette so it cannot flash the old theme.
+     */
+    fun applyPalette(newPalette: CfTheme.Palette) {
+        val changed = newPalette !== palette
+        palette = newPalette
+        if (sheet.isShowing) sheet.dismiss()
+        if (changed && ::nameView.isInitialized) {
+            setBackgroundColor(palette.surface)
+            nameView.setTextColor(palette.onSurface)
+            subtitleView.setTextColor(palette.onSurfaceVariant)
+            headerBackButton.setColorFilter(palette.primary)
+            switchButton.setColorFilter(palette.primary)
+            moreButton.setColorFilter(palette.primary)
+            addressField.setTextColor(palette.onSurface)
+            addressField.setHintTextColor(palette.ghost)
+            addressField.background = CfTheme.rounded(
+                palette.inputFill, CfTheme.RADIUS_MD, activity,
+                strokeColor = palette.hairline)
+            progressBar.progressTintList =
+                ColorStateList.valueOf(palette.primary)
+            progressBar.indeterminateTintList =
+                ColorStateList.valueOf(palette.primary)
+            totpBar.background = CfTheme.rounded(
+                palette.primaryContainer, CfTheme.RADIUS_MD, activity)
+            totpBarText.setTextColor(palette.onPrimaryContainer)
+            totpFillButton.setTextColor(palette.primary)
+            totpDismissButton.setTextColor(palette.primary)
+            // The unsupported panel captured the old palette in its
+            // children; rebuild just that panel, never the pool.
+            if (unsupportedPanel != null) {
+                hideUnsupportedPanel()
+                showUnsupportedPanel()
+            }
+            refreshNavButtons()
+        }
+        pool.applyBackgroundColor(palette.surface)
+        pool.onHostReattached()
+    }
 
     /** Permanent removal: destroy every resident page. */
     fun destroy() {

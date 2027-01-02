@@ -116,7 +116,7 @@ class McpSettingsTest {
             "中继地址", "中继密钥", "端到端配对", "本机公钥", "本机指纹",
             "主号公钥", "主号指纹", "未配对", "高危操作清单", "添加规则",
             "审计日志", "保留时长", "30 天，过期自动清理", "导出审计日志",
-            "安全说明",
+            "安全说明", "中继与加密说明",
         )
         expected.forEach {
             assertNotNull(it, UiTestSupport.findText(page, it))
@@ -128,6 +128,18 @@ class McpSettingsTest {
         assertFalse(store.settings.enabled)
         // Loading defaults must not persist anything.
         assertNull(kv.read(McpSettingsStore.MCP_KEY))
+        // 安全说明默认收起，点开才展开全文。
+        assertNull(UiTestSupport.findTextContaining(
+            page, "请求与结果端到端加密"))
+        val toggle = UiTestSupport.findByTag(
+            page, McpSettingsPage.TAG_SECURITY_TOGGLE)
+        assertNotNull(toggle)
+        assertTrue(toggle!!.performClick())
+        UiTestSupport.layout(page)
+        assertNotNull(UiTestSupport.findTextContaining(
+            page, "请求与结果端到端加密"))
+        assertNotNull(UiTestSupport.findTextContaining(
+            page, "各账号 Token 只在本机使用"))
     }
 
     @Test

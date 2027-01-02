@@ -336,6 +336,36 @@ class WebViewPool(
     }
 
     /**
+     * The host view tree was rebuilt around the pool (theme switch:
+     * the native shell is re-paletted and the dashboard page is
+     * detached from the old shell and re-attached to the new one).
+     * Resident pages are NOT destroyed, reloaded or re-created; the
+     * current page is simply re-asserted visible/resumed after the
+     * move (a WebView that left the window may have paused its
+     * rendering). When the pool is [detach]ed (dashboard hidden
+     * behind another tab) this is a no-op: a hidden dashboard must
+     * stay paused, never resumed by a theme switch.
+     */
+    fun onHostReattached() {
+        if (detached) return
+        currentEntry()?.let {
+            it.webView.visibility = View.VISIBLE
+            it.webView.onResume()
+            onCurrentChanged(it)
+        }
+    }
+
+    /**
+     * Recolour the backdrop behind every resident page (theme
+     * switch) so a loading / letterboxed page does not flash the
+     * old theme's surface. Touches no page state: no load, no
+     * destroy, no visibility or pause change.
+     */
+    fun applyBackgroundColor(color: Int) {
+        entries.values.forEach { it.webView.setBackgroundColor(color) }
+    }
+
+    /**
      * Drop one account's resident page NOW (before account delete or
      * profile clear). No last-URL persist: the record is going away
      * or its session is being wiped. Returns true when a page was

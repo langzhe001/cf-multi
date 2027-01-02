@@ -75,6 +75,9 @@ class TemplateSettingsPage(
     private var signatureDraft = ""
     private var pasteDraft = ""
 
+    /** 安全说明默认收起，点开才展开全文（不占首屏高度）。 */
+    private var securityExpanded: Boolean = false
+
     private var statusLine: String? = null
     private var errorLine: String? = null
 
@@ -366,7 +369,7 @@ class TemplateSettingsPage(
         }
 
         body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
-        body.addView(group(listOf(noteBlock(p, SECURITY_NOTE))))
+        body.addView(group(listOf(securityBlock(p))))
     }
 
     private fun header(p: CfTheme.Palette): LinearLayout =
@@ -528,15 +531,6 @@ class TemplateSettingsPage(
                 alpha = if (busy) 0.5f else 1f
             },
         )
-        block.addView(spacer(8))
-        block.addView(
-            CfTheme.text(
-                activity,
-                "拉取不带 Cookie、Token 或账号信息；仅 https，" +
-                    "大小上限 256KB。地址只显示域名，不记录查询参数。",
-                12f, color = p.faint,
-            ),
-        )
         return block
     }
 
@@ -565,15 +559,6 @@ class TemplateSettingsPage(
                 isEnabled = !busy
                 alpha = if (busy) 0.5f else 1f
             },
-        )
-        block.addView(spacer(8))
-        block.addView(
-            CfTheme.text(
-                activity,
-                "粘贴内容同样经过净化与预览；上方 SHA-256 / 签名" +
-                    "填写时一并校验。",
-                12f, color = p.faint,
-            ),
         )
         return block
     }
@@ -754,6 +739,96 @@ class TemplateSettingsPage(
         }
     }
 
+
+    /**
+     * Collapsed-by-default 安全说明: one tappable header row; the
+     * isolation note plus the fetch/paste footnotes (moved here
+     * verbatim) render only after a tap.
+     */
+    private fun securityBlock(p: CfTheme.Palette): View {
+        val notes = listOf(
+            SECURITY_NOTE,
+            "拉取不带 Cookie、Token 或账号信息；仅 https，" +
+                "大小上限 256KB。地址只显示域名，不记录查询参数。",
+            "粘贴内容同样经过净化与预览；上方 SHA-256 / 签名" +
+                "填写时一并校验。",
+        )
+        val block = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        block.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+            )
+            minimumHeight = CfTheme.dp(activity, 64)
+            isClickable = true
+            isFocusable = true
+            tag = TAG_SECURITY_TOGGLE
+            contentDescription =
+                if (securityExpanded) "收起安全说明" else "展开安全说明"
+            setOnClickListener {
+                securityExpanded = !securityExpanded
+                refresh()
+            }
+            addView(
+                CfWidgets.iconDisc(
+                    activity, p, R.drawable.ic_lock, tint = 6,
+                ),
+            )
+            addView(
+                View(activity),
+                LinearLayout.LayoutParams(
+                    CfTheme.dp(activity, CfTheme.ICON_TEXT_GAP), 1,
+                ),
+            )
+            addView(
+                LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(
+                        CfTheme.text(
+                            activity, "模板隔离说明", 15f,
+                            color = p.onSurface,
+                        ),
+                    )
+                    addView(
+                        CfTheme.text(
+                            activity,
+                            if (securityExpanded) {
+                                "点按收起"
+                            } else {
+                                "共 ${notes.size} 条 · 点开查看"
+                            },
+                            13f, color = p.onSurfaceVariant,
+                        ).apply {
+                            setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+                        },
+                    )
+                },
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ),
+            )
+            addView(
+                CfWidgets.icon(
+                    activity, R.drawable.ic_expand_more,
+                    p.onSurfaceVariant, 20,
+                ).apply {
+                    rotation = if (securityExpanded) 180f else 0f
+                },
+            )
+        })
+        if (securityExpanded) {
+            block.addView(CfTheme.divider(activity, p))
+            notes.forEach { note ->
+                block.addView(noteBlock(p, note))
+            }
+        }
+        return block
+    }
+
     private fun noteBlock(p: CfTheme.Palette, text: String): TextView =
         CfTheme.text(activity, text, 13f, color = p.onSurfaceVariant)
             .apply {
@@ -769,6 +844,7 @@ class TemplateSettingsPage(
 
     companion object {
         const val TAG_PREVIEW_WEBVIEW = "template-preview-webview"
+        const val TAG_SECURITY_TOGGLE = "template-security-toggle"
         private const val PREVIEW_HEIGHT_DP = 240
         private val PIN_PATTERN = Regex("^[0-9a-fA-F]{64}$")
 

@@ -15,6 +15,7 @@ import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.CfSettings
 import io.github.cfmulti.cf_multi.core.CredentialKind
@@ -279,13 +280,10 @@ class MainActivity : Activity() {
 
     private fun isDark(): Boolean {
         val mode = deps?.settingsGateway?.settings()?.themeModeIndex ?: 0
-        return when (mode) {
-            1 -> false
-            2 -> true
-            else -> (resources.configuration.uiMode and
-                Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-        }
+        val systemNight = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return CfTheme.resolveDark(mode, systemNight)
     }
 
     private fun palette(): CfTheme.Palette = CfTheme.palette(isDark())
@@ -304,8 +302,9 @@ class MainActivity : Activity() {
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (deps == null) return
-        if (appliedDark != null && appliedDark != isDark()) applyTheme()
+        // applyTheme itself no-ops when the effective palette did
+        // not flip (e.g. system toggle while pinned light/dark).
+        applyTheme()
     }
 
     private fun buildShell() {
@@ -363,11 +362,20 @@ class MainActivity : Activity() {
         )
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
-        vaultPage?.let { pageHost?.addView(it, matchParent()) }
-        toolsPage?.let { pageHost?.addView(it, matchParent()) }
-        overlayPage?.let { pageHost?.addView(it, matchParent()) }
-        importPage?.let { pageHost?.addView(it, matchParent()) }
-        dashboardPage?.let { pageHost?.addView(it, matchParent()) }
+        // Retained pages (vault/tools/overlay/import/dashboard)
+        // survive a shell rebuild with their state — and the
+        // dashboard's resident WebView pool — intact. They are
+        // still children of the OLD pageHost at this point, so each
+        // must be detached before re-adding: addView on a view that
+        // already has a parent throws IllegalStateException, which
+        // is exactly how a theme switch used to kill the app once
+        // the vault tab had been visited (vaultPage was the one
+        // retained page the old applyTheme did not drop first).
+        vaultPage?.let { addRetained(it) }
+        toolsPage?.let { addRetained(it) }
+        overlayPage?.let { addRetained(it) }
+        importPage?.let { addRetained(it) }
+        dashboardPage?.let { addRetained(it) }
 
         bottomBar = buildBottomBar(p)
         backdrop.addView(bottomBar)
@@ -406,6 +414,24 @@ class MainActivity : Activity() {
     private fun matchParent() = FrameLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT)
+
+    /** Move a retained page from the old shell into the new pageHost. */
+    private fun addRetained(view: View) {
+        (view.parent as? ViewGroup)?.removeView(view)
+        pageHost?.addView(view, matchParent())
+    }
+
+    /** First ScrollView under [view] (page scroll state), if any. */
+    private fun firstScrollView(view: View?): ScrollView? {
+        if (view == null) return null
+        if (view is ScrollView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                firstScrollView(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
 
     /** Floating capsule bottom bar: 账号 / 导入 / 设置. */
     private fun buildBottomBar(p: CfTheme.Palette): LinearLayout {
@@ -509,30 +535,57 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Theme changed in settings: re-palette the whole shell. Import /
-     *  dashboard pages capture their palette at construction, so they
-     *  are dropped and rebuilt on next show (dashboard is never visible
-     *  while settings is). */
+    /**
+     * Theme changed (settings segmented control, or a system
+     * night-mode toggle in follow-system mode): re-palette the
+     * shell instantly, in place, without exiting.
+     *
+     * - No effective flip (follow-system <-> the mode it already
+     *   resolves to, system toggle while pinned): no-op. The old
+     *   unconditional rebuild tore everything down even then.
+     * - Flip: only the native shell (backdrop, bottom bar, system
+     *   bars, account/settings pages) is rebuilt. Retained pages
+     *   keep their state: import/tools/vault are re-attached as-is
+     *   (their paletteProvider is live, and show() refreshes the
+     *   visible one / each on next entry, so nothing stays stale),
+     *   and the dashboard's resident WebView pool is NOT torn
+     *   down — DashboardPage.applyPalette recolours its native
+     *   chrome around the untouched pool.
+     * - Dialogs/snack captured the old palette in separate
+     *   windows and overlay pages capture it at construction, so
+     *   those still close instead of surviving in the old theme.
+     * - Account search text and account/settings scroll positions
+     *   are carried across the shell rebuild.
+     */
     private fun applyTheme() {
-        // Dialogs/snack captured the old palette in separate
-        // windows; sheets are in-tree and die with the old shell.
+        if (deps == null || root == null) return
+        if (CfTheme.themeAction(appliedDark, isDark()) ==
+            CfTheme.ThemeAction.NO_OP) return
         CfDialogs.dismissAll()
         CfSnack.clear(this)
-        // Overlay pages capture their palette at construction and
-        // would be re-added as-is by buildShell; close instead so
-        // nothing survives in the old theme.
         closeOverlay()
-        (importPage as? ImportPage)?.clearSecrets()
-        importPage?.let { pageHost?.removeView(it) }
-        importPage = null
-        toolsPage?.clearSecrets()
-        toolsPage?.let { pageHost?.removeView(it) }
-        toolsPage = null
-        destroyDashboard()
         val savedQuery = accountPage?.searchQuery ?: ""
+        val savedAccountScroll =
+            firstScrollView(accountPage)?.scrollY ?: 0
+        val savedSettingsScroll =
+            firstScrollView(settingsPage)?.scrollY ?: 0
         buildShell()
         accountPage?.searchQuery = savedQuery
+        // ImportPage paints its own surface once at construction;
+        // its children re-palette on refresh, the backdrop would not.
+        importPage?.setBackgroundColor(palette().surface)
+        (dashboardPage as? DashboardPage)?.applyPalette(palette())
         show(currentPage)
+        if (savedAccountScroll > 0) {
+            firstScrollView(accountPage)?.let { scroll ->
+                scroll.post { scroll.scrollTo(0, savedAccountScroll) }
+            }
+        }
+        if (savedSettingsScroll > 0) {
+            firstScrollView(settingsPage)?.let { scroll ->
+                scroll.post { scroll.scrollTo(0, savedSettingsScroll) }
+            }
+        }
     }
 
     // ---- navigation ----------------------------------------------------
@@ -558,8 +611,8 @@ class MainActivity : Activity() {
         }
         if (currentPage == Page.DASHBOARD && page != Page.DASHBOARD) {
             // Leaving the dashboard keeps resident pages pooled;
-            // only destroyDashboard() (theme rebuild / Activity
-            // destroy) tears them down.
+            // only destroyDashboard() (Activity destroy) tears
+            // them down. A theme switch keeps the pool alive.
             (dashboardPage as? DashboardPage)?.detach()
             dashboardOpen = false
         }
@@ -674,7 +727,8 @@ class MainActivity : Activity() {
         show(Page.ACCOUNTS)
     }
 
-    /** Permanent teardown (theme rebuild / Activity destroy) only. */
+    /** Permanent teardown (Activity destroy) only — never on a
+     *  theme switch, which recolours around the resident pool. */
     private fun destroyDashboard() {
         (dashboardPage as? DashboardPage)?.destroy()
         dashboardPage?.let { pageHost?.removeView(it) }

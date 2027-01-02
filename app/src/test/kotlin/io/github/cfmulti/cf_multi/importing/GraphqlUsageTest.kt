@@ -40,6 +40,23 @@ class GraphqlUsageTest {
     private fun happyHandler(req: GraphqlRequestSpec): ResourcesHttpResponse {
         val body = req.body
         return when {
+            // Hourly trend first: it shares the workers dataset name.
+            // now = 2027-01-01T12:00Z, buckets 2026-12-31T13:00 ..
+            // 2027-01-01T12:00 UTC. 11:15+11:45 sum into 11:00;
+            // unparseable and out-of-bucket rows must be ignored.
+            body.contains("CfUsageWorkersHourly") -> data(
+                "workersInvocationsAdaptive",
+                """[{"sum":{"requests":10},"dimensions":{"datetime":""" +
+                    """"2027-01-01T11:15:00Z","scriptName":"api"}},""" +
+                    """{"sum":{"requests":5},"dimensions":{"datetime":""" +
+                    """"2027-01-01T11:45:00Z","scriptName":"web"}},""" +
+                    """{"sum":{"requests":3},"dimensions":{"datetime":""" +
+                    """"2027-01-01T12:00:00Z","scriptName":"api"}},""" +
+                    """{"sum":{"requests":999},"dimensions":{"datetime":""" +
+                    """"not-a-time","scriptName":"api"}},""" +
+                    """{"sum":{"requests":777},"dimensions":{"datetime":""" +
+                    """"2026-12-31T12:30:00Z","scriptName":"api"}}]""",
+            )
             body.contains("workersInvocationsAdaptive") -> data(
                 "workersInvocationsAdaptive",
                 """[{"sum":{"requests":100,"errors":2,"subrequests":30},""" +
@@ -97,28 +114,29 @@ class GraphqlUsageTest {
         sleeps: MutableList<Long> = mutableListOf(),
     ) = GraphqlUsageApi(http, sleeper = ResourcesSleeper { sleeps += it })
 
-    private fun section(usage: AccountUsage, label: String, period: String) =
-        usage.sections.single { it.label == label && it.periodLabel == period }
+    private fun section(
+        usage: AccountUsage,
+        key: String,
+        window: UsageWindow?,
+    ) = usage.sections.single { it.key == key && it.window == window }
 
     @Test
     fun aggregatesAllVerifiedSections() {
         val http = FakePost { happyHandler(it) }
         val usage = api(http).fetchUsage(token, accountId, nowMillis = now)
 
-        val workers = section(usage, "Workers 请求量", "近24小时")
+        val workers = section(usage, "workers", UsageWindow.TODAY)
         assertNull(workers.error)
         assertEquals(150L, workers.lines.single { it.label == "请求" }.value)
         assertEquals(3L, workers.lines.single { it.label == "错误" }.value)
         assertEquals(40L, workers.lines.single { it.label == "子请求" }.value)
         assertEquals("workersInvocationsAdaptive", workers.source)
 
-        val kvOps = usage.sections.single {
-            it.label == "KV 操作" && it.periodLabel.contains("近30天")
-        }
+        val kvOps = section(usage, "kv_ops", UsageWindow.D30)
         assertEquals(100L, kvOps.lines.single { it.label == "总操作数" }.value)
         assertEquals(70L, kvOps.lines.single { it.label == "read" }.value)
 
-        val kvStorage = usage.sections.single { it.label == "KV 存储（最新）" }
+        val kvStorage = section(usage, "kv_storage", null)
         // Latest per namespace: ns1 5/500 + ns2 7/700, not all days.
         assertEquals(12L, kvStorage.lines.single { it.label == "键数量" }.value)
         assertEquals(
@@ -126,9 +144,7 @@ class GraphqlUsageTest {
             kvStorage.lines.single { it.label.contains("byteCount") }.value,
         )
 
-        val d1 = usage.sections.single {
-            it.label == "D1 行读/行写" && it.periodLabel.contains("近30天")
-        }
+        val d1 = section(usage, "d1_rows", UsageWindow.D30)
         assertEquals(
             1000L, d1.lines.single { it.label.contains("rowsRead") }.value,
         )
@@ -136,10 +152,10 @@ class GraphqlUsageTest {
             40L, d1.lines.single { it.label.contains("rowsWritten") }.value,
         )
 
-        val r2Ops = section(usage, "R2 操作", "近30天")
+        val r2Ops = section(usage, "r2_ops", UsageWindow.D30)
         assertEquals(15L, r2Ops.lines.single { it.label == "总操作数" }.value)
 
-        val r2Storage = usage.sections.single { it.label == "R2 存储（最新）" }
+        val r2Storage = section(usage, "r2_storage", null)
         assertEquals(11L, r2Storage.lines.single { it.label == "对象数" }.value)
         assertEquals(
             1100L,
@@ -147,17 +163,29 @@ class GraphqlUsageTest {
         )
 
         // Unverified surfaces: explicit no-interface, value null.
-        val pages = usage.sections.single { it.label == "Pages Functions 请求量" }
+        val pages = section(usage, "pages", null)
         assertNull(pages.error)
         assertNull(pages.lines.single().value)
         assertTrue(pages.lines.single().note!!.contains("无接口"))
-        val d1Storage = usage.sections.single { it.label == "D1 存储" }
+        val d1Storage = section(usage, "d1_storage", null)
         assertNull(d1Storage.lines.single().value)
         assertTrue(d1Storage.lines.single().note!!.contains("无接口"))
 
-        // 6 queried datasets, ops x2 periods + storage x1 = 10 POSTs;
-        // no request is ever made for Pages / D1 storage.
-        assertEquals(10, http.requests.size)
+        // Hourly trend: 24 UTC buckets ending current hour start
+        // (12:00), 11:00 bucket sums both scripts, junk ignored.
+        assertNull(usage.hourlyError)
+        assertFalse(usage.hourlyTruncated)
+        assertEquals(24, usage.hourlyWorkers.size)
+        assertEquals(now - 23 * 3_600_000L, usage.hourlyWorkers.first().hourStartMillis)
+        assertEquals(now, usage.hourlyWorkers.last().hourStartMillis)
+        assertEquals(15L, usage.hourlyWorkers[22].requests)
+        assertEquals(3L, usage.hourlyWorkers[23].requests)
+        assertEquals(18L, usage.hourlyWorkers.sumOf { it.requests })
+
+        // 4 ops datasets x3 windows + 2 storage + 1 hourly = 15
+        // POSTs, 16 sections; no request for Pages / D1 storage.
+        assertEquals(15, http.requests.size)
+        assertEquals(16, usage.sections.size)
         assertTrue(http.requests.none {
             it.body.contains("pagesFunctionsInvocationsAdaptiveGroups") ||
                 it.body.contains("d1StorageAdaptiveGroups")
@@ -189,36 +217,88 @@ class GraphqlUsageTest {
         assertTrue(usage.sections.any {
             it.error?.kind == ResourceSectionErrorKind.PARSE
         })
-        // No-interface entries still render without a request.
+        // No-interface entries still render without a request, and
+        // the hourly trend is blocked the same isolated way.
         assertTrue(usage.sections.any { it.label == "Pages Functions 请求量" })
+        assertTrue(usage.hourlyWorkers.isEmpty())
+        assertEquals(
+            ResourceSectionErrorKind.PARSE, usage.hourlyError?.kind,
+        )
     }
 
     @Test
     fun periodVariablesUseUtcRanges() {
         val http = FakePost { happyHandler(it) }
-        api(http).fetchUsage(token, accountId, nowMillis = now)
+        val usage = api(http).fetchUsage(token, accountId, nowMillis = now)
         val bodies = http.requests.map { it.body }
-        // Workers/R2 datetime: exact last-24h and last-30d instants.
-        assertTrue(bodies.any {
-            it.contains("workersInvocationsAdaptive") &&
-                it.contains("2026-12-31T12:00:00Z") &&
-                it.contains("2027-01-01T12:00:00Z")
-        })
-        assertTrue(bodies.any {
-            it.contains("workersInvocationsAdaptive") &&
-                it.contains("2026-12-02T12:00:00Z")
-        })
-        // KV/D1 date granularity: yesterday..today and 30 UTC dates.
-        assertTrue(bodies.any {
-            it.contains("kvOperationsAdaptiveGroups") &&
-                it.contains("\"start\":\"2026-12-31\"") &&
-                it.contains("\"end\":\"2027-01-01\"")
-        })
-        assertTrue(bodies.any {
-            it.contains("d1AnalyticsAdaptiveGroups") &&
+        // Workers/R2 datetime windows: TODAY = UTC day start..now,
+        // D7 = now-7d..now, D30 = now-30d..now.
+        for (dataset in listOf(
+            "workersInvocationsAdaptive", "r2OperationsAdaptiveGroups",
+        )) {
+            val mine = bodies.filter {
+                it.contains(dataset) && !it.contains("CfUsageWorkersHourly")
+            }
+            assertEquals(dataset, 3, mine.size)
+            assertTrue(mine.any {
+                it.contains("2027-01-01T00:00:00Z") &&
+                    it.contains("2027-01-01T12:00:00Z")
+            })
+            assertTrue(mine.any { it.contains("2026-12-25T12:00:00Z") })
+            assertTrue(mine.any { it.contains("2026-12-02T12:00:00Z") })
+        }
+        // KV/D1 date windows: today..today, today-6..today,
+        // today-29..today (UTC calendar dates).
+        for (dataset in listOf(
+            "kvOperationsAdaptiveGroups", "d1AnalyticsAdaptiveGroups",
+        )) {
+            val mine = bodies.filter { it.contains(dataset) }
+            assertEquals(dataset, 3, mine.size)
+            assertTrue(mine.any {
+                it.contains("\"start\":\"2027-01-01\"") &&
+                    it.contains("\"end\":\"2027-01-01\"")
+            })
+            assertTrue(mine.any {
+                it.contains("\"start\":\"2026-12-26\"")
+            })
+            assertTrue(mine.any {
                 it.contains("\"start\":\"2026-12-03\"")
-        })
+            })
+        }
+        // Hourly: separate last-24h query on the verified datetime
+        // dimension, never the unverified datetimeHour dimension.
+        val hourly = bodies.single { it.contains("CfUsageWorkersHourly") }
+        assertTrue(hourly.contains("2026-12-31T12:00:00Z"))
+        assertTrue(hourly.contains("2027-01-01T12:00:00Z"))
+        assertTrue(hourly.contains("dimensions { datetime scriptName }"))
+        assertTrue(bodies.none { it.contains("datetimeHour") })
         assertTrue(bodies.all { it.contains("\"accountTag\":\"$accountId\"") })
+
+        // Keys/windows/labels: ops keys carry all three windows with
+        // honest labels; storage/no-interface window stays null.
+        for (key in listOf("workers", "kv_ops", "d1_rows", "r2_ops")) {
+            val mine = usage.sections.filter { it.key == key }
+            assertEquals(key, 3, mine.size)
+            assertEquals(
+                UsageWindow.entries.toSet(), mine.map { it.window }.toSet(),
+            )
+            assertTrue(section(usage, key, UsageWindow.TODAY)
+                .periodLabel.startsWith("今日"))
+            assertTrue(section(usage, key, UsageWindow.D7)
+                .periodLabel.startsWith("近7天"))
+            assertTrue(section(usage, key, UsageWindow.D30)
+                .periodLabel.startsWith("近30天"))
+            assertTrue(mine.all { it.periodLabel.contains("UTC") })
+        }
+        for (key in listOf("kv_storage", "d1_storage", "r2_storage", "pages")) {
+            assertNull(key, section(usage, key, null).window)
+        }
+        assertEquals("今日", UsageWindow.TODAY.label)
+        assertEquals("近7天", UsageWindow.D7.label)
+        assertEquals("近30天", UsageWindow.D30.label)
+        // Limits are verified reference now, never "未核实".
+        assertTrue(AccountUsage.PERMISSION_NOTE.contains("已核实参考值"))
+        assertFalse(AccountUsage.PERMISSION_NOTE.contains("未核实"))
     }
 
     @Test
@@ -237,17 +317,18 @@ class GraphqlUsageTest {
             }
         }
         val usage = api(http).fetchUsage(token, accountId, nowMillis = now)
-        val kv = usage.sections.filter { it.label == "KV 操作" }
-        assertEquals(2, kv.size)
+        val kv = usage.sections.filter { it.key == "kv_ops" }
+        assertEquals(3, kv.size)
         assertTrue(kv.all {
             it.error?.kind == ResourceSectionErrorKind.PERMISSION
         })
         assertTrue(kv.all { it.error!!.message.contains("Account Analytics") })
-        val r2 = usage.sections.filter { it.label == "R2 操作" }
+        val r2 = usage.sections.filter { it.key == "r2_ops" }
         assertTrue(r2.all { it.error?.kind == ResourceSectionErrorKind.PERMISSION })
         // Other sections unaffected.
-        assertNull(section(usage, "Workers 请求量", "近24小时").error)
-        assertNull(usage.sections.single { it.label == "R2 存储（最新）" }.error)
+        assertNull(section(usage, "workers", UsageWindow.TODAY).error)
+        assertNull(section(usage, "r2_storage", null).error)
+        assertNull(usage.hourlyError)
         assertTrue(usage.sections.none {
             it.error?.message?.contains(token) == true
         })
@@ -271,7 +352,7 @@ class GraphqlUsageTest {
         }
         val usage = api(http, sleeps).fetchUsage(token, accountId, nowMillis = now)
         assertEquals(listOf(3000L), sleeps)
-        assertNull(section(usage, "Workers 请求量", "近24小时").error)
+        assertNull(section(usage, "workers", UsageWindow.TODAY).error)
     }
 
     @Test
@@ -285,15 +366,21 @@ class GraphqlUsageTest {
             }
         }
         val usage = api(http, sleeps).fetchUsage(token, accountId, nowMillis = now)
-        val d1 = usage.sections.filter { it.label == "D1 行读/行写" }
+        val d1 = usage.sections.filter { it.key == "d1_rows" }
+        assertEquals(3, d1.size)
         assertTrue(d1.all {
             it.error?.kind == ResourceSectionErrorKind.RATE_LIMITED
         })
-        // Bounded retries per section, exponential backoff.
+        // Bounded retries per section (3 windows), exponential backoff.
         assertEquals(
-            listOf(1000L, 2000L, 4000L, 1000L, 2000L, 4000L), sleeps,
+            listOf(
+                1000L, 2000L, 4000L,
+                1000L, 2000L, 4000L,
+                1000L, 2000L, 4000L,
+            ),
+            sleeps,
         )
-        assertNull(section(usage, "Workers 请求量", "近30天").error)
+        assertNull(section(usage, "workers", UsageWindow.D30).error)
     }
 
     @Test
@@ -306,6 +393,10 @@ class GraphqlUsageTest {
         assertTrue(redirect.sections.filter { it.error != null }.all {
             it.error?.kind == ResourceSectionErrorKind.REDIRECT
         })
+        assertEquals(
+            ResourceSectionErrorKind.REDIRECT, redirect.hourlyError?.kind,
+        )
+        assertTrue(redirect.hourlyWorkers.isEmpty())
 
         val badJson = api(FakePost {
             ResourcesHttpResponse(200, "not json")
@@ -326,12 +417,97 @@ class GraphqlUsageTest {
                 200, """{"data":{"viewer":{"accounts":[]}},"errors":null}""",
             )
         }).fetchUsage(token, accountId, nowMillis = now)
-        assertNull(section(empty, "Workers 请求量", "近24小时").error)
+        assertNull(section(empty, "workers", UsageWindow.TODAY).error)
         assertEquals(
             0L,
-            section(empty, "Workers 请求量", "近24小时")
+            section(empty, "workers", UsageWindow.TODAY)
                 .lines.single { it.label == "请求" }.value,
         )
+        // No hourly rows = explicitly absent, not zero buckets.
+        assertNull(empty.hourlyError)
+        assertTrue(empty.hourlyWorkers.isEmpty())
+    }
+
+    @Test
+    fun hourlyAbsentAndErrorAreIsolatedFromSections() {
+        // Hourly returns no rows: empty list, no error, sections fine.
+        val absent = api(FakePost { req ->
+            if (req.body.contains("CfUsageWorkersHourly")) {
+                data("workersInvocationsAdaptive", "[]")
+            } else {
+                happyHandler(req)
+            }
+        }).fetchUsage(token, accountId, nowMillis = now)
+        assertTrue(absent.hourlyWorkers.isEmpty())
+        assertNull(absent.hourlyError)
+        assertNull(section(absent, "workers", UsageWindow.TODAY).error)
+
+        // Hourly fails with permission: hourlyError only.
+        val failed = api(FakePost { req ->
+            if (req.body.contains("CfUsageWorkersHourly")) {
+                ResourcesHttpResponse(
+                    403, """{"errors":[{"message":"not authorized"}]}""",
+                )
+            } else {
+                happyHandler(req)
+            }
+        }).fetchUsage(token, accountId, nowMillis = now)
+        assertTrue(failed.hourlyWorkers.isEmpty())
+        assertEquals(
+            ResourceSectionErrorKind.PERMISSION, failed.hourlyError?.kind,
+        )
+        assertTrue(failed.sections.all {
+            it.error == null || it.key == "d1_storage" || it.key == "pages"
+        })
+        assertFalse(failed.hourlyError!!.message.contains(token))
+    }
+
+    @Test
+    fun hourlyBucketingZeroDayAndTruncation() {
+        // Present-but-zero rows still yield 24 zero buckets.
+        val zeroRows = listOf(
+            mapOf(
+                "sum" to mapOf("requests" to 0L),
+                "dimensions" to mapOf(
+                    "datetime" to "2027-01-01T11:05:00Z",
+                    "scriptName" to "api",
+                ),
+            ),
+        )
+        val zero = bucketHourlyWorkers(zeroRows, now)
+        assertEquals(24, zero.size)
+        assertTrue(zero.all { it.requests == 0L })
+        // Only unparseable rows = absent.
+        assertTrue(bucketHourlyWorkers(
+            listOf(mapOf(
+                "sum" to mapOf("requests" to 5L),
+                "dimensions" to mapOf("datetime" to "garbage"),
+            )),
+            now,
+        ).isEmpty())
+        assertTrue(bucketHourlyWorkers(emptyList(), now).isEmpty())
+
+        // Row limit hit on the hourly query flags truncated.
+        val manyRows = buildString {
+            append("[")
+            repeat(10_000) { i ->
+                if (i > 0) append(",")
+                append(
+                    """{"sum":{"requests":1},"dimensions":{"datetime":""" +
+                        """"2027-01-01T11:00:00Z","scriptName":"s$i"}}""",
+                )
+            }
+            append("]")
+        }
+        val truncated = api(FakePost { req ->
+            if (req.body.contains("CfUsageWorkersHourly")) {
+                data("workersInvocationsAdaptive", manyRows)
+            } else {
+                happyHandler(req)
+            }
+        }).fetchUsage(token, accountId, nowMillis = now)
+        assertTrue(truncated.hourlyTruncated)
+        assertEquals(10_000L, truncated.hourlyWorkers[22].requests)
     }
 
     @Test

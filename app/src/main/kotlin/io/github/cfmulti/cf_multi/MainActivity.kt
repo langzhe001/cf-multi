@@ -132,6 +132,12 @@ class MainActivity : Activity() {
             { _, _, _ -> },
         val onActivityResultHook: (Int, Int) -> Boolean = { _, _ -> false },
         val mcpFactory: (() -> View)? = null,
+        /** Live-read a core account by id (accountStore.byId in
+         *  production). The shell only holds the AccountUi projection,
+         *  so overlay entries resolve the fresh core record through
+         *  this before showing; null falls back to the passed item. */
+        val coreAccountById: (String) -> Account? = { null },
+        val templateManager: io.github.cfmulti.cf_multi.ui.template.TemplateManager? = null,
     )
 
     private var deps: Dependencies? = null
@@ -261,6 +267,13 @@ class MainActivity : Activity() {
             paletteProvider = { palette() },
             onOpenAccount = { account -> openDashboard(account.id) },
             onDeleteAccountData = { account -> d.deleteProfile(account.id) },
+            onOpenResources = { account ->
+                // Live-read the core record: the list item may predate
+                // a saved Cloudflare account id / token prefill. The
+                // passed item is only the fallback if it vanished.
+                showOverlay("resources",
+                    d.coreAccountById(account.id) ?: account.toCore())
+            },
         )
         settingsPage = SettingsPage(
             activity = this,
@@ -278,6 +291,7 @@ class MainActivity : Activity() {
                 closeOverlay(); overlayPage = v
                 pageHost?.addView(v, matchParent())
                 v.visibility = View.VISIBLE; refreshBottomBar() } },
+            onOpenTemplate = { showTemplateDialog() },
             onPoolCapChanged = { cap ->
                 val s = d.settingsGateway.settings()
                 d.settingsGateway.update(s.copy(webViewPoolCap = cap))
@@ -601,6 +615,99 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
+    }
+
+
+    private fun showTemplateDialog() {
+        val mgr = deps?.templateManager ?: return
+        val p = palette()
+        val state = mgr.state()
+        val urlInput = io.github.cfmulti.cf_multi.ui.CfWidgets.input(
+            this, p, "https://…/template.html")
+        val shaInput = io.github.cfmulti.cf_multi.ui.CfWidgets.input(
+            this, p, "SHA256 钉选（可选，64 位十六进制）")
+        val status = io.github.cfmulti.cf_multi.ui.CfTheme.text(
+            this, "当前：${state.enabledId}。模板纯 HTML+CSS，零 JS，" +
+                "净化后在隔离 WebView 预览，确认才启用。", 13f,
+            color = p.onSurfaceVariant)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(status); addView(urlInput); addView(shaInput)
+        }
+        io.github.cfmulti.cf_multi.ui.CfDialogs.show(
+            this, p, "界面模板", content, listOf(
+                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("回滚内置") { d ->
+                    mgr.rollbackToBuiltin(); d.dismiss()
+                    android.widget.Toast.makeText(this, "已回滚内置模板",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                },
+                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("取消") { it.dismiss() },
+                io.github.cfmulti.cf_multi.ui.CfDialogs.Action(
+                    "获取并预览", primary = true) { d ->
+                    val url = urlInput.text.toString().trim()
+                    val sha = shaInput.text.toString().trim()
+                        .ifEmpty { null }
+                    status.text = "获取中…"
+                    Thread {
+                        val r = io.github.cfmulti.cf_multi.ui.template
+                            .TemplateFetcher.fetch(url,
+                                io.github.cfmulti.cf_multi.ui.template
+                                    .HttpsTemplateTransport(), sha)
+                        runOnUiThread {
+                            when (r) {
+                                is io.github.cfmulti.cf_multi.ui.template
+                                    .TemplateFetchResult.Rejected ->
+                                    status.text = "已拒绝：${r.reason}"
+                                is io.github.cfmulti.cf_multi.ui.template
+                                    .TemplateFetchResult.Ok -> {
+                                    mgr.stage(r.candidate); d.dismiss()
+                                    showTemplatePreview(mgr)
+                                }
+                            }
+                        }
+                    }.start()
+                },
+            ))
+    }
+
+    private fun showTemplatePreview(
+        mgr: io.github.cfmulti.cf_multi.ui.template.TemplateManager) {
+        val p = palette()
+        val data = io.github.cfmulti.cf_multi.ui.template.TemplateData
+            .from(mapOf("note" to "示例账号", "email" to "a@example.com",
+                "workersUsed" to "42000", "workersLimit" to "100000"))
+            .first
+        val rendered = mgr.preview(data) ?: return
+        val wv = io.github.cfmulti.cf_multi.ui.template
+            .TemplateWebViewFactory.create(this)
+        wv.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            io.github.cfmulti.cf_multi.ui.CfTheme.dp(this, 320))
+        io.github.cfmulti.cf_multi.ui.template.TemplateWebViewFactory
+            .load(wv, rendered)
+        val rep = rendered.report
+        val info = io.github.cfmulti.cf_multi.ui.CfTheme.text(this,
+            "已剥离标签 ${rep.strippedTags.size} · 属性 " +
+                "${rep.strippedAttrs.size} · CSS ${rep.strippedCss.size} · " +
+                "未知占位符 ${rep.unknownPlaceholders.joinToString()}",
+            12f, color = p.onSurfaceVariant)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(info); addView(wv)
+        }
+        io.github.cfmulti.cf_multi.ui.CfDialogs.show(
+            this, p, "模板预览（未启用）", content, listOf(
+                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("放弃") { d ->
+                    mgr.discardStaged(); wv.destroy(); d.dismiss()
+                },
+                io.github.cfmulti.cf_multi.ui.CfDialogs.Action(
+                    "启用此模板", primary = true) { d ->
+                    val ok = mgr.enableStaged(); wv.destroy(); d.dismiss()
+                    android.widget.Toast.makeText(this,
+                        if (ok) "模板已启用" else "启用失败，已保持原模板",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                },
+            ))
     }
 
     private fun showOverlay(kind: String, account: Account) {
@@ -1043,7 +1150,10 @@ class MainActivity : Activity() {
                         fillTotp(vaultStore, vaultGate, account, webView, url)
                     },
                     onOpenResources = { account ->
-                        showOverlay("resources", account)
+                        // The pooled dashboard's account snapshot can
+                        // predate an edit/prefill; live-read by id.
+                        showOverlay("resources",
+                            accountStore.byId(account.id) ?: account)
                     },
                     onOpenFingerprint = { account ->
                         showOverlay("fingerprint", account)
@@ -1109,6 +1219,20 @@ class MainActivity : Activity() {
                         onCreateToken = { acct, url ->
                             closeOverlay()
                             openDashboard(acct.id, url)
+                        },
+                        // Slice B contract: live account list / by-id
+                        // read, and persist a Cloudflare account id
+                        // the page resolved (blank clears it), then
+                        // refresh the list behind the overlay.
+                        accountsProvider = { accountStore.accounts },
+                        accountProvider = { accountStore.byId(it) },
+                        onSaveCfAccountId = { id, cfId ->
+                            accountStore.byId(id)?.let { current ->
+                                accountStore.update(current.copy(
+                                    cloudflareAccountId =
+                                        cfId?.trim()?.ifEmpty { null }))
+                                accountPage?.refresh()
+                            }
                         },
                     )
                     "fingerprint" -> FingerprintPage(
@@ -1180,6 +1304,9 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 "0.2.0"
             },
+            coreAccountById = { id -> accountStore.byId(id) },
+            templateManager = io.github.cfmulti.cf_multi.ui.template.TemplateManager(
+                io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv)),
         )
     }
 
@@ -1285,6 +1412,24 @@ class MainActivity : Activity() {
             else toast("未解锁，已取消填充验证码（可在密码库用口令解锁）")
         }
     }
+
+    /** Fallback core record from the list projection, used only when
+     *  the live byId read misses (record deleted under the tap). The
+     *  projection carries no timestamps/tags/credential kind, so those
+     *  default; display + Cloudflare account id survive. */
+    private fun AccountUi.toCore(): Account = Account(
+        id = id,
+        label = name,
+        email = emailHint,
+        cloudflareAccountId = cfAccountId,
+        colorValue = colorValue,
+        loginState = loginState,
+        sortOrder = sortOrder,
+        createdAtMillis = 0L,
+        updatedAtMillis = 0L,
+        note = note, openMode = openMode,
+        customOpenUrl = customOpenUrl, lastUrl = lastUrl,
+    )
 
     private fun Account.toUi(): AccountUi = AccountUi(
         id = id,

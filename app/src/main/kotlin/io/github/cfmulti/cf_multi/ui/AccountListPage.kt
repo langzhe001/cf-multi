@@ -35,6 +35,9 @@ class AccountListPage(
     /** Wipe the isolated profile before the record is deleted; if it
      *  throws, the record stays (main.dart onDeleteAccountData). */
     private val onDeleteAccountData: ((AccountUi) -> Unit)? = null,
+    /** Open the 资源与额度 page for an account (card icon / menu row).
+     *  The host live-reads the core record by id before showing it. */
+    private val onOpenResources: (AccountUi) -> Unit = {},
 ) : FrameLayout(activity) {
 
     private var query: String = ""
@@ -371,6 +374,10 @@ class AccountListPage(
             card.addView(dragHandle(card, dragIndex, dragCount))
         } else {
             card.addView(CfWidgets.iconButton(activity, p,
+                R.drawable.ic_dashboard, "资源与额度") {
+                openResources(account)
+            })
+            card.addView(CfWidgets.iconButton(activity, p,
                 if (isActive) R.drawable.ic_check_circle
                 else R.drawable.ic_swap_horiz,
                 if (isActive) "已是当前账号" else "快速切换为当前账号",
@@ -525,6 +532,13 @@ class AccountListPage(
         onOpenAccount(current)
     }
 
+    /** Pass the freshest record we have: the card/sheet snapshot may
+     *  predate a background edit (e.g. a saved Cloudflare account id);
+     *  the host live-reads the core record by id on top of this. */
+    private fun openResources(account: AccountUi) {
+        onOpenResources(gateway.byId(account.id) ?: account)
+    }
+
     private fun fastSwitch(account: AccountUi) {
         try {
             gateway.setActive(account.id)
@@ -572,6 +586,9 @@ class AccountListPage(
                 })
             }
             item(R.drawable.ic_open_in_browser, "打开控制台") { open(account) }
+            item(R.drawable.ic_dashboard, "资源与额度") {
+                openResources(account)
+            }
             item(R.drawable.ic_swap_horiz, "快速切换为当前账号") {
                 fastSwitch(account)
             }

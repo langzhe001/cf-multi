@@ -980,7 +980,14 @@ class DashboardPage(
                     enabled = true,
                     onClick = {
                         sheet.dismiss()
-                        onOpenResources(account)
+                        // The pooled page's account snapshot can
+                        // predate an edit/prefill (e.g. a saved
+                        // Cloudflare account id); resolve fresh at
+                        // click time and keep the page in sync.
+                        val fresh = accountStore.byId(account.id)
+                            ?: account
+                        account = fresh
+                        onOpenResources(fresh)
                     },
                 ),
                 CfSheet.Row(

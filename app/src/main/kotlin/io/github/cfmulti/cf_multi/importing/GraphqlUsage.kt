@@ -16,10 +16,12 @@ import java.util.TimeZone
  * counterpart to the GET-only [ResourcesApi].
  *
  * Verification record: docs/graphql-usage.md (developers.cloudflare.com,
- * checked 2027-01-01). Only datasets/fields verified there are queried;
- * unverified surfaces (Pages Functions fields, D1 storage aggregator)
- * are explicit no-interface entries, never guessed queries, and no
- * free-tier limit comparison is shown (not verified this slice).
+ * checked 2027-01-01; windows/hourly trend added 2027-01-02). Only
+ * datasets/fields verified there are queried; unverified surfaces
+ * (Pages Functions fields, D1 storage aggregator) are explicit
+ * no-interface entries, never guessed queries. Free-tier limits are
+ * verified reference values (docs/quota-limits.md, core/QuotaLimits.kt)
+ * shown for comparison only — period mismatches stay labelled.
  *
  * Safety boundary:
  *  - POST only to the single pinned URI [GRAPHQL_URI]
@@ -124,6 +126,17 @@ object GraphqlHttpClient : GraphqlHttpPost {
 
 // ---- usage model -----------------------------------------------------
 
+/**
+ * Usage window for operation sections. Storage snapshots and
+ * no-interface entries carry `window = null` on [UsageSection]:
+ * they are latest-state, not a windowed total.
+ */
+enum class UsageWindow(val label: String) {
+    TODAY("今日"),
+    D7("近7天"),
+    D30("近30天"),
+}
+
 data class UsageLine(
     val label: String,
     /** Null = no verified value (no-interface / no data), never 0-filled. */
@@ -134,7 +147,7 @@ data class UsageLine(
 /** One dataset/period outcome: lines XOR/AND an isolated error. */
 data class UsageSection(
     val label: String,
-    /** Human period, e.g. 近24小时 / 近30天（UTC 日期 … 至 …）. */
+    /** Human period, e.g. 今日（UTC 日期 …）/ 近30天（UTC 日期 … 至 …）. */
     val periodLabel: String,
     /** Dataset name or doc source shown next to the numbers. */
     val source: String,
@@ -142,18 +155,49 @@ data class UsageSection(
     val error: ResourceSectionError? = null,
     /** True when the row limit was hit: totals may undercount. */
     val truncated: Boolean = false,
+    /**
+     * Stable machine key for UI grouping/meter lookup, one of
+     * workers / kv_ops / kv_storage / d1_rows / d1_storage /
+     * r2_ops / r2_storage / pages. Empty only for sections built
+     * outside [GraphqlUsageApi.fetchUsage] (compat default).
+     */
+    val key: String = "",
+    /** Window for operation totals; null for storage snapshots and
+     *  no-interface entries (latest-state, not windowed). */
+    val window: UsageWindow? = null,
+)
+
+/** One UTC hour bucket of the Workers trend. [hourStartMillis] is
+ *  the bucket's UTC hour start; [requests] sums every script. */
+data class HourlyPoint(
+    val hourStartMillis: Long,
+    val requests: Long,
 )
 
 data class AccountUsage(
     val cloudflareAccountId: String,
     val fetchedAtMillis: Long,
     val sections: List<UsageSection>,
+    /**
+     * Workers requests per UTC hour: exactly 24 buckets ending at
+     * the current hour start, oldest first. Empty means explicitly
+     * absent (no parseable in-range rows, or [hourlyError] set) —
+     * the UI must say so instead of drawing a flat zero line. A
+     * present-but-zero day returns 24 zero buckets, not empty.
+     */
+    val hourlyWorkers: List<HourlyPoint> = emptyList(),
+    /** Isolated hourly-trend failure; sections stay unaffected. */
+    val hourlyError: ResourceSectionError? = null,
+    /** True when the hourly row limit was hit: buckets may
+     *  undercount. */
+    val hourlyTruncated: Boolean = false,
 ) {
     companion object {
         /** Permission the token additionally needs for usage. */
         const val PERMISSION_NOTE: String =
             "用量查询需 Token 含 Account > Account Analytics > Read（只读）；" +
-                "未做免费版限额对照（限额数字本次未核实，不呈现）。"
+                "免费版限额为已核实参考值（见 docs/quota-limits.md），" +
+                "仅供对照，周期口径不同处已标注，不作账单依据。"
     }
 }
 
@@ -171,6 +215,22 @@ internal object GraphqlTemplates {
             " datetime_geq: \$start, datetime_leq: \$end }) {" +
             " sum { requests errors subrequests }" +
             " dimensions { scriptName } } } } }"
+
+    // Hourly Workers trend, last 24h: same verified dataset/filter/
+    // sum as WORKERS, grouped by dimensions{datetime scriptName}
+    // (datetime is a verified dimension in the official Workers
+    // metrics tutorial) and bucketed into UTC hours locally.
+    // dimensions{datetimeHour} was NOT verified in official docs,
+    // so it is never queried. Adaptive granularity may return rows
+    // coarser than one hour; each row lands whole in the bucket of
+    // its datetime start, so buckets are approximate — docs say so.
+    const val WORKERS_HOURLY: String =
+        "query CfUsageWorkersHourly(\$accountTag: string!, \$start: Time!, \$end: Time!) {" +
+            " viewer { accounts(filter: { accountTag: \$accountTag }) {" +
+            " workersInvocationsAdaptive(limit: 10000, filter: {" +
+            " datetime_geq: \$start, datetime_leq: \$end }) {" +
+            " sum { requests }" +
+            " dimensions { datetime scriptName } } } } }"
 
     // kvOperationsAdaptiveGroups account-wide example verbatim in
     // shape: date_geq/date_leq, sum{requests}, dimensions{actionType}.
@@ -246,10 +306,18 @@ class GraphqlUsageApi(
 ) {
 
     /**
-     * Fetch account usage: operations for the last 24h and last 30d
-     * (date-based datasets use UTC calendar dates, labelled as such),
-     * plus the latest storage snapshot inside 30d. Every section is
-     * isolated; Pages/D1-storage are explicit no-interface entries.
+     * Fetch account usage: operation totals for [UsageWindow.TODAY],
+     * [UsageWindow.D7] and [UsageWindow.D30], the latest storage
+     * snapshot inside 30d, and the last-24h hourly Workers trend.
+     *
+     * Window ranges (honest labels carry the exact bounds):
+     *  - datetime datasets (Workers/R2 ops): TODAY = UTC day start
+     *    .. now, D7 = now-7d .. now, D30 = now-30d .. now.
+     *  - date datasets (KV/D1): TODAY = today..today,
+     *    D7 = today-6..today, D30 = today-29..today (UTC calendar
+     *    dates, inside the verified 31-day retention).
+     * Every section (and the hourly trend) is isolated; Pages and
+     * D1 storage are explicit no-interface entries with window=null.
      * Blocking — call off the main thread.
      */
     fun fetchUsage(
@@ -259,44 +327,82 @@ class GraphqlUsageApi(
     ): AccountUsage {
         val shape = validateApiTokenShape(token)
         val accountOk = ACCOUNT_ID_PATTERN.matches(cloudflareAccountId)
-        fun blocked(label: String, period: String, source: String): UsageSection =
-            UsageSection(
-                label, period, source,
-                error = ResourceSectionError(
-                    ResourceSectionErrorKind.PARSE,
-                    when {
-                        !shape.valid ->
-                            "API Token 格式无效：${shape.reasons.joinToString("; ")}"
-                        else -> "Cloudflare account id 格式无效"
-                    },
-                ),
-            )
+        val blockedError = ResourceSectionError(
+            ResourceSectionErrorKind.PARSE,
+            when {
+                !shape.valid ->
+                    "API Token 格式无效：${shape.reasons.joinToString("; ")}"
+                else -> "Cloudflare account id 格式无效"
+            },
+        )
+        fun blocked(
+            label: String,
+            period: String,
+            source: String,
+            key: String,
+            window: UsageWindow?,
+        ): UsageSection = UsageSection(
+            label, period, source, error = blockedError,
+            key = key, window = window,
+        )
 
         val end = nowMillis
-        val start24 = end - DAY_MILLIS
-        val start30 = end - 30 * DAY_MILLIS
-        // Date datasets (KV/D1): UTC calendar dates. "Last 24h" is not
-        // expressible, so use yesterday..today and label it honestly;
-        // 30d = today-29..today (inside the verified 31-day retention).
+        val utcDayStart = end - Math.floorMod(end, DAY_MILLIS)
+        // datetime windows: (window, startMillis, periodLabel)
+        val dateTimeWindows = listOf(
+            Triple(
+                UsageWindow.TODAY, utcDayStart,
+                "今日（UTC ${utcDate(end)} 00:00 至 ${utcTime(end)}）",
+            ),
+            Triple(
+                UsageWindow.D7, end - 7 * DAY_MILLIS,
+                "近7天（UTC ${utcDateTimeLabel(end - 7 * DAY_MILLIS)}" +
+                    " 至 ${utcDateTimeLabel(end)}）",
+            ),
+            Triple(
+                UsageWindow.D30, end - 30 * DAY_MILLIS,
+                "近30天（UTC ${utcDateTimeLabel(end - 30 * DAY_MILLIS)}" +
+                    " 至 ${utcDateTimeLabel(end)}）",
+            ),
+        )
+        // date windows: (window, startDate, periodLabel); end = today
         val today = utcDate(end)
-        val yesterday = utcDate(end - DAY_MILLIS)
+        val dateWindows = listOf(
+            Triple(UsageWindow.TODAY, today, "今日（UTC 日期 $today）"),
+            Triple(
+                UsageWindow.D7, utcDate(end - 6 * DAY_MILLIS),
+                "近7天（UTC 日期 ${utcDate(end - 6 * DAY_MILLIS)}" +
+                    " 至 $today，含今日共7日）",
+            ),
+            Triple(
+                UsageWindow.D30, utcDate(end - 29 * DAY_MILLIS),
+                "近30天（UTC 日期 ${utcDate(end - 29 * DAY_MILLIS)}" +
+                    " 至 $today，含今日共30日）",
+            ),
+        )
         val date30Start = utcDate(end - 29 * DAY_MILLIS)
-        val date24Label = "UTC 日期 $yesterday 至 $today（日期粒度）"
-        val date30Label = "近30天（UTC 日期 $date30Start 至 $today）"
+        val storageDateLabel =
+            "近30天内最新（UTC 日期 $date30Start 至 $today）"
 
         fun section(
             label: String,
             period: String,
             source: String,
+            key: String,
+            window: UsageWindow?,
             query: String,
             variables: Map<String, String>,
             dataset: String,
             aggregate: (List<Map<*, *>>) -> List<UsageLine>,
         ): UsageSection {
-            if (!shape.valid || !accountOk) return blocked(label, period, source)
+            if (!shape.valid || !accountOk) {
+                return blocked(label, period, source, key, window)
+            }
             return when (val r = postGraphql(token, query, variables)) {
-                is GraphqlResult.Err ->
-                    UsageSection(label, period, source, error = r.error)
+                is GraphqlResult.Err -> UsageSection(
+                    label, period, source, error = r.error,
+                    key = key, window = window,
+                )
                 is GraphqlResult.Ok -> {
                     val rows = extractRows(r.root, dataset)
                     if (rows == null) {
@@ -306,12 +412,14 @@ class GraphqlUsageApi(
                                 ResourceSectionErrorKind.PARSE,
                                 "GraphQL 响应缺少 data.viewer.accounts[0].$dataset",
                             ),
+                            key = key, window = window,
                         )
                     } else {
                         UsageSection(
                             label, period, source,
                             lines = aggregate(rows),
                             truncated = rows.size >= ROW_LIMIT,
+                            key = key, window = window,
                         )
                     }
                 }
@@ -325,10 +433,11 @@ class GraphqlUsageApi(
         )
 
         val sections = mutableListOf<UsageSection>()
-        // Workers invocations (datetime range: exact 24h / 30d).
-        for ((period, start) in listOf("近24小时" to start24, "近30天" to start30)) {
+        // Workers invocations (datetime windows).
+        for ((window, start, period) in dateTimeWindows) {
             sections += section(
                 "Workers 请求量", period, "workersInvocationsAdaptive",
+                "workers", window,
                 GraphqlTemplates.WORKERS,
                 vars(utcDateTime(start), utcDateTime(end)),
                 "workersInvocationsAdaptive",
@@ -341,16 +450,18 @@ class GraphqlUsageApi(
             }
         }
         // KV operations by actionType (read/write/delete/list).
-        for ((period, startD) in listOf(date24Label to yesterday, date30Label to date30Start)) {
+        for ((window, startD, period) in dateWindows) {
             sections += section(
                 "KV 操作", period, "kvOperationsAdaptiveGroups",
+                "kv_ops", window,
                 GraphqlTemplates.KV_OPERATIONS, vars(startD, today),
                 "kvOperationsAdaptiveGroups",
             ) { rows -> actionTypeLines(rows) }
         }
-        // KV storage: latest day per namespace, summed.
+        // KV storage: latest day per namespace, summed. window=null.
         sections += section(
-            "KV 存储（最新）", date30Label, "kvStorageAdaptiveGroups",
+            "KV 存储（最新）", storageDateLabel, "kvStorageAdaptiveGroups",
+            "kv_storage", null,
             GraphqlTemplates.KV_STORAGE, vars(date30Start, today),
             "kvStorageAdaptiveGroups",
         ) { rows ->
@@ -361,9 +472,10 @@ class GraphqlUsageApi(
             )
         }
         // D1 rows read/written (+ query counts).
-        for ((period, startD) in listOf(date24Label to yesterday, date30Label to date30Start)) {
+        for ((window, startD, period) in dateWindows) {
             sections += section(
                 "D1 行读/行写", period, "d1AnalyticsAdaptiveGroups",
+                "d1_rows", window,
                 GraphqlTemplates.D1_ROWS, vars(startD, today),
                 "d1AnalyticsAdaptiveGroups",
             ) { rows ->
@@ -385,21 +497,24 @@ class GraphqlUsageApi(
                         "各库 file_size 见额度汇总本地聚合",
                 ),
             ),
+            key = "d1_storage", window = null,
         )
-        // R2 operations by actionType (datetime range).
-        for ((period, start) in listOf("近24小时" to start24, "近30天" to start30)) {
+        // R2 operations by actionType (datetime windows).
+        for ((window, start, period) in dateTimeWindows) {
             sections += section(
                 "R2 操作", period, "r2OperationsAdaptiveGroups",
+                "r2_ops", window,
                 GraphqlTemplates.R2_OPERATIONS,
                 vars(utcDateTime(start), utcDateTime(end)),
                 "r2OperationsAdaptiveGroups",
             ) { rows -> actionTypeLines(rows) }
         }
-        // R2 storage: latest snapshot per bucket, summed.
+        // R2 storage: latest snapshot per bucket, summed. window=null.
         sections += section(
             "R2 存储（最新）", "近30天内最新快照", "r2StorageAdaptiveGroups",
+            "r2_storage", null,
             GraphqlTemplates.R2_STORAGE,
-            vars(utcDateTime(start30), utcDateTime(end)),
+            vars(utcDateTime(end - 30 * DAY_MILLIS), utcDateTime(end)),
             "r2StorageAdaptiveGroups",
         ) { rows ->
             val latest = latestPerKey(rows, "bucketName", "datetime")
@@ -419,8 +534,45 @@ class GraphqlUsageApi(
                         "字段/过滤形状未核实，不猜查询、不编造数字",
                 ),
             ),
+            key = "pages", window = null,
         )
-        return AccountUsage(cloudflareAccountId, nowMillis, sections)
+
+        // Hourly Workers trend: one extra POST, fully isolated —
+        // its failure lands in hourlyError, never in a section.
+        var hourlyWorkers: List<HourlyPoint> = emptyList()
+        var hourlyError: ResourceSectionError? = null
+        var hourlyTruncated = false
+        if (!shape.valid || !accountOk) {
+            hourlyError = blockedError
+        } else {
+            when (
+                val r = postGraphql(
+                    token, GraphqlTemplates.WORKERS_HOURLY,
+                    vars(utcDateTime(end - DAY_MILLIS), utcDateTime(end)),
+                )
+            ) {
+                is GraphqlResult.Err -> hourlyError = r.error
+                is GraphqlResult.Ok -> {
+                    val rows = extractRows(r.root, "workersInvocationsAdaptive")
+                    if (rows == null) {
+                        hourlyError = ResourceSectionError(
+                            ResourceSectionErrorKind.PARSE,
+                            "GraphQL 响应缺少 data.viewer.accounts[0]." +
+                                "workersInvocationsAdaptive",
+                        )
+                    } else {
+                        hourlyTruncated = rows.size >= ROW_LIMIT
+                        hourlyWorkers = bucketHourlyWorkers(rows, end)
+                    }
+                }
+            }
+        }
+        return AccountUsage(
+            cloudflareAccountId, nowMillis, sections,
+            hourlyWorkers = hourlyWorkers,
+            hourlyError = hourlyError,
+            hourlyTruncated = hourlyTruncated,
+        )
     }
 
     // ---- internals ---------------------------------------------------
@@ -608,6 +760,70 @@ private fun latestPerKey(
     return best.values.map { it.second }
 }
 
+private const val HOUR_MILLIS = 60L * 60 * 1000
+
+/**
+ * Bucket hourly-trend rows into 24 UTC hour buckets ending at the
+ * current hour start (oldest first), summing requests across
+ * scripts. Rows whose dimensions.datetime does not parse, or whose
+ * hour falls outside the 24 buckets, are ignored. Returns an empty
+ * list when no parseable in-range row exists (explicitly absent);
+ * otherwise exactly 24 points, zero-filled where an hour had no
+ * rows. Adaptive granularity may aggregate coarser than an hour —
+ * such a row lands whole in its start hour, so buckets approximate.
+ */
+internal fun bucketHourlyWorkers(
+    rows: List<Map<*, *>>,
+    nowMillis: Long,
+): List<HourlyPoint> {
+    val currentHourStart = nowMillis - Math.floorMod(nowMillis, HOUR_MILLIS)
+    val firstBucket = currentHourStart - 23 * HOUR_MILLIS
+    val sums = LongArray(24)
+    var anyInRange = false
+    for (row in rows) {
+        val raw = (row["dimensions"] as? Map<*, *>)?.get("datetime")
+            ?.toString() ?: continue
+        val millis = parseUtcDateTimeMillis(raw) ?: continue
+        val bucketStart = millis - Math.floorMod(millis, HOUR_MILLIS)
+        val index = ((bucketStart - firstBucket) / HOUR_MILLIS).toInt()
+        if (index !in 0..23) continue
+        anyInRange = true
+        sums[index] += ((row["sum"] as? Map<*, *>)?.get("requests")
+            as? Number)?.toLong() ?: 0L
+    }
+    if (!anyInRange) return emptyList()
+    return List(24) { i ->
+        HourlyPoint(firstBucket + i * HOUR_MILLIS, sums[i])
+    }
+}
+
+/** Tolerant UTC datetime parse for dimensions.datetime values;
+ *  null when unparseable (caller ignores the row, never guesses). */
+internal fun parseUtcDateTimeMillis(raw: String): Long? {
+    val text = raw.trim()
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm'Z'",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+    )
+    for (pattern in patterns) {
+        try {
+            val format = SimpleDateFormat(pattern, Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+                isLenient = false
+            }
+            val parsed = format.parse(text) ?: continue
+            // Reject partial parses ("...Zjunk") outright.
+            if (format.format(parsed) == text) return parsed.time
+        } catch (_: Exception) {
+            // Try the next shape.
+        }
+    }
+    return null
+}
+
 // ---- UTC formatting (java.time needs API 26; minSdk is 23) ----------
 
 internal fun utcDateTime(millis: Long): String =
@@ -617,5 +833,17 @@ internal fun utcDateTime(millis: Long): String =
 
 internal fun utcDate(millis: Long): String =
     SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date(millis))
+
+/** "HH:mm" in UTC, for honest period labels. */
+internal fun utcTime(millis: Long): String =
+    SimpleDateFormat("HH:mm", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date(millis))
+
+/** "yyyy-MM-dd HH:mm" in UTC, for honest period labels. */
+internal fun utcDateTimeLabel(millis: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date(millis))

@@ -39,6 +39,7 @@ class SettingsPage(
     /** Persist a new cap; null = not wired yet (row is display-only). */
     private val onPoolCapChanged: ((Int) -> Unit)? = null,
     private val onOpenMcp: (() -> Unit)? = null,
+    private val onOpenTemplate: (() -> Unit)? = null,
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
@@ -235,6 +236,17 @@ class SettingsPage(
                     title = "MCP 多账号中继",
                     subtitle = "端到端加密 · 默认关闭 · 写操作指纹确认") {
                     onOpenMcp.invoke()
+                },
+            )))
+        }
+
+        if (onOpenTemplate != null) {
+            body.addView(CfTheme.sectionTitle(activity, p, "界面模板"))
+            body.addView(group(listOf(
+                CfWidgets.row(activity, p, R.drawable.ic_bar_chart, tint = 2,
+                    title = "HTML+CSS 模板",
+                    subtitle = "网络获取 · 零 JS 净化 · 预览后启用 · 可回滚内置") {
+                    onOpenTemplate.invoke()
                 },
             )))
         }

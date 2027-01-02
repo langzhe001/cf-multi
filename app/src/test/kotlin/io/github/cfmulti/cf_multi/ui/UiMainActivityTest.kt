@@ -8,6 +8,7 @@ import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.cfmulti.cf_multi.MainActivity
+import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -32,6 +33,10 @@ class UiMainActivityTest {
     private var dashboardCreates = 0
     private var importCreates = 0
     private val deletedProfiles = mutableListOf<String>()
+    /** Fake core store behind Dependencies.coreAccountById. */
+    private val coreAccounts = mutableMapOf<String, Account>()
+    private var overlayKind: String? = null
+    private var overlayAccount: Account? = null
 
     @Before
     fun setUp() {
@@ -41,6 +46,9 @@ class UiMainActivityTest {
         dashboardCreates = 0
         importCreates = 0
         deletedProfiles.clear()
+        coreAccounts.clear()
+        overlayKind = null
+        overlayAccount = null
         MainActivity.dependenciesOverride = { activity ->
             MainActivity.Dependencies(
                 accountGateway = accounts,
@@ -62,12 +70,15 @@ class UiMainActivityTest {
                         tag = "fake-import"
                     }
                 },
-                overlayFactory = { kind, _ ->
+                overlayFactory = { kind, account ->
+                    overlayKind = kind
+                    overlayAccount = account
                     TextView(activity).apply {
                         text = "overlay $kind"; tag = "fake-overlay"
                     }
                 },
                 version = "0.2.0",
+                coreAccountById = { coreAccounts[it] },
             )
         }
     }
@@ -174,6 +185,46 @@ class UiMainActivityTest {
         // Tab switch still works after overlay close.
         UiTestSupport.findByTag(root, "nav-settings")?.performClick()
         assertNotNull(UiTestSupport.findText(root, "控制台地址"))
+    }
+
+    @Test
+    fun accountCardResourcesOpensOverlayWithLiveCoreAccount() {
+        // List projection carries a stale Cloudflare account id; the
+        // core store has the saved one. The overlay must get the
+        // live-read core record, not the projection.
+        val a = accounts.seed("主账号",
+            cfAccountId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        coreAccounts[a.id] = Account(id = a.id, label = "主账号",
+            cloudflareAccountId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            createdAtMillis = 1L, updatedAtMillis = 2L)
+        val activity = launch()
+        val root = decor(activity)
+        val button = UiTestSupport.findByDescription(root, "资源与额度")
+        assertNotNull(button)
+        assertTrue(button!!.performClick())
+        UiTestSupport.layout(root)
+        assertEquals("resources", overlayKind)
+        assertEquals(a.id, overlayAccount?.id)
+        assertEquals("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            overlayAccount?.cloudflareAccountId)
+        assertNotNull(UiTestSupport.findByTag(root, "fake-overlay"))
+
+        // Core record gone (deleted under the tap): fall back to the
+        // passed list item instead of dropping the entry.
+        @Suppress("DEPRECATION")
+        activity.onBackPressed()
+        UiTestSupport.layout(root)
+        coreAccounts.remove(a.id)
+        overlayKind = null
+        overlayAccount = null
+        assertTrue(UiTestSupport.findByDescription(root, "资源与额度")!!
+            .performClick())
+        UiTestSupport.layout(root)
+        assertEquals("resources", overlayKind)
+        assertEquals(a.id, overlayAccount?.id)
+        assertEquals("主账号", overlayAccount?.label)
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            overlayAccount?.cloudflareAccountId)
     }
 
     @Test

@@ -25,6 +25,7 @@ class UiAccountListTest {
     private lateinit var gateway: FakeAccountGateway
     private lateinit var page: AccountListPage
     private var opened: AccountUi? = null
+    private val resourcesOpened = mutableListOf<AccountUi>()
     private val deletedProfiles = mutableListOf<String>()
     private var deleteProfileError: Exception? = null
 
@@ -33,6 +34,7 @@ class UiAccountListTest {
         activity = UiTestSupport.activity()
         gateway = FakeAccountGateway()
         opened = null
+        resourcesOpened.clear()
         deletedProfiles.clear()
         deleteProfileError = null
         page = AccountListPage(activity, gateway,
@@ -41,7 +43,8 @@ class UiAccountListTest {
             onDeleteAccountData = { account ->
                 deleteProfileError?.let { throw it }
                 deletedProfiles.add(account.id)
-            })
+            },
+            onOpenResources = { resourcesOpened.add(it) })
         activity.setContentView(page)
         UiTestSupport.layout(page)
     }
@@ -138,6 +141,47 @@ class UiAccountListTest {
         assertTrue(UiTestSupport.clickText(page, "账号甲"))
         assertEquals(a.id, opened?.id)
         assertEquals(a.id, gateway.activeAccountId())
+    }
+
+    @Test
+    fun cardResourcesButtonInvokesCallbackWithFreshAccount() {
+        val a = gateway.seed("账号甲")
+        val b = gateway.seed("账号乙")
+        page.refresh()
+        UiTestSupport.layout(page)
+
+        val buttons = UiTestSupport.findAllByDescription(page, "资源与额度")
+        assertEquals(2, buttons.size)
+        // A background edit after render (e.g. saved CF account id)
+        // must be what the callback receives, not the card snapshot.
+        gateway.update(b.copy(
+            cfAccountId = "0123456789abcdef0123456789abcdef"))
+        assertTrue(buttons[1].performClick())
+        assertEquals(1, resourcesOpened.size)
+        assertEquals(b.id, resourcesOpened[0].id)
+        assertEquals("0123456789abcdef0123456789abcdef",
+            resourcesOpened[0].cfAccountId)
+        // Opening resources neither opens the dashboard nor switches.
+        assertNull(opened)
+        assertNull(gateway.activeAccountId())
+        assertEquals(a.id, gateway.accounts()[0].id)
+    }
+
+    @Test
+    fun menuResourcesRowInvokesCallback() {
+        val a = gateway.seed("资源账号",
+            cfAccountId = "abcdef0123456789abcdef0123456789")
+        page.refresh()
+        UiTestSupport.layout(page)
+        UiTestSupport.findByDescription(page, "更多操作")?.performClick()
+        val sheet = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(sheet, "资源与额度"))
+        assertTrue(UiTestSupport.clickText(sheet, "资源与额度"))
+        assertEquals(1, resourcesOpened.size)
+        assertEquals(a.id, resourcesOpened[0].id)
+        assertEquals("abcdef0123456789abcdef0123456789",
+            resourcesOpened[0].cfAccountId)
+        assertNull(opened)
     }
 
     @Test

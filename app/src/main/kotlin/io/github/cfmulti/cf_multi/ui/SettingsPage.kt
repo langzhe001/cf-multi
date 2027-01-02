@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
+import io.github.cfmulti.cf_multi.core.SensitiveNavPolicy
 import io.github.cfmulti.cf_multi.web.SharedStaticCache
 
 /**
@@ -56,9 +57,22 @@ class SettingsPage(
     private val onClearRecentVisits: (() -> Unit)? = null,
     /** Entry count for the open-row subtitle, live-read. */
     private val recentVisitsCountProvider: () -> Int = { 0 },
+    /** Full-app backup/restore; null = section hidden (not wired). */
+    backupGateway: BackupGateway? = null,
 ) : FrameLayout(activity) {
 
+    private val backupController: BackupSectionController? =
+        backupGateway?.let { gateway ->
+            BackupSectionController(activity, paletteProvider, gateway) {
+                refresh()
+            }
+        }
+
     private var clearing: Boolean = false
+
+    /** Showing sensitive-pattern list dialog, dismissed before the
+     *  list reopens on persisted state (no dialog stacking). */
+    private var sensitivePatternsDialog: android.app.Dialog? = null
 
     /** 安全说明默认收起，点开才展开全文（不占首屏高度）。 */
     private var securityExpanded: Boolean = false
@@ -232,6 +246,19 @@ class SettingsPage(
                 clearCache()
             },
         )))
+
+        // 备份与恢复：全部数据口令加密单文件，SAF 保存/选择。
+        backupController?.let { controller ->
+            body.addView(CfTheme.sectionTitle(activity, p, "备份与恢复",
+                subtitle = "全部账号与凭据 · 口令加密 · 不自动同步云端"))
+            body.addView(group(controller.rows()))
+        }
+
+        // 敏感操作二次确认（URL 层，默认开启）：开关、规则增删/
+        // 恢复默认、限制说明、页面层注入骨架（评估中未启用）。
+        body.addView(CfTheme.sectionTitle(activity, p, "敏感操作二次确认",
+            subtitle = "仅拦截控制台地址跳转，默认开启"))
+        body.addView(group(sensitiveNavRows(p)))
 
         // 最近访问：开关/入口/清除，任一未接线则整节隐藏。
         if (recentVisitsEnabledProvider != null ||
@@ -468,6 +495,215 @@ class SettingsPage(
         return rows
     }
 
+    /**
+     * Sensitive-operation second confirmation rows (URL layer).
+     * The toggle and pattern list persist through the settings
+     * gateway (encrypted KV, same store as every other setting).
+     * The limitation copy is always visible, and the page-layer
+     * injection row is a disabled skeleton: default off, switch
+     * not operable, no script is injected anywhere.
+     */
+    private fun sensitiveNavRows(p: CfTheme.Palette): List<View> {
+        val settings = gateway.settings()
+        val enabled = settings.sensitiveNavConfirmEnabled
+        val patterns = settings.effectiveSensitiveNavPatterns
+        val customized = settings.sensitiveNavPatterns != null
+        val rows = mutableListOf<View>()
+        rows.add(CfWidgets.row(activity, p, R.drawable.ic_warning,
+            tint = 3,
+            title = "敏感区域二次确认",
+            subtitle = if (enabled) {
+                "进入成员、账单、API Token、防火墙、SSL/TLS、DNS、" +
+                    "设置与删除等敏感路径前先确认"
+            } else {
+                "已关闭，进入敏感路径不再确认"
+            },
+            trailing = CfSwitch(activity, p, enabled) { value ->
+                try {
+                    gateway.update(gateway.settings()
+                        .copy(sensitiveNavConfirmEnabled = value))
+                } catch (e: Exception) {
+                    CfSnack.show(activity, palette,
+                        "保存失败：${msg(e)}")
+                }
+                refresh()
+            },
+        ).apply { tag = TAG_SENSITIVE_TOGGLE })
+        rows.add(CfWidgets.row(activity, p, R.drawable.ic_key,
+            tint = 1,
+            title = "敏感路径规则",
+            subtitle = "共 ${patterns.size} 条" +
+                (if (customized) "（已自定义）" else "（默认）") +
+                " · 点按查看、增删或恢复默认",
+        ) {
+            showSensitivePatterns()
+        }.apply { tag = TAG_SENSITIVE_PATTERNS })
+        // Honest limitation, always visible (not buried in a dialog):
+        // URL layer only, SPA in-page changes are not intercepted.
+        rows.add(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12))
+            addView(CfWidgets.icon(activity, R.drawable.ic_info,
+                p.onSurfaceVariant, 18))
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, 12), 1))
+            addView(CfTheme.text(activity,
+                "限制：本确认只看地址路径。控制台是单页应用，页内" +
+                    "点击切换（pushState）和页内按钮（如删除）不会" +
+                    "触发拦截；已打开的常驻页面切回不重复确认。" +
+                    "确认只放行一次，不设永久白名单。",
+                13f, color = p.onSurfaceVariant),
+                LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }.apply { tag = TAG_SENSITIVE_LIMITATION })
+        // Page-layer injection skeleton: default OFF, disabled,
+        // clearly labelled. Tapping explains; the switch itself is
+        // not operable and no injection code exists or runs.
+        rows.add(CfWidgets.row(activity, p, R.drawable.ic_lock,
+            tint = 6,
+            title = "页面层注入确认（评估中）",
+            subtitle = "评估中未启用：不会向控制台页面注入脚本，" +
+                "开关不可用",
+            trailing = CfSwitch(activity, p, false) {}.apply {
+                isEnabled = false
+                alpha = 0.35f
+                contentDescription = "页面层注入确认，评估中未启用"
+            },
+        ) {
+            showPageLayerSkeleton()
+        }.apply { tag = TAG_SENSITIVE_PAGE_LAYER })
+        return rows
+    }
+
+    private fun showPageLayerSkeleton() {
+        val p = palette
+        CfDialogs.show(activity, p, "页面层注入确认（评估中）",
+            CfTheme.text(activity,
+                "评估中未启用。当前只有 URL 层拦截：进入敏感路径" +
+                    "前确认，页内切换与页内按钮不在拦截范围内。\n\n" +
+                    "页面层注入将来若要做，需要单独评估脚本注入的" +
+                    "安全边界（注入代码能看到页面内容），在评估完成" +
+                    "并明确启用前，本开关保持关闭且不可操作，" +
+                    "应用不会向控制台页面注入任何脚本。",
+                14f, color = p.onSurface),
+            listOf(
+                CfDialogs.Action("知道了", primary = true) {
+                    it.dismiss()
+                },
+            ))
+    }
+
+    /** Pattern list dialog: every rule visible, per-rule delete,
+     *  add, and reset-to-defaults. Reopens itself after each change
+     *  so the list always shows the persisted state. */
+    private fun showSensitivePatterns() {
+        val p = palette
+        val settings = gateway.settings()
+        val patterns = settings.effectiveSensitiveNavPatterns
+        val customized = settings.sensitiveNavPatterns != null
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(CfTheme.text(activity,
+                "规则匹配 dash.cloudflare.com 的地址路径：* 匹配" +
+                    "一段（如账号/站点），** 匹配零或多段。" +
+                    (if (customized) "当前为自定义规则。"
+                    else "当前为默认规则。") +
+                    "最多 ${SensitiveNavPolicy.MAX_PATTERNS} 条。",
+                13f, color = p.onSurfaceVariant))
+            if (patterns.isEmpty()) {
+                addView(CfTheme.text(activity,
+                    "暂无规则：敏感确认不会拦截任何路径。" +
+                        "可添加规则或恢复默认。",
+                    14f, color = p.onSurface).apply {
+                    setPadding(0, CfTheme.dp(activity, 12), 0, 0)
+                })
+            }
+            patterns.forEach { pattern ->
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, CfTheme.dp(activity, 6), 0,
+                        CfTheme.dp(activity, 6))
+                    addView(CfTheme.text(activity, pattern, 13f,
+                        color = p.onSurface),
+                        LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(CfWidgets.textButton(activity, p, "删除",
+                        color = p.error) {
+                        updateSensitivePatterns(
+                            patterns - pattern)
+                    }.apply {
+                        contentDescription = "删除规则 $pattern"
+                    })
+                })
+            }
+        }
+        sensitivePatternsDialog?.let { runCatching { it.dismiss() } }
+        sensitivePatternsDialog = CfDialogs.show(
+            activity, p, "敏感路径规则", content, listOf(
+                CfDialogs.Action("恢复默认") { dialog ->
+                    dialog.dismiss()
+                    sensitivePatternsDialog = null
+                    updateSensitivePatterns(null)
+                },
+                CfDialogs.Action("添加规则") { dialog ->
+                    dialog.dismiss()
+                    sensitivePatternsDialog = null
+                    addSensitivePattern()
+                },
+                CfDialogs.Action("关闭", primary = true) { dialog ->
+                    dialog.dismiss()
+                    sensitivePatternsDialog = null
+                },
+            ))
+    }
+
+    /** Persist a new pattern list (null = back to defaults), then
+     *  refresh the page and reopen the list on the stored state. */
+    private fun updateSensitivePatterns(patterns: List<String>?) {
+        try {
+            gateway.update(gateway.settings()
+                .copy(sensitiveNavPatterns = patterns))
+        } catch (e: Exception) {
+            CfSnack.show(activity, palette, "保存失败：${msg(e)}")
+            return
+        }
+        refresh()
+        showSensitivePatterns()
+    }
+
+    private fun addSensitivePattern() {
+        editText(title = "添加敏感路径规则",
+            initial = "",
+            hint = "例如 /*/billing/**",
+            helper = "以 / 开头；* 匹配一段，** 匹配零或多段；" +
+                "每段只能是小写字母/数字/._~-。例如 " +
+                "/*/workers/**/settings/**",
+        ) { value ->
+            val error = SensitiveNavPolicy.patternError(value)
+            if (error != null) return@editText error
+            val pattern = SensitiveNavPolicy.normalizePattern(value)
+                ?: return@editText "格式不正确"
+            val current =
+                gateway.settings().effectiveSensitiveNavPatterns
+            if (pattern in current) return@editText "该规则已存在"
+            if (current.size >= SensitiveNavPolicy.MAX_PATTERNS) {
+                return@editText "规则已达上限" +
+                    "（${SensitiveNavPolicy.MAX_PATTERNS} 条）"
+            }
+            try {
+                gateway.update(gateway.settings().copy(
+                    sensitiveNavPatterns = current + pattern))
+            } catch (e: Exception) {
+                return@editText "保存失败：${msg(e)}"
+            }
+            refresh()
+            showSensitivePatterns()
+            null
+        }
+    }
+
     private fun clearRecentVisits() {
         val clear = onClearRecentVisits ?: return
         val p = palette
@@ -617,5 +853,9 @@ class SettingsPage(
         const val TAG_RECENT_VISITS_TOGGLE = "recent-visits-toggle"
         const val TAG_RECENT_VISITS_OPEN = "recent-visits-open"
         const val TAG_RECENT_VISITS_CLEAR = "recent-visits-clear"
+        const val TAG_SENSITIVE_TOGGLE = "sensitive-nav-toggle"
+        const val TAG_SENSITIVE_PATTERNS = "sensitive-nav-patterns"
+        const val TAG_SENSITIVE_LIMITATION = "sensitive-nav-limitation"
+        const val TAG_SENSITIVE_PAGE_LAYER = "sensitive-page-layer"
     }
 }

@@ -12,6 +12,8 @@ import android.webkit.WebViewClient
 import androidx.webkit.ProfileStore
 import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.LoginState
+import io.github.cfmulti.cf_multi.core.SensitiveNavConfig
+import io.github.cfmulti.cf_multi.core.SensitiveNavOneShotGate
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.lang.ref.WeakReference
@@ -64,6 +66,25 @@ object ProfileWebView {
          * spoofed and no verification is bypassed.
          */
         fun onThirdPartyLogin(accountId: String, provider: String) {}
+
+        /**
+         * A main-frame navigation to a sensitive dash.cloudflare.com
+         * path ([pattern] matched) was intercepted and NOT loaded:
+         * the sensitive-operation second confirmation (URL layer).
+         * The host shows the native confirm dialog; confirming must
+         * grant the one-shot token and then invoke [proceed] exactly
+         * once, cancelling must invoke nothing so the current page
+         * stays put. The default implementation drops [proceed], so
+         * an unwired host fails closed (navigation aborted), never
+         * silently loads the sensitive page. SPA in-page route
+         * changes (pushState) never reach this callback.
+         */
+        fun onSensitiveNavigation(
+            accountId: String,
+            url: String,
+            pattern: String,
+            proceed: () -> Unit,
+        ) {}
     }
 
     private val noCallbacks = object : Callbacks {}
@@ -96,6 +117,15 @@ object ProfileWebView {
      * [userAgentOverride] empty = WebView default UA (source parity).
      * The returned view is registered as the active dashboard; release
      * it with [destroy] when the dashboard closes or switches account.
+     *
+     * [sensitiveConfigProvider] is re-read on every navigation (a
+     * settings change applies to resident pages at once); it defaults
+     * to enabled with the default patterns, and a throwing provider
+     * also falls back to that default rather than disabling the
+     * confirmation. [sensitiveGate] is the shared one-shot allow
+     * token the host grants on confirm; this layer consumes it when
+     * the confirmed load (or its same-URL redirect) re-enters
+     * shouldOverrideUrlLoading.
      */
     fun create(
         context: Context,
@@ -105,6 +135,10 @@ object ProfileWebView {
         extraAllowedHosts: Set<String> = emptySet(),
         callbacks: Callbacks = noCallbacks,
         fingerprint: FingerprintConfig? = null,
+        sensitiveConfigProvider: () -> SensitiveNavConfig =
+            { SensitiveNavConfig() },
+        sensitiveGate: SensitiveNavOneShotGate =
+            SensitiveNavOneShotGate(),
     ): WebView? {
         if (!WebProfile.canCreateProfileWebView(isMultiProfileSupported(), accountId)) {
             callbacks.onLoginState(accountId, LoginState.UNKNOWN)
@@ -159,7 +193,41 @@ object ProfileWebView {
                 }
                 // Keep dashboard https navigation in-view; block
                 // every non-https scheme with no external dispatch.
-                return WebNavPolicy.shouldBlockNavigation(url)
+                if (WebNavPolicy.shouldBlockNavigation(url)) return true
+                // Sensitive-operation second confirmation (URL
+                // layer): a main-frame navigation to a high-risk
+                // dash.cloudflare.com path is aborted here and the
+                // host confirms natively. Confirm grants the
+                // one-shot token and proceeds exactly once; cancel
+                // leaves the current page untouched. Other hosts
+                // never match (exact-host policy), subframes are
+                // not gated, and SPA pushState never reaches here.
+                if (request.isForMainFrame && url != null) {
+                    val config = runCatching {
+                        sensitiveConfigProvider()
+                    }.getOrDefault(SensitiveNavConfig())
+                    val pattern = config.matchedPattern(url)
+                    if (pattern != null) {
+                        if (sensitiveGate.consume(
+                                accountId, url,
+                                System.currentTimeMillis())
+                        ) {
+                            // The confirmed navigation itself (or its
+                            // same-URL redirect): allow exactly once.
+                            return false
+                        }
+                        callbacks.onSensitiveNavigation(
+                            accountId, url, pattern,
+                        ) {
+                            // The view may have been recycled while
+                            // the dialog was up; never load into a
+                            // destroyed WebView.
+                            runCatching { view.loadUrl(url) }
+                        }
+                        return true
+                    }
+                }
+                return false
             }
 
             override fun shouldInterceptRequest(
@@ -193,7 +261,30 @@ object ProfileWebView {
         }
         activeAccountId = accountId
         activeWebView = WeakReference(webView)
-        webView.loadUrl(WebNavPolicy.sanitizeDashboardUrl(url, extraAllowedHosts))
+        val initialUrl =
+            WebNavPolicy.sanitizeDashboardUrl(url, extraAllowedHosts)
+        // A programmatic first load never passes through
+        // shouldOverrideUrlLoading, so a sensitive restore/custom
+        // open URL is gated here too: park on the dashboard root and
+        // ask the host to confirm (posted, so the pool has made this
+        // entry current before the dialog is routed). Cancel stays
+        // on the root; an unwired host simply never proceeds.
+        val initialPattern = runCatching { sensitiveConfigProvider() }
+            .getOrDefault(SensitiveNavConfig())
+            .matchedPattern(initialUrl)
+        if (initialPattern != null &&
+            !sensitiveGate.consume(
+                accountId, initialUrl, System.currentTimeMillis())
+        ) {
+            webView.loadUrl(WebNavPolicy.DEFAULT_DASHBOARD_URL)
+            webView.post {
+                callbacks.onSensitiveNavigation(
+                    accountId, initialUrl, initialPattern,
+                ) { runCatching { webView.loadUrl(initialUrl) } }
+            }
+        } else {
+            webView.loadUrl(initialUrl)
+        }
         return webView
     }
 

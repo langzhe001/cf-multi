@@ -21,6 +21,11 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.BackupEngine
+import io.github.cfmulti.cf_multi.core.BackupException
+import io.github.cfmulti.cf_multi.core.BackupMode
+import io.github.cfmulti.cf_multi.core.BackupPayload
+import io.github.cfmulti.cf_multi.core.BackupRawKv
 import io.github.cfmulti.cf_multi.core.AccountStore
 import io.github.cfmulti.cf_multi.core.CfSettings
 import io.github.cfmulti.cf_multi.core.ConnectivityLogic
@@ -66,6 +71,7 @@ import io.github.cfmulti.cf_multi.importing.UsageStore
 import io.github.cfmulti.cf_multi.importing.buildQuotaSummary
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.ui.AccountGateway
+import io.github.cfmulti.cf_multi.ui.BackupGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
 import io.github.cfmulti.cf_multi.ui.AccountUi
 import io.github.cfmulti.cf_multi.ui.CfDialogs
@@ -177,6 +183,8 @@ class MainActivity : Activity() {
         val onRecentVisitsEnabledChanged: ((Boolean) -> Unit)? = null,
         val onClearRecentVisits: (() -> Unit)? = null,
         val recentVisitsCountProvider: () -> Int = { 0 },
+        /** Full-app backup/restore gateway; null = section hidden. */
+        val backupGateway: BackupGateway? = null,
     )
 
     private var deps: Dependencies? = null
@@ -212,6 +220,13 @@ class MainActivity : Activity() {
     // the result handler then asks the user to retry.
     private var pendingVaultExportEnvelope: String? = null
     private var pendingVaultImportCallback: ((String) -> Unit)? = null
+
+    // Full-app backup SAF round-trip state (ciphertext bytes only;
+    // process death mid-picker drops both and the user retries).
+    private var pendingBackupExport: Pair<ByteArray, (String?) -> Unit>? =
+        null
+    private var pendingBackupImportCallback:
+        ((ByteArray?, String?) -> Unit)? = null
 
     // Background resources prefetch (slice A): created ~1.5s after the
     // first frame, shut down in onDestroy. The pending runnable is
@@ -694,6 +709,7 @@ class MainActivity : Activity() {
             },
             onClearRecentVisits = d.onClearRecentVisits,
             recentVisitsCountProvider = d.recentVisitsCountProvider,
+            backupGateway = d.backupGateway,
         )
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
@@ -1154,6 +1170,7 @@ class MainActivity : Activity() {
                                   data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (handleBackupSafResult(requestCode, resultCode, data)) return
         if (handleVaultSafResult(requestCode, resultCode, data)) return
         if ((vaultPage as? VaultPage)?.onActivityResult(
                 requestCode, resultCode) == true) return
@@ -1308,6 +1325,137 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ---- full-app backup SAF import/export ---------------------------
+    // Same SAF pattern as the vault backup, but byte-oriented and
+    // capped at BackupEngine.MAX_FILE_BYTES. Content is the
+    // passphrase-encrypted backup file only.
+
+    internal fun launchBackupExport(
+        bytes: ByteArray,
+        callback: (String?) -> Unit,
+    ) {
+        pendingBackupExport = bytes to callback
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, BACKUP_FILE_NAME)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_BACKUP_EXPORT)
+        } catch (e: ActivityNotFoundException) {
+            pendingBackupExport = null
+            bytes.fill(0)
+            callback("未找到可用的文件保存应用，未导出备份")
+        }
+    }
+
+    internal fun launchBackupImport(
+        callback: (ByteArray?, String?) -> Unit,
+    ) {
+        pendingBackupImportCallback = callback
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "application/octet-stream", "application/json",
+                "text/plain"))
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_BACKUP_IMPORT)
+        } catch (e: ActivityNotFoundException) {
+            pendingBackupImportCallback = null
+            callback(null, "未找到可用的文件选择应用，未导入备份")
+        }
+    }
+
+    internal fun handleBackupSafResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ): Boolean {
+        when (requestCode) {
+            REQUEST_BACKUP_EXPORT -> {
+                val pending = pendingBackupExport
+                pendingBackupExport = null
+                val uri = data?.data
+                if (pending == null) return true
+                val (bytes, callback) = pending
+                if (resultCode != RESULT_OK || uri == null) {
+                    bytes.fill(0)
+                    callback("已取消导出备份")
+                    return true
+                }
+                Thread {
+                    val ok = try {
+                        val stream = contentResolver
+                            .openOutputStream(uri, "wt")
+                            ?: throw IllegalStateException("no stream")
+                        stream.use { it.write(bytes) }
+                        true
+                    } catch (e: Exception) {
+                        false
+                    } finally {
+                        bytes.fill(0)
+                    }
+                    runOnUiThread {
+                        callback(if (ok) null else
+                            "导出失败：无法写入所选文件，未生成备份")
+                    }
+                }.start()
+                return true
+            }
+            REQUEST_BACKUP_IMPORT -> {
+                val callback = pendingBackupImportCallback
+                pendingBackupImportCallback = null
+                val uri = data?.data
+                if (callback == null) return true
+                if (resultCode != RESULT_OK || uri == null) {
+                    callback(null, "已取消导入备份")
+                    return true
+                }
+                Thread {
+                    var bytes: ByteArray? = null
+                    var error: String? = null
+                    try {
+                        val stream = contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("no stream")
+                        bytes = stream.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                if (out.size() >
+                                    BackupEngine.MAX_FILE_BYTES) {
+                                    throw BackupException(
+                                        BackupException.TOO_LARGE,
+                                        "backup file too large")
+                                }
+                            }
+                            out.toByteArray()
+                        }
+                        if (bytes.isEmpty()) {
+                            error = "所选文件为空，未导入备份"
+                            bytes = null
+                        }
+                    } catch (e: BackupException) {
+                        error = "备份文件过大，已拒绝导入"
+                    } catch (e: Exception) {
+                        error = "无法读取所选文件，未导入备份"
+                    }
+                    val deliver = bytes
+                    val failure = error
+                    runOnUiThread { callback(deliver, failure) }
+                }.start()
+                return true
+            }
+            else -> return false
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // After a system-browser third-party login trip, the
@@ -1345,6 +1493,26 @@ class MainActivity : Activity() {
 
     private fun buildProductionDependencies(): Dependencies {
         val kv = EncryptedFileKvStore(applicationContext)
+        val backupKv = object : BackupRawKv {
+            override fun read(key: String): String? = kv.read(key)
+            override fun write(key: String, value: String) =
+                kv.write(key, value)
+            override fun delete(key: String) = kv.delete(key)
+        }
+        // Interrupted backup import (process death mid-apply):
+        // restore the pre-import snapshot before any store loads.
+        // A corrupt journal throws -> fatal page, fail closed.
+        BackupEngine.recoverIfNeeded(backupKv)
+        val appVersion = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName
+                ?: "0.2.0"
+        } catch (e: Exception) {
+            "0.2.0"
+        }
+        // Retained so a backup import can stop a running MCP relay
+        // before swapping its settings/counters underneath it.
+        var mcpServiceRef: McpService? = null
         // One UiStateStore instance shared with PersistentAccountStore
         // (its primary constructor): the gateway delegates
         // sortByUsage/collapsedGroups to this same store, so a
@@ -1446,7 +1614,11 @@ class MainActivity : Activity() {
             override fun settings(): SettingsUi =
                 settingsStore.settings.let {
                     SettingsUi(it.dashboardUrl, it.userAgentOverride,
-                        it.themeModeIndex, it.effectiveWebViewPoolCap)
+                        it.themeModeIndex, it.effectiveWebViewPoolCap,
+                        sensitiveNavConfirmEnabled =
+                            it.sensitiveNavConfirmEnabled,
+                        sensitiveNavPatterns = it.sensitiveNavPatterns,
+                        sensitivePageLayerInjectionEnabled = false)
                 }
             override fun update(settings: SettingsUi) {
                 settingsStore.update(CfSettings(
@@ -1454,6 +1626,12 @@ class MainActivity : Activity() {
                     userAgentOverride = settings.userAgentOverride,
                     themeModeIndex = settings.themeModeIndex,
                     webViewPoolCap = settings.webViewPoolCap,
+                    sensitiveNavConfirmEnabled =
+                        settings.sensitiveNavConfirmEnabled,
+                    sensitiveNavPatterns =
+                        settings.sensitiveNavPatterns,
+                    // Page-layer injection skeleton: never enabled.
+                    sensitivePageLayerInjectionEnabled = false,
                 ))
             }
         }
@@ -1580,6 +1758,201 @@ class MainActivity : Activity() {
                 PassphraseEnvelope.decrypt(envelope, passphrase)
         }
 
+        // Full-app backup gateway: core.BackupEngine over the same
+        // encrypted KV + SAF above. Heavy work (PBKDF2, IO) runs on
+        // a worker thread; callbacks land on the UI thread.
+        var pendingBackupPayload: BackupPayload? = null
+        fun backupError(e: Exception): String = when (e) {
+            is BackupException -> when (e.code) {
+                BackupException.WEAK_PASSPHRASE ->
+                    "口令至少 ${BackupEngine.MIN_PASSPHRASE_LENGTH} 位" +
+                        "且不能是单个字符重复"
+                BackupException.AUTH_FAILED ->
+                    "口令错误或备份文件已损坏，未导入"
+                BackupException.UNKNOWN_VERSION ->
+                    "备份版本不受支持，请先升级应用，未导入"
+                BackupException.UNKNOWN_ENTRY ->
+                    "备份包含本版本不认识的数据，请先升级应用，未导入"
+                BackupException.TOO_LARGE -> "备份文件过大，已拒绝"
+                BackupException.MANIFEST_MISMATCH ->
+                    "备份内容校验失败（清单不匹配），未导入"
+                BackupException.CURRENT_MALFORMED ->
+                    "本机现有数据损坏，合并已中止，未做任何改动"
+                BackupException.APPLY_FAILED ->
+                    "导入失败，已自动回滚到导入前状态"
+                BackupException.APPLY_ROLLBACK_FAILED ->
+                    "导入失败且回滚未完成，请重启应用完成恢复"
+                else -> "备份文件格式不正确，未导入"
+            }
+            else -> "操作失败，未做任何改动"
+        }
+        val backupGateway = object : BackupGateway {
+            override fun inventory(
+                callback: (List<io.github.cfmulti.cf_multi.core
+                    .BackupInventoryRow>?, String?) -> Unit,
+            ) {
+                Thread {
+                    val rows = try {
+                        BackupEngine.inventory(backupKv)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    runOnUiThread {
+                        callback(rows,
+                            if (rows == null) {
+                                "无法读取本机数据，未导出备份"
+                            } else {
+                                null
+                            })
+                    }
+                }.start()
+            }
+
+            override fun export(
+                passphrase: CharArray,
+                callback: (String?) -> Unit,
+            ) {
+                Thread {
+                    var bytes: ByteArray? = null
+                    var error: String? = null
+                    try {
+                        bytes = BackupEngine.encrypt(
+                            BackupEngine.collect(backupKv), passphrase,
+                            System.currentTimeMillis(), appVersion)
+                    } catch (e: Exception) {
+                        error = backupError(e)
+                    } finally {
+                        passphrase.fill('\u0000')
+                    }
+                    val deliver = bytes
+                    val failure = error
+                    runOnUiThread {
+                        if (deliver == null) {
+                            callback(failure ?: "导出失败，未生成备份")
+                        } else {
+                            launchBackupExport(deliver, callback)
+                        }
+                    }
+                }.start()
+            }
+
+            override fun pickImport(
+                callback: (ByteArray?, String?) -> Unit,
+            ) {
+                launchBackupImport(callback)
+            }
+
+            override fun preview(
+                bytes: ByteArray,
+                passphrase: CharArray,
+                callback: (io.github.cfmulti.cf_multi.core
+                    .BackupPreview?, String?) -> Unit,
+            ) {
+                Thread {
+                    var preview: io.github.cfmulti.cf_multi.core
+                        .BackupPreview? = null
+                    var error: String? = null
+                    try {
+                        val payload = BackupEngine.decrypt(
+                            bytes, passphrase)
+                        val current = BackupEngine.INVENTORY.associate {
+                            it.key to backupKv.read(it.key)
+                        }
+                        preview = BackupEngine.preview(current, payload)
+                        pendingBackupPayload = payload
+                    } catch (e: Exception) {
+                        pendingBackupPayload = null
+                        error = backupError(e)
+                    } finally {
+                        passphrase.fill('\u0000')
+                    }
+                    val deliver = preview
+                    val failure = error
+                    runOnUiThread { callback(deliver, failure) }
+                }.start()
+            }
+
+            override fun apply(
+                mode: BackupMode,
+                callback: (String?) -> Unit,
+            ) {
+                val payload = pendingBackupPayload
+                pendingBackupPayload = null
+                if (payload == null) {
+                    callback("导入已中断，请重新选择备份文件")
+                    return
+                }
+                Thread {
+                    var error: String? = null
+                    try {
+                        // Quiesce writers that could swap data
+                        // underneath the apply: MCP relay, prefetch,
+                        // and lock the vault.
+                        try { mcpServiceRef?.stop() } catch (e: Exception) {
+                        }
+                        try {
+                            prefetchEngine?.shutdown()
+                            prefetchEngine = null
+                        } catch (e: Exception) {
+                        }
+                        try { vaultStore.lock() } catch (e: Exception) {
+                        }
+                        val current = BackupEngine.INVENTORY.associate {
+                            it.key to backupKv.read(it.key)
+                        }
+                        val staged = BackupEngine.plan(
+                            current, payload, mode)
+                        val removedAccountIds = BackupEngine
+                            .accountIdsOf(current[BackupEngine
+                                .KEY_ACCOUNTS]) -
+                            BackupEngine.accountIdsOf(
+                                staged[BackupEngine.KEY_ACCOUNTS])
+                        BackupEngine.apply(backupKv, staged)
+                        // Overwrite may drop accounts: delete their
+                        // isolated WebView profiles so sessions do
+                        // not linger orphaned (merge never removes).
+                        for (id in removedAccountIds) {
+                            try {
+                                (dashboardPage as? DashboardPage)
+                                    ?.removeAccount(id)
+                            } catch (e: Exception) {
+                            }
+                            try {
+                                ProfileWebView.deleteProfile(
+                                    applicationContext, id)
+                            } catch (e: Exception) {
+                            }
+                        }
+                        // Reload in-memory stores from the new raw
+                        // payloads; read-through stores (resources,
+                        // usage, recents, templates, MCP settings)
+                        // pick the new data up on next access. MCP
+                        // stays stopped until manually re-enabled.
+                        accountStore.load()
+                        settingsStore.load()
+                        uiStateStore.load { id ->
+                            accountStore.byId(id) != null
+                        }
+                        fingerprintStore.load()
+                    } catch (e: Exception) {
+                        error = backupError(e)
+                    }
+                    val failure = error
+                    runOnUiThread {
+                        if (failure == null) {
+                            buildShell()
+                            show(Page.SETTINGS)
+                        }
+                        callback(failure)
+                    }
+                }.start()
+            }
+
+            override fun discardPreview() {
+                pendingBackupPayload = null
+            }
+        }
+
         return Dependencies(
             accountGateway = accountGateway,
             settingsGateway = settingsGateway,
@@ -1650,6 +2023,11 @@ class MainActivity : Activity() {
                         runCatching {
                             recentVisitsStore.record(accountId, url)
                         }
+                    },
+                    // Sensitive-operation second confirmation (URL
+                    // layer), live-read from encrypted settings.
+                    sensitiveConfigProvider = {
+                        settingsStore.settings.sensitiveNavConfig()
                     },
                 )
             },
@@ -1820,6 +2198,7 @@ class MainActivity : Activity() {
                 runCatching { recentVisitsStore.entries().size }
                     .getOrDefault(0)
             },
+            backupGateway = backupGateway,
             onActivityResultHook = { req, res ->
                 vaultGate.handleActivityResult(req, res)
             },
@@ -1836,6 +2215,7 @@ class MainActivity : Activity() {
                                 highRisk = cls.risk == McpToolRisk.HIGH_RISK), decide) }
                     },
                     onStateChanged = { runOnUiThread { page.refresh() } })
+                mcpServiceRef = service
                 page = McpSettingsPage(this, mcpStore, { palette() },
                     connectionStateProvider = { service.state },
                     pairingProvider = { service.pairingInfo() },
@@ -1861,13 +2241,7 @@ class MainActivity : Activity() {
                 if (mcpStore.settings.enabled) service.start()
                 page
             },
-            version = try {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0).versionName
-                    ?: "0.2.0"
-            } catch (e: Exception) {
-                "0.2.0"
-            },
+            version = appVersion,
             coreAccountById = { id -> accountStore.byId(id) },
             templateManager = templateManager,
             prefetchFactory = {
@@ -2051,6 +2425,9 @@ class MainActivity : Activity() {
         // Vault SAF request codes (0xCF01 is the unlock gate's).
         const val REQUEST_VAULT_EXPORT = 0xCF02
         const val REQUEST_VAULT_IMPORT = 0xCF03
+        const val REQUEST_BACKUP_EXPORT = 0xCF04
+        const val REQUEST_BACKUP_IMPORT = 0xCF05
+        const val BACKUP_FILE_NAME = "cf-multi-backup.cfmbak"
         const val VAULT_BACKUP_FILE_NAME = "cf-multi-vault-backup.json"
         private const val VAULT_BACKUP_MAX_BYTES = 2 * 1024 * 1024
 

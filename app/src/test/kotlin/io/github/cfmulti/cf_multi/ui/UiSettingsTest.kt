@@ -223,6 +223,73 @@ class UiSettingsTest {
     }
 
     @Test
+    fun sensitiveNavSectionTogglePatternsAndSkeleton() {
+        // Default ON, limitation copy visible, page-layer skeleton
+        // disabled and honestly labelled.
+        assertNotNull(UiTestSupport.findText(page, "敏感操作二次确认"))
+        assertNotNull(UiTestSupport.findText(page, "敏感区域二次确认"))
+        assertNotNull(UiTestSupport.findTextContaining(page,
+            "页内点击切换（pushState）和页内按钮（如删除）不会触发拦截"))
+        assertNotNull(UiTestSupport.findTextContaining(page,
+            "评估中未启用：不会向控制台页面注入脚本，开关不可用"))
+        assertTrue(gateway.settings().sensitiveNavConfirmEnabled)
+        assertEquals(null, gateway.settings().sensitiveNavPatterns)
+
+        // Toggle off persists through the gateway.
+        val toggleRow = UiTestSupport.findByTag(
+            page, SettingsPage.TAG_SENSITIVE_TOGGLE)
+        assertNotNull(toggleRow)
+        val toggle = UiTestSupport.walk(toggleRow!!)
+            .filterIsInstance<CfSwitch>().single()
+        assertTrue(toggle.isChecked)
+        assertTrue(toggle.performClick())
+        assertEquals(false,
+            gateway.settings().sensitiveNavConfirmEnabled)
+        UiTestSupport.layout(page)
+
+        // Pattern list shows defaults; deleting one customizes.
+        assertTrue(UiTestSupport.clickText(page, "敏感路径规则"))
+        var dialog = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(
+            dialog, "/profile/api-tokens/**"))
+        val delete = UiTestSupport.findByDescription(
+            dialog, "删除规则 /profile/api-tokens/**")
+        assertNotNull(delete)
+        assertTrue(delete!!.performClick())
+        dialog = UiTestSupport.dialogRoot()
+        assertEquals(null, UiTestSupport.findText(
+            dialog, "/profile/api-tokens/**"))
+        assertTrue(gateway.settings().sensitiveNavPatterns != null)
+        assertTrue(gateway.settings().effectiveSensitiveNavPatterns
+            .none { it == "/profile/api-tokens/**" })
+
+        // Reset restores defaults (null = never customized).
+        assertTrue(UiTestSupport.clickText(dialog, "恢复默认"))
+        dialog = UiTestSupport.dialogRoot()
+        assertNotNull(UiTestSupport.findText(
+            dialog, "/profile/api-tokens/**"))
+        assertEquals(null, gateway.settings().sensitiveNavPatterns)
+        assertTrue(UiTestSupport.clickText(dialog, "关闭"))
+
+        // Page-layer row explains; its switch is disabled/off.
+        val skeletonRow = UiTestSupport.findByTag(
+            page, SettingsPage.TAG_SENSITIVE_PAGE_LAYER)
+        assertNotNull(skeletonRow)
+        val skeletonSwitch = UiTestSupport.walk(skeletonRow!!)
+            .filterIsInstance<CfSwitch>().single()
+        assertEquals(false, skeletonSwitch.isChecked)
+        assertEquals(false, skeletonSwitch.isEnabled)
+        assertTrue(UiTestSupport.clickText(
+            page, "页面层注入确认（评估中）"))
+        assertNotNull(UiTestSupport.findTextContaining(
+            UiTestSupport.dialogRoot(), "评估中未启用"))
+        assertTrue(UiTestSupport.clickText(
+            UiTestSupport.dialogRoot(), "知道了"))
+        assertEquals(false,
+            gateway.settings().sensitivePageLayerInjectionEnabled)
+    }
+
+    @Test
     fun aboutDialogShowsLegalese() {
         assertTrue(UiTestSupport.clickText(page, "说明"))
         val dialog = UiTestSupport.dialogRoot()

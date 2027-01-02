@@ -473,10 +473,45 @@ data class CfSettings(
     val themeModeIndex: Int = 0,
     /** Resident WebView tab pool cap (item 1); clamped to 2..8. */
     val webViewPoolCap: Int = DEFAULT_WEB_VIEW_POOL_CAP,
+    /**
+     * Sensitive-operation second confirmation, URL layer (Phase 3
+     * slice B). Default ON: entering a high-risk dash.cloudflare.com
+     * path prompts first. See [SensitiveNavPolicy] for the honest
+     * SPA limitation.
+     */
+    val sensitiveNavConfirmEnabled: Boolean = true,
+    /**
+     * User-customized sensitive path patterns; null = never
+     * customized, use [SensitiveNavPolicy.DEFAULT_PATTERNS] (so a
+     * future default update still applies). An empty list is a real
+     * choice: no rules, nothing is intercepted.
+     */
+    val sensitiveNavPatterns: List<String>? = null,
+    /**
+     * Page-layer injection confirmation skeleton. Always false in
+     * this slice: no script is injected and the settings row is
+     * disabled (评估中未启用). Persisted so the shape is stable for a
+     * future separately reviewed slice; [fromJson] forces false.
+     */
+    val sensitivePageLayerInjectionEnabled: Boolean = false,
 ) {
     /** [webViewPoolCap] clamped to the supported range; pool code uses this. */
     val effectiveWebViewPoolCap: Int
         get() = webViewPoolCap.coerceIn(MIN_WEB_VIEW_POOL_CAP, MAX_WEB_VIEW_POOL_CAP)
+
+    /** Effective sensitive patterns: defaults until customized. */
+    val effectiveSensitiveNavPatterns: List<String>
+        get() = sensitiveNavPatterns
+            ?.let { SensitiveNavPolicy.sanitizePatterns(it) }
+            ?: SensitiveNavPolicy.DEFAULT_PATTERNS
+
+    /** Live config for the navigation interception layer. */
+    fun sensitiveNavConfig(): SensitiveNavConfig = SensitiveNavConfig(
+        enabled = sensitiveNavConfirmEnabled,
+        patterns = effectiveSensitiveNavPatterns,
+        // Skeleton only; never true until injection actually exists.
+        pageLayerInjectionEnabled = false,
+    )
 
     fun toJson(): Map<String, Any?> = linkedMapOf(
         "dashboardUrl" to dashboardUrl,
@@ -484,6 +519,13 @@ data class CfSettings(
         "themeModeIndex" to themeModeIndex.toLong(),
         // Appended key; old payloads without it default to 4.
         "webViewPoolCap" to effectiveWebViewPoolCap.toLong(),
+        // Appended keys (Phase 3 slice B); old payloads without them
+        // default to enabled + default patterns, old builds ignore
+        // them. Patterns null = defaults, [] = user cleared all.
+        "sensitiveNavConfirmEnabled" to sensitiveNavConfirmEnabled,
+        "sensitiveNavPatterns" to sensitiveNavPatterns
+            ?.let { SensitiveNavPolicy.sanitizePatterns(it) },
+        "sensitivePageLayerInjectionEnabled" to false,
     )
 
     companion object {
@@ -502,6 +544,13 @@ data class CfSettings(
             val ua = json["userAgentOverride"] as? String
             val theme = json["themeModeIndex"] as? Number
             val poolCap = json["webViewPoolCap"] as? Number
+            val sensitiveEnabled =
+                json["sensitiveNavConfirmEnabled"] as? Boolean
+            // Missing/null/wrong type = never customized (defaults);
+            // a stored list is sanitized (invalid dropped, capped).
+            val sensitivePatterns =
+                (json["sensitiveNavPatterns"] as? List<*>)
+                    ?.let { SensitiveNavPolicy.sanitizePatterns(it) }
             return CfSettings(
                 dashboardUrl =
                     if (url != null && isAllowedDashboardUrl(url)) url
@@ -512,6 +561,12 @@ data class CfSettings(
                 webViewPoolCap = poolCap?.toInt()?.coerceIn(
                     MIN_WEB_VIEW_POOL_CAP, MAX_WEB_VIEW_POOL_CAP,
                 ) ?: DEFAULT_WEB_VIEW_POOL_CAP,
+                sensitiveNavConfirmEnabled = sensitiveEnabled ?: true,
+                sensitiveNavPatterns = sensitivePatterns,
+                // Skeleton only: a stored true (hand-edited or from a
+                // future build) must not enable injection that does
+                // not exist in this build.
+                sensitivePageLayerInjectionEnabled = false,
             )
         }
     }

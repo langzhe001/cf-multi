@@ -31,6 +31,8 @@ import io.github.cfmulti.cf_multi.core.FingerprintConfig
 import io.github.cfmulti.cf_multi.core.LoginExpiry
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
+import io.github.cfmulti.cf_multi.core.SensitiveNavConfig
+import io.github.cfmulti.cf_multi.core.SensitiveNavOneShotGate
 import io.github.cfmulti.cf_multi.core.VaultAutofill
 import io.github.cfmulti.cf_multi.ui.CfSheet
 import io.github.cfmulti.cf_multi.ui.CfTheme
@@ -163,6 +165,14 @@ class DashboardPage(
         ((accountId: String, expired: Boolean) -> Unit)? = null,
     private val onFillLoginNoSubmit: ((Account, WebView?, String) -> Unit)? =
         null,
+    /**
+     * Sensitive-operation second confirmation config (URL layer),
+     * re-read on every navigation so settings changes apply to
+     * resident pages at once. Defaults to enabled with the default
+     * patterns; the host wires it to CfSettings.
+     */
+    private val sensitiveConfigProvider: () -> SensitiveNavConfig =
+        { SensitiveNavConfig() },
 ) : LinearLayout(activity) {
 
     // Var, not val: a theme switch recolours this page in place
@@ -233,6 +243,15 @@ class DashboardPage(
     // current palette instead of the construction-time one.
     private val sheet = CfSheet(activity) { palette }
 
+    // Sensitive-operation second confirmation (URL layer): the
+    // one-shot gate shared with ProfileWebView, plus the single
+    // pending dialog guard so redirect/repeat navigations cannot
+    // stack prompts. Declared before the pool, whose factory and
+    // callbacks capture both.
+    private val sensitiveGate = SensitiveNavOneShotGate()
+    private var sensitiveDialog: android.app.Dialog? = null
+    private var sensitivePendingKey: String? = null
+
     // Built before the view tree so the snapshot getters above are
     // safe during init; callbacks only fire once a page is obtained,
     // after every view exists.
@@ -249,6 +268,8 @@ class DashboardPage(
                 extraAllowedHosts = extraAllowedHosts,
                 callbacks = callbacks,
                 fingerprint = fingerprintProvider(accountId),
+                sensitiveConfigProvider = sensitiveConfigProvider,
+                sensitiveGate = sensitiveGate,
             )
         },
         destroyer = webViewDestroyer ?: { ProfileWebView.destroy(it) },
@@ -259,6 +280,10 @@ class DashboardPage(
         onCurrentChanged = { refreshFromEntry(it) },
         onLoginState = { accountId, state -> persistLoginState(accountId, state) },
         onThirdPartyLogin = { _, provider -> handleThirdPartyLogin(provider) },
+        onSensitiveNavigation = { accountId, url, pattern, proceed ->
+            requestSensitiveNavigation(
+                accountId, url, pattern, grantToken = true, proceed)
+        },
         onDirtyRebuilt = { notice("登录状态已更新，页面已刷新") },
         extraAllowedHosts = extraAllowedHosts,
     )
@@ -354,10 +379,10 @@ class DashboardPage(
             setPadding(dp(8), 0, dp(8), dp(8))
         }
         backButton = iconButton(R.drawable.ic_chevron_left, "后退") {
-            if (canGoBack) webView?.goBack()
+            if (canGoBack) navigateHistory(-1)
         }
         forwardButton = iconButton(R.drawable.ic_chevron_right, "前进") {
-            if (canGoForward) webView?.goForward()
+            if (canGoForward) navigateHistory(+1)
         }
         refreshButton = iconButton(R.drawable.ic_refresh, "刷新") {
             webView?.reload()
@@ -812,7 +837,33 @@ class DashboardPage(
         if (::totpBar.isInitialized) totpBar.visibility = View.GONE
         fallbackUrl = openUrlFor(target)
         fallbackTitle = ""
-        val obtained = pool.obtain(target.id, fallbackUrl)
+        // Sensitive initial page (last-page restore / custom open
+        // URL / dirty rebuild at a kept sensitive URL): a resident
+        // clean page is already open and is shown as-is, but a page
+        // that would be freshly loaded at a sensitive URL is gated
+        // first — obtain at home, prompt, load only on confirm.
+        val existing = pool.entry(target.id)
+        val freshStartUrl = when {
+            existing == null -> fallbackUrl
+            existing.dirty -> existing.currentUrl
+                .takeIf {
+                    WebViewPool.isStorableLastUrl(it, extraAllowedHosts)
+                } ?: fallbackUrl
+            else -> null
+        }
+        val gatedStartUrl = freshStartUrl?.takeIf {
+            sensitiveConfig().matchedPattern(it) != null
+        }
+        if (gatedStartUrl != null && existing?.dirty == true) {
+            // Drop the dirty resident so the pool cannot rebuild it
+            // straight at the sensitive URL behind the dialog; the
+            // isolated profile/session is untouched.
+            pool.removeAccount(target.id)
+        }
+        val obtained = pool.obtain(
+            target.id,
+            if (gatedStartUrl != null) homeUrl else fallbackUrl,
+        )
         if (obtained == null) {
             showUnsupportedPanel()
             return false
@@ -826,6 +877,9 @@ class DashboardPage(
         // A resident page already sitting on the login page offers
         // the fill again on return.
         refreshLoginFillBar()
+        if (gatedStartUrl != null) {
+            loadUrlGated(target.id, gatedStartUrl)
+        }
         return true
     }
 
@@ -902,12 +956,18 @@ class DashboardPage(
             if (!showAccount(fresh)) return false
             onSwitchAccount(fresh.id)
         }
-        currentUrl = url
-        if (::addressField.isInitialized && !addressField.hasFocus()) {
-            addressField.setText(url)
+        // Programmatic open (e.g. the read-only Token template at
+        // /profile/api-tokens) goes through the same sensitive
+        // confirmation as an in-page navigation. True means loaded
+        // or confirmation showing; the URL is claimed only on load.
+        if (sensitiveConfig().matchedPattern(url) == null) {
+            currentUrl = url
+            if (::addressField.isInitialized && !addressField.hasFocus()) {
+                addressField.setText(url)
+            }
         }
-        webView?.loadUrl(url)
-        return webView != null
+        val accepted = loadUrlGated(target.id, url)
+        return accepted && webView != null
     }
 
     fun openAccount(accountId: String) {
@@ -930,9 +990,12 @@ class DashboardPage(
             sheet.onBackPressed()
             return true
         }
+        // A showing sensitive confirmation is not cancelable by back;
+        // the user must choose 取消 / 继续进入 explicitly.
+        if (sensitiveDialog != null) return true
         val view = webView ?: return false
         if (view.canGoBack()) {
-            view.goBack()
+            navigateHistory(-1)
             return true
         }
         return false
@@ -944,6 +1007,9 @@ class DashboardPage(
      */
     fun detach() {
         if (sheet.isShowing) sheet.dismiss()
+        // Leaving aborts a pending sensitive confirmation: the
+        // navigation never proceeds behind the user's back.
+        dismissSensitiveDialog()
         stopTotpWatch()
         pool.detach()
     }
@@ -990,6 +1056,9 @@ class DashboardPage(
         val changed = newPalette !== palette
         palette = newPalette
         if (sheet.isShowing) sheet.dismiss()
+        // The dialog captured the old palette; dismissing aborts the
+        // pending sensitive navigation rather than recolouring it.
+        if (changed) dismissSensitiveDialog()
         if (changed && ::nameView.isInitialized) {
             setBackgroundColor(palette.surface)
             nameView.setTextColor(palette.onSurface)
@@ -1031,6 +1100,8 @@ class DashboardPage(
     /** Permanent removal: destroy every resident page. */
     fun destroy() {
         if (sheet.isShowing) sheet.dismiss()
+        dismissSensitiveDialog()
+        sensitiveGate.clear()
         stopTotpWatch()
         pool.destroy()
         hideUnsupportedPanel()
@@ -1040,14 +1111,188 @@ class DashboardPage(
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
     }
 
+    // ---- sensitive-operation second confirmation (URL layer) ------
+
+    private fun sensitiveConfig(): SensitiveNavConfig =
+        runCatching { sensitiveConfigProvider() }
+            .getOrDefault(SensitiveNavConfig())
+
+    /**
+     * Gate one sensitive navigation behind the native confirm
+     * dialog. Returns true when [proceed] ran immediately (one-shot
+     * token consumed) or the dialog is showing; false when another
+     * confirmation is already pending and this request was dropped
+     * (its navigation stays aborted either way).
+     *
+     * Cancel invokes nothing: the current page, its history and the
+     * address bar stay exactly as they were. Confirm grants the
+     * one-shot token for this account+URL (when [grantToken], i.e.
+     * the proceed path is a loadUrl whose same-URL redirect may
+     * re-enter shouldOverrideUrlLoading) and invokes [proceed]
+     * exactly once. No permanent whitelist is recorded.
+     */
+    private fun requestSensitiveNavigation(
+        accountId: String,
+        url: String,
+        pattern: String,
+        grantToken: Boolean,
+        proceed: () -> Unit,
+    ): Boolean {
+        if (sensitiveGate.consume(
+                accountId, url, System.currentTimeMillis())
+        ) {
+            proceed()
+            return true
+        }
+        val key = "$accountId\n$url"
+        if (sensitiveDialog != null) {
+            // One prompt at a time; repeats of the same request are
+            // absorbed, a different one stays blocked until the user
+            // decides on the showing dialog.
+            return sensitivePendingKey == key
+        }
+        sensitivePendingKey = key
+        val accountName = accountStore.byId(accountId)?.displayName
+            ?: account.displayName
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(CfTheme.text(activity,
+                "即将进入敏感区域。成员与角色、账单、API Token、" +
+                    "防火墙与 SSL/TLS、DNS、Worker/KV/D1/R2 设置与" +
+                    "删除、账号与站点设置等操作都在这类页面里完成，" +
+                    "误操作可能影响线上服务或账号安全。",
+                14f, color = palette.onSurface))
+            addView(CfTheme.text(activity,
+                "账号：$accountName\n目标：$url\n命中规则：$pattern",
+                13f, color = palette.onSurfaceVariant).apply {
+                setPadding(0, dp(12), 0, 0)
+            })
+            addView(CfTheme.text(activity,
+                "本次确认只放行这一次进入，不会加入白名单。" +
+                    "说明：本确认只拦截地址跳转；控制台是单页应用，" +
+                    "页内切换和页内按钮不会触发本确认。",
+                13f, color = palette.onSurfaceVariant).apply {
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
+        val dialog = CfDialogs.show(
+            activity, palette, "进入敏感区域？", content,
+            listOf(
+                CfDialogs.Action("取消") {
+                    dismissSensitiveDialog()
+                    // Address bar may show the typed target; restore
+                    // the page actually still being displayed.
+                    if (::addressField.isInitialized &&
+                        !addressField.hasFocus()
+                    ) {
+                        addressField.setText(currentUrl)
+                    }
+                },
+                CfDialogs.Action("继续进入", primary = true,
+                    danger = true) {
+                    dismissSensitiveDialog()
+                    if (grantToken) {
+                        sensitiveGate.grant(
+                            accountId, url,
+                            System.currentTimeMillis())
+                    }
+                    proceed()
+                },
+            ))
+        // The choice must be explicit: back / outside touch cannot
+        // dismiss a security confirmation into an ambiguous state.
+        dialog.setCancelable(false)
+        dialog.setCanceledOnTouchOutside(false)
+        sensitiveDialog = dialog
+        return true
+    }
+
+    private fun dismissSensitiveDialog() {
+        sensitiveDialog?.let { runCatching { it.dismiss() } }
+        sensitiveDialog = null
+        sensitivePendingKey = null
+    }
+
+    /**
+     * Gate a programmatic load (address bar, openAccountUrl, initial
+     * restore) that would bypass shouldOverrideUrlLoading. Non-
+     * sensitive URLs load at once; sensitive ones prompt first.
+     * Returns false only when the request was dropped behind an
+     * already-showing confirmation.
+     */
+    private fun loadUrlGated(accountId: String, url: String): Boolean {
+        val pattern = sensitiveConfig().matchedPattern(url)
+            ?: run {
+                webView?.loadUrl(url)
+                return true
+            }
+        return requestSensitiveNavigation(
+            accountId, url, pattern, grantToken = true,
+        ) {
+            if (account.id == accountId) {
+                currentUrl = url
+                if (::addressField.isInitialized &&
+                    !addressField.hasFocus()
+                ) {
+                    addressField.setText(url)
+                }
+            }
+            // The entry may have been recycled while the dialog was
+            // up; only load into this account's still-resident view.
+            pool.entry(accountId)?.webView?.loadUrl(url)
+        }
+    }
+
+    /**
+     * Back/forward: history navigation never passes through
+     * shouldOverrideUrlLoading, so the target history URL is checked
+     * here. Cancel stays on the current page with history intact;
+     * confirm moves exactly one step. No token is granted (history
+     * moves are not re-intercepted, so a token would only linger).
+     */
+    private fun navigateHistory(delta: Int): Boolean {
+        val view = webView ?: return false
+        val targetUrl = runCatching {
+            val list = view.copyBackForwardList()
+            val index = list.currentIndex + delta
+            if (index in 0 until list.size) {
+                list.getItemAtIndex(index)?.url
+            } else {
+                null
+            }
+        }.getOrNull()
+        val pattern = targetUrl?.let {
+            sensitiveConfig().matchedPattern(it)
+        }
+        if (pattern == null || targetUrl == null) {
+            if (delta < 0) view.goBack() else view.goForward()
+            return true
+        }
+        return requestSensitiveNavigation(
+            account.id, targetUrl, pattern, grantToken = false,
+        ) {
+            val current = pool.entry(account.id)?.webView
+                ?: return@requestSensitiveNavigation
+            if (delta < 0) {
+                if (current.canGoBack()) current.goBack()
+            } else {
+                if (current.canGoForward()) current.goForward()
+            }
+        }
+    }
+
     private fun submitAddress(raw: String) {
         val url = WebNavPolicy.normalizeAddressInput(raw)
         if (url == null) {
             if (raw.isNotBlank()) notice("地址格式不正确")
             return
         }
-        currentUrl = url
-        webView?.loadUrl(url)
+        // Only claim the URL once it actually loads (or is confirmed
+        // in the sensitive dialog, which sets it in proceed).
+        if (sensitiveConfig().matchedPattern(url) == null) {
+            currentUrl = url
+        }
+        loadUrlGated(account.id, url)
     }
 
     private fun copyCurrentUrl() {

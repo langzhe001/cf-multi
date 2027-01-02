@@ -93,6 +93,12 @@ class TokenTemplateUiTest {
 
         val url = TokenTemplate.url("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         assertTrue(page.openAccountUrl("b", url))
+        // /profile/api-tokens is a sensitive path: the second
+        // confirmation shows first and nothing loads until the user
+        // confirms (URL-layer gate, default on).
+        assertFalse(created.getValue("b").loads.contains(url))
+        assertTrue(UiTestSupport.clickText(
+            UiTestSupport.dialogRoot(), "继续进入"))
         assertEquals(url, created.getValue("b").loads.last())
         assertFalse(created.getValue("a").loads.contains(url))
         assertEquals("b", active)

@@ -68,6 +68,18 @@ class WebViewPool(
     /** IdP login intercepted on the current entry: show guidance. */
     private val onThirdPartyLogin: (accountId: String, provider: String) -> Unit =
         { _, _ -> },
+    /**
+     * Sensitive-path navigation intercepted on the current entry:
+     * show the second-confirmation dialog. [proceed] loads the URL
+     * in that entry's WebView and must be invoked at most once, only
+     * after the user confirms (and the one-shot token is granted).
+     */
+    private val onSensitiveNavigation: (
+        accountId: String,
+        url: String,
+        pattern: String,
+        proceed: () -> Unit,
+    ) -> Unit = { _, _, _, _ -> },
     /** A dirty entry was rebuilt on switch: surface the toast copy. */
     private val onDirtyRebuilt: (accountId: String) -> Unit = {},
     private val extraAllowedHosts: Set<String> = emptySet(),
@@ -176,6 +188,21 @@ class WebViewPool(
             // navigation was already blocked by ProfileWebView.
             if (accountId != currentId) return
             this@WebViewPool.onThirdPartyLogin(accountId, provider)
+        }
+
+        override fun onSensitiveNavigation(
+            accountId: String,
+            url: String,
+            pattern: String,
+            proceed: () -> Unit,
+        ) {
+            // Same rule as IdP: only the visible account may prompt.
+            // A background entry's sensitive navigation stays blocked
+            // (proceed dropped); switching to it does not resurrect
+            // the request, the user navigates again in the open.
+            if (accountId != currentId) return
+            this@WebViewPool.onSensitiveNavigation(
+                accountId, url, pattern, proceed)
         }
     }
 

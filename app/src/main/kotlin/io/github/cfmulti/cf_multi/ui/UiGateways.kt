@@ -3,6 +3,7 @@ package io.github.cfmulti.cf_multi.ui
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.QuotaSummary
+import io.github.cfmulti.cf_multi.core.SensitiveNavPolicy
 
 /**
  * UI-side view models + gateways.
@@ -55,7 +56,19 @@ data class SettingsUi(
     /** 0 system, 1 light, 2 dark. */
     val themeModeIndex: Int = 0,
     val webViewPoolCap: Int = 4,
+    /** Sensitive-area second confirmation (URL layer), default ON. */
+    val sensitiveNavConfirmEnabled: Boolean = true,
+    /** Custom sensitive patterns; null = defaults, [] = cleared. */
+    val sensitiveNavPatterns: List<String>? = null,
+    /** Page-layer injection skeleton: always false, row disabled. */
+    val sensitivePageLayerInjectionEnabled: Boolean = false,
 ) {
+    /** Effective sensitive patterns: defaults until customized. */
+    val effectiveSensitiveNavPatterns: List<String>
+        get() = sensitiveNavPatterns
+            ?.let { SensitiveNavPolicy.sanitizePatterns(it) }
+            ?: SensitiveNavPolicy.DEFAULT_PATTERNS
+
     companion object {
         const val DEFAULT_DASHBOARD_URL = "https://dash.cloudflare.com/"
     }

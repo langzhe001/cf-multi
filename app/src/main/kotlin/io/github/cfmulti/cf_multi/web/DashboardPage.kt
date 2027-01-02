@@ -1138,12 +1138,10 @@ class DashboardPage(
         grantToken: Boolean,
         proceed: () -> Unit,
     ): Boolean {
-        if (sensitiveGate.consume(
-                accountId, url, System.currentTimeMillis())
-        ) {
-            proceed()
-            return true
-        }
+        // One-shot token is consumed only by ProfileWebView on
+        // shouldOverrideUrlLoading re-entry, never here: consuming
+        // at prompt entry would turn one confirm into a 15s
+        // whitelist for repeated navigations.
         val key = "$accountId\n$url"
         if (sensitiveDialog != null) {
             // One prompt at a time; repeats of the same request are

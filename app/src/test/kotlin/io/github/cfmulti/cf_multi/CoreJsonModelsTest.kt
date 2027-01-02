@@ -323,7 +323,9 @@ class CoreJsonModelsTest {
         assertEquals(
             listOf(
                 "dashboardUrl", "userAgentOverride", "themeModeIndex",
-                "webViewPoolCap",
+                "webViewPoolCap", "sensitiveNavConfirmEnabled",
+                "sensitiveNavPatterns",
+                "sensitivePageLayerInjectionEnabled",
             ),
             s.toJson().keys.toList(),
         )

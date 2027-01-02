@@ -23,7 +23,9 @@ class ResourcesApiTest {
     private class FakeHttp(
         val handler: (ApiRequestSpec) -> ResourcesHttpResponse,
     ) : ResourcesHttpGet {
-        val requests = mutableListOf<ApiRequestSpec>()
+        val requests = java.util.Collections.synchronizedList(
+            mutableListOf<ApiRequestSpec>(),
+        )
         override fun get(request: ApiRequestSpec): ResourcesHttpResponse {
             requests += request
             assertEquals("GET", request.method)

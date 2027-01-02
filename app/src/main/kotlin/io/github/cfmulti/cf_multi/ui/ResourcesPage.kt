@@ -17,13 +17,17 @@ import android.widget.TextView
 import android.webkit.WebView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.PrefetchPlanner
 import io.github.cfmulti.cf_multi.core.QuotaLimits
 import io.github.cfmulti.cf_multi.core.QuotaStatus
 import io.github.cfmulti.cf_multi.core.ResourceSection
 import io.github.cfmulti.cf_multi.core.ResourcesSnapshot
 import io.github.cfmulti.cf_multi.core.ResourcesStore
 import io.github.cfmulti.cf_multi.core.StoredCredentialKind
+import io.github.cfmulti.cf_multi.importing.AccountFetch
 import io.github.cfmulti.cf_multi.importing.AccountUsage
+import io.github.cfmulti.cf_multi.importing.UsageCachePolicy
+import io.github.cfmulti.cf_multi.importing.UsageStore
 import io.github.cfmulti.cf_multi.importing.GraphqlHttpClient
 import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
 import io.github.cfmulti.cf_multi.importing.ResourcesApi
@@ -101,6 +105,10 @@ class ResourcesPage(
     private val paletteProvider: () -> CfTheme.Palette,
     private val api: ResourcesApi = ResourcesApi(ResourcesHttpClient),
     private val usageApi: GraphqlUsageApi = GraphqlUsageApi(GraphqlHttpClient),
+    /** Persisted usage cache (usage.v1); null = memory-only usage
+     *  (tests). Production passes the encrypted store so prefetched
+     *  usage renders on entry and refresh results persist. */
+    private val usageStore: UsageStore? = null,
     private val onBack: () -> Unit = {},
     /**
      * Open [url] in this account's isolated WebView (host wiring).
@@ -137,7 +145,9 @@ class ResourcesPage(
     private class AccountState {
         var snapshot: ResourcesSnapshot? = null
         var snapshotLoadStarted: Boolean = false
-        /** GraphQL usage, memory-only; null until a refresh fetches it. */
+        /** GraphQL usage: loaded from usage.v1 cache on entry,
+         *  replaced by refresh results (degraded results never
+         *  overwrite a good cache, in memory or on disk). */
         var usage: AccountUsage? = null
         var loading: Boolean = false
         var statusLine: String? = null
@@ -282,8 +292,17 @@ class ResourcesPage(
             } catch (_: Exception) {
                 null
             }
+            val cachedUsage = try {
+                usageStore?.load(id)
+            } catch (_: Exception) {
+                null
+            }
             activity.runOnUiThread {
                 if (st.snapshot == null) st.snapshot = loaded
+                // Prefetched/cached usage renders immediately with
+                // its honest age; auto-refresh then only fires
+                // when it is actually stale.
+                if (st.usage == null) st.usage = cachedUsage
                 if (!st.tokenStateLoaded) {
                     st.tokenTail4 = tail
                     st.tokenStateLoaded = true
@@ -454,15 +473,55 @@ class ResourcesPage(
             var error: String? = null
             var fresh: ResourcesSnapshot? = null
             var freshUsage: AccountUsage? = null
+            var degradedKeptOld = false
             try {
-                fresh = api.fetchAll(token, id, cfAccountId)
-                store.saveSnapshot(fresh)
-                // Usage is per-section isolated inside fetchUsage; a
-                // failure here must not lose the saved snapshot.
-                freshUsage = try {
-                    usageApi.fetchUsage(token, cfAccountId)
-                } catch (_: Exception) {
-                    null
+                // Resources + usage sections in parallel under one
+                // gate (cap 4/account, 429 stops launching).
+                val fetched = AccountFetch.fetch(
+                    api, usageApi, token, id, cfAccountId,
+                )
+                // Degraded (429 / entirely failed) snapshot never
+                // overwrites the good cache — same guard as
+                // prefetch; old data stays on screen and on disk.
+                val fetchedSnapshot = fetched.snapshot
+                if (fetchedSnapshot != null) {
+                    val existingSnapshot = try {
+                        store.loadSnapshot(id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (PrefetchPlanner.shouldSave(
+                            fetchedSnapshot, existingSnapshot != null,
+                        )
+                    ) {
+                        fresh = fetchedSnapshot
+                        store.saveSnapshot(fetchedSnapshot)
+                    } else {
+                        degradedKeptOld = true
+                    }
+                }
+                // Usage failure must not lose the saved snapshot;
+                // a rate-limited/entirely-failed usage result never
+                // overwrites the good cache (disk or memory).
+                val fetchedUsage = fetched.usage
+                if (fetchedUsage != null) {
+                    val existing = try {
+                        usageStore?.load(id)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (UsageCachePolicy.shouldSave(
+                            fetchedUsage, existing != null,
+                        )
+                    ) {
+                        freshUsage = fetchedUsage
+                        try {
+                            usageStore?.save(id, fetchedUsage)
+                        } catch (_: Exception) {
+                        }
+                    } else if (existing != null) {
+                        degradedKeptOld = true
+                    }
                 }
                 if (saveOptIn) {
                     store.saveToken(
@@ -486,8 +545,11 @@ class ResourcesPage(
                     st.tokenDraft = ""
                     // Pull success auto-collapses the Token section.
                     st.tokenExpanded = false
-                    st.statusLine =
+                    st.statusLine = if (degradedKeptOld) {
+                        "刷新受限（限流或网络失败），已保留上次数据"
+                    } else {
                         "已更新 ${formatTime(System.currentTimeMillis())}"
+                    }
                 } else {
                     // Failure keeps the Token section expanded (when
                     // the pull started there) with the draft intact;

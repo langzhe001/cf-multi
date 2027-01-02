@@ -1,6 +1,9 @@
 package io.github.cfmulti.cf_multi.importing
 
+import io.github.cfmulti.cf_multi.core.ParallelFetch
+import io.github.cfmulti.cf_multi.core.ParallelSections
 import io.github.cfmulti.cf_multi.core.ResourceSectionError
+import io.github.cfmulti.cf_multi.core.SectionGate
 import io.github.cfmulti.cf_multi.core.ResourceSectionErrorKind
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -324,6 +327,10 @@ class GraphqlUsageApi(
         token: String,
         cloudflareAccountId: String,
         nowMillis: Long = System.currentTimeMillis(),
+        /** Shared per-account gate (see ResourcesApi.fetchAll):
+         *  usage sections share the in-flight cap and 429 trip
+         *  with the resources sections of the same refresh. */
+        gate: SectionGate = SectionGate(),
     ): AccountUsage {
         val shape = validateApiTokenShape(token)
         val accountOk = ACCOUNT_ID_PATTERN.matches(cloudflareAccountId)
@@ -384,7 +391,7 @@ class GraphqlUsageApi(
         val storageDateLabel =
             "近30天内最新（UTC 日期 $date30Start 至 $today）"
 
-        fun section(
+        fun fetchSection(
             label: String,
             period: String,
             source: String,
@@ -395,9 +402,6 @@ class GraphqlUsageApi(
             dataset: String,
             aggregate: (List<Map<*, *>>) -> List<UsageLine>,
         ): UsageSection {
-            if (!shape.valid || !accountOk) {
-                return blocked(label, period, source, key, window)
-            }
             return when (val r = postGraphql(token, query, variables)) {
                 is GraphqlResult.Err -> UsageSection(
                     label, period, source, error = r.error,
@@ -426,16 +430,52 @@ class GraphqlUsageApi(
             }
         }
 
+        // Each section is a job; jobs run in parallel under the
+        // gate and merge back in declaration order (deterministic).
+        fun section(
+            label: String,
+            period: String,
+            source: String,
+            key: String,
+            window: UsageWindow?,
+            query: String,
+            variables: Map<String, String>,
+            dataset: String,
+            aggregate: (List<Map<*, *>>) -> List<UsageLine>,
+        ): () -> UsageSection = {
+            if (!shape.valid || !accountOk) {
+                blocked(label, period, source, key, window)
+            } else {
+                gate.execute(
+                    skipped = {
+                        UsageSection(
+                            label, period, source,
+                            error = ParallelFetch.skippedAfterRateLimit(),
+                            key = key, window = window,
+                        )
+                    },
+                    detectRateLimited = {
+                        ParallelFetch.isRateLimit(it.error)
+                    },
+                ) {
+                    fetchSection(
+                        label, period, source, key, window,
+                        query, variables, dataset, aggregate,
+                    )
+                }
+            }
+        }
+
         fun vars(start: String, endV: String): Map<String, String> = linkedMapOf(
             "accountTag" to cloudflareAccountId,
             "start" to start,
             "end" to endV,
         )
 
-        val sections = mutableListOf<UsageSection>()
+        val jobs = mutableListOf<() -> UsageSection>()
         // Workers invocations (datetime windows).
         for ((window, start, period) in dateTimeWindows) {
-            sections += section(
+            jobs += section(
                 "Workers 请求量", period, "workersInvocationsAdaptive",
                 "workers", window,
                 GraphqlTemplates.WORKERS,
@@ -451,7 +491,7 @@ class GraphqlUsageApi(
         }
         // KV operations by actionType (read/write/delete/list).
         for ((window, startD, period) in dateWindows) {
-            sections += section(
+            jobs += section(
                 "KV 操作", period, "kvOperationsAdaptiveGroups",
                 "kv_ops", window,
                 GraphqlTemplates.KV_OPERATIONS, vars(startD, today),
@@ -459,7 +499,7 @@ class GraphqlUsageApi(
             ) { rows -> actionTypeLines(rows) }
         }
         // KV storage: latest day per namespace, summed. window=null.
-        sections += section(
+        jobs += section(
             "KV 存储（最新）", storageDateLabel, "kvStorageAdaptiveGroups",
             "kv_storage", null,
             GraphqlTemplates.KV_STORAGE, vars(date30Start, today),
@@ -473,7 +513,7 @@ class GraphqlUsageApi(
         }
         // D1 rows read/written (+ query counts).
         for ((window, startD, period) in dateWindows) {
-            sections += section(
+            jobs += section(
                 "D1 行读/行写", period, "d1AnalyticsAdaptiveGroups",
                 "d1_rows", window,
                 GraphqlTemplates.D1_ROWS, vars(startD, today),
@@ -487,7 +527,7 @@ class GraphqlUsageApi(
                 )
             }
         }
-        sections += UsageSection(
+        jobs += { UsageSection(
             "D1 存储", "—", "d1StorageAdaptiveGroups",
             lines = listOf(
                 UsageLine(
@@ -498,10 +538,10 @@ class GraphqlUsageApi(
                 ),
             ),
             key = "d1_storage", window = null,
-        )
+        ) }
         // R2 operations by actionType (datetime windows).
         for ((window, start, period) in dateTimeWindows) {
-            sections += section(
+            jobs += section(
                 "R2 操作", period, "r2OperationsAdaptiveGroups",
                 "r2_ops", window,
                 GraphqlTemplates.R2_OPERATIONS,
@@ -510,7 +550,7 @@ class GraphqlUsageApi(
             ) { rows -> actionTypeLines(rows) }
         }
         // R2 storage: latest snapshot per bucket, summed. window=null.
-        sections += section(
+        jobs += section(
             "R2 存储（最新）", "近30天内最新快照", "r2StorageAdaptiveGroups",
             "r2_storage", null,
             GraphqlTemplates.R2_STORAGE,
@@ -525,7 +565,7 @@ class GraphqlUsageApi(
                 UsageLine("未完成分片上传", latest.sumField("max", "uploadCount")),
             )
         }
-        sections += UsageSection(
+        jobs += { UsageSection(
             "Pages Functions 请求量", "—", "pagesFunctionsInvocationsAdaptiveGroups",
             lines = listOf(
                 UsageLine(
@@ -535,43 +575,73 @@ class GraphqlUsageApi(
                 ),
             ),
             key = "pages", window = null,
-        )
+        ) }
 
-        // Hourly Workers trend: one extra POST, fully isolated —
-        // its failure lands in hourlyError, never in a section.
-        var hourlyWorkers: List<HourlyPoint> = emptyList()
-        var hourlyError: ResourceSectionError? = null
-        var hourlyTruncated = false
-        if (!shape.valid || !accountOk) {
-            hourlyError = blockedError
-        } else {
-            when (
-                val r = postGraphql(
-                    token, GraphqlTemplates.WORKERS_HOURLY,
-                    vars(utcDateTime(end - DAY_MILLIS), utcDateTime(end)),
-                )
+        // Hourly Workers trend: one extra POST as a parallel job
+        // under the same gate, fully isolated — its failure lands
+        // in hourlyError, never in a section.
+        data class HourlyOutcome(
+            val points: List<HourlyPoint>,
+            val error: ResourceSectionError?,
+            val truncated: Boolean,
+        )
+        fun hourlyJob(): HourlyOutcome {
+            if (!shape.valid || !accountOk) {
+                return HourlyOutcome(emptyList(), blockedError, false)
+            }
+            return gate.execute(
+                skipped = {
+                    HourlyOutcome(
+                        emptyList(),
+                        ParallelFetch.skippedAfterRateLimit(), false,
+                    )
+                },
+                detectRateLimited = { ParallelFetch.isRateLimit(it.error) },
             ) {
-                is GraphqlResult.Err -> hourlyError = r.error
-                is GraphqlResult.Ok -> {
-                    val rows = extractRows(r.root, "workersInvocationsAdaptive")
-                    if (rows == null) {
-                        hourlyError = ResourceSectionError(
-                            ResourceSectionErrorKind.PARSE,
-                            "GraphQL 响应缺少 data.viewer.accounts[0]." +
-                                "workersInvocationsAdaptive",
+                when (
+                    val r = postGraphql(
+                        token, GraphqlTemplates.WORKERS_HOURLY,
+                        vars(utcDateTime(end - DAY_MILLIS), utcDateTime(end)),
+                    )
+                ) {
+                    is GraphqlResult.Err ->
+                        HourlyOutcome(emptyList(), r.error, false)
+                    is GraphqlResult.Ok -> {
+                        val rows = extractRows(
+                            r.root, "workersInvocationsAdaptive",
                         )
-                    } else {
-                        hourlyTruncated = rows.size >= ROW_LIMIT
-                        hourlyWorkers = bucketHourlyWorkers(rows, end)
+                        if (rows == null) {
+                            HourlyOutcome(
+                                emptyList(),
+                                ResourceSectionError(
+                                    ResourceSectionErrorKind.PARSE,
+                                    "GraphQL 响应缺少 " +
+                                        "data.viewer.accounts[0]." +
+                                        "workersInvocationsAdaptive",
+                                ),
+                                false,
+                            )
+                        } else {
+                            HourlyOutcome(
+                                bucketHourlyWorkers(rows, end), null,
+                                rows.size >= ROW_LIMIT,
+                            )
+                        }
                     }
                 }
             }
         }
+        val results = ParallelSections.runAll(
+            jobs.map { job -> { job() as Any } } +
+                listOf<() -> Any>({ hourlyJob() }),
+        )
+        val sections = results.dropLast(1).map { it as UsageSection }
+        val hourly = results.last() as HourlyOutcome
         return AccountUsage(
             cloudflareAccountId, nowMillis, sections,
-            hourlyWorkers = hourlyWorkers,
-            hourlyError = hourlyError,
-            hourlyTruncated = hourlyTruncated,
+            hourlyWorkers = hourly.points,
+            hourlyError = hourly.error,
+            hourlyTruncated = hourly.truncated,
         )
     }
 

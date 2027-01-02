@@ -20,7 +20,9 @@ class GraphqlUsageTest {
     private class FakePost(
         val handler: (GraphqlRequestSpec) -> ResourcesHttpResponse,
     ) : GraphqlHttpPost {
-        val requests = mutableListOf<GraphqlRequestSpec>()
+        val requests = java.util.Collections.synchronizedList(
+            mutableListOf<GraphqlRequestSpec>(),
+        )
         override fun post(request: GraphqlRequestSpec): ResourcesHttpResponse {
             requests += request
             assertEquals("POST", request.method)

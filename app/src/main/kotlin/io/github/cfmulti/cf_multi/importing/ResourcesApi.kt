@@ -1,5 +1,7 @@
 package io.github.cfmulti.cf_multi.importing
 
+import io.github.cfmulti.cf_multi.core.ParallelFetch
+import io.github.cfmulti.cf_multi.core.ParallelSections
 import io.github.cfmulti.cf_multi.core.ResourceAccountRef
 import io.github.cfmulti.cf_multi.core.ResourceD1Database
 import io.github.cfmulti.cf_multi.core.ResourceDnsRecord
@@ -13,6 +15,7 @@ import io.github.cfmulti.cf_multi.core.ResourceUser
 import io.github.cfmulti.cf_multi.core.ResourceWorkerScript
 import io.github.cfmulti.cf_multi.core.ResourceZone
 import io.github.cfmulti.cf_multi.core.ResourcesSnapshot
+import io.github.cfmulti.cf_multi.core.SectionGate
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
@@ -273,34 +276,90 @@ class ResourcesApi(
         cloudflareAccountId: String?,
         includeDns: Boolean = true,
         nowMillis: Long = System.currentTimeMillis(),
+        /** Shared per-account gate: pass the same instance to the
+         *  usage fetch of this refresh so resources + usage share
+         *  the in-flight cap and the 429 stop-launching trip. */
+        gate: SectionGate = SectionGate(),
     ): ResourcesSnapshot {
-        val (user, userError) = fetchUser(token)
-        val accounts = fetchAccounts(token)
-        val zones = fetchZones(token, cloudflareAccountId)
-        val dnsByZone: Map<String, ResourceSection<ResourceDnsRecord>> =
-            if (!includeDns) {
-                emptyMap()
-            } else {
-                zones.items.take(maxDnsZones).associate { zone ->
-                    zone.id to fetchDnsRecords(token, zone.id)
-                }
-            }
+        // Independent sections in parallel under the gate (cap +
+        // 429 stop, core/ParallelFetch.kt); merge order below is
+        // fixed regardless of completion order. DNS depends on the
+        // zones result, so it runs as a second parallel wave.
+        fun <T> gatedSection(
+            fetch: () -> ResourceSection<T>,
+        ): ResourceSection<T> = gate.execute(
+            skipped = {
+                ResourceSection<T>(
+                    error = ParallelFetch.skippedAfterRateLimit(),
+                )
+            },
+            detectRateLimited = { ParallelFetch.isRateLimit(it.error) },
+            block = fetch,
+        )
         val noAccount = ResourceSectionError(
             ResourceSectionErrorKind.PARSE,
             "未选择 Cloudflare account id，未拉取账号级资源",
         )
         fun <T> accountSection(
             fetch: (String) -> ResourceSection<T>,
-        ): ResourceSection<T> =
+        ): () -> ResourceSection<T> = {
             if (cloudflareAccountId.isNullOrBlank()) {
                 ResourceSection(error = noAccount)
             } else {
-                fetch(cloudflareAccountId)
+                gatedSection { fetch(cloudflareAccountId) }
             }
-        val workers = accountSection { fetchWorkers(token, it) }
-        val kv = accountSection { fetchKvNamespaces(token, it) }
-        val d1 = accountSection { fetchD1Databases(token, it) }
-        val r2 = accountSection { fetchR2Buckets(token, it) }
+        }
+        val wave = ParallelSections.runAll(
+            listOf<() -> Any?>(
+                {
+                    gate.execute(
+                        skipped = {
+                            null to ParallelFetch.skippedAfterRateLimit()
+                        },
+                        detectRateLimited = {
+                            ParallelFetch.isRateLimit(it.second)
+                        },
+                    ) { fetchUser(token) }
+                },
+                { gatedSection { fetchAccounts(token) } },
+                { gatedSection { fetchZones(token, cloudflareAccountId) } },
+                accountSection { fetchWorkers(token, it) },
+                accountSection { fetchKvNamespaces(token, it) },
+                accountSection { fetchD1Databases(token, it) },
+                accountSection { fetchR2Buckets(token, it) },
+            ),
+        )
+        @Suppress("UNCHECKED_CAST")
+        val userPair =
+            wave[0] as Pair<ResourceUser?, ResourceSectionError?>
+        val (user, userError) = userPair
+        @Suppress("UNCHECKED_CAST")
+        val accounts = wave[1] as ResourceSection<ResourceAccountRef>
+        @Suppress("UNCHECKED_CAST")
+        val zones = wave[2] as ResourceSection<ResourceZone>
+        @Suppress("UNCHECKED_CAST")
+        val workers = wave[3] as ResourceSection<ResourceWorkerScript>
+        @Suppress("UNCHECKED_CAST")
+        val kv = wave[4] as ResourceSection<ResourceKvNamespace>
+        @Suppress("UNCHECKED_CAST")
+        val d1 = wave[5] as ResourceSection<ResourceD1Database>
+        @Suppress("UNCHECKED_CAST")
+        val r2 = wave[6] as ResourceSection<ResourceR2Bucket>
+        val dnsZones = if (includeDns) {
+            zones.items.take(maxDnsZones)
+        } else {
+            emptyList()
+        }
+        val dnsSections = ParallelSections.runAll(
+            dnsZones.map { zone ->
+                { gatedSection { fetchDnsRecords(token, zone.id) } }
+            },
+        )
+        // Zone order preserved: deterministic merge.
+        val dnsByZone: Map<String, ResourceSection<ResourceDnsRecord>> =
+            dnsZones.mapIndexed { index, zone ->
+                zone.id to dnsSections[index]
+            }.toMap()
         val snapshot = ResourcesSnapshot(
             localAccountId = localAccountId,
             cloudflareAccountId = cloudflareAccountId,

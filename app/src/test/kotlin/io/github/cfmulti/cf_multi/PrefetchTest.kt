@@ -341,7 +341,7 @@ class PrefetchTest {
             loadToken = { "tok-$it" },
             snapshotFetchedAt = { fetchedAt[it] },
             saveSnapshot = { saved += it },
-            fetchSnapshot = { token, localId, cfId ->
+            fetchSnapshot = { token, localId, cfId, _ ->
                 fetched += Triple(token, localId, cfId)
                 snapshot(localId)
             },
@@ -369,7 +369,7 @@ class PrefetchTest {
             loadToken = { "tok" },
             snapshotFetchedAt = { null },
             saveSnapshot = {},
-            fetchSnapshot = { _, localId, _ -> snapshot(localId) },
+            fetchSnapshot = { _, localId, _, _ -> snapshot(localId) },
             clock = { now },
             schedule = scheduler.schedule,
         )
@@ -390,7 +390,7 @@ class PrefetchTest {
             // Existing (stale) cache present.
             snapshotFetchedAt = { now - 11 * minute },
             saveSnapshot = { saved += it },
-            fetchSnapshot = { _, localId, _ ->
+            fetchSnapshot = { _, localId, _, _ ->
                 fetchCount++
                 snapshot(
                     localId,
@@ -430,7 +430,7 @@ class PrefetchTest {
             loadToken = { token },
             snapshotFetchedAt = { fetchedAt },
             saveSnapshot = {},
-            fetchSnapshot = { _, localId, _ ->
+            fetchSnapshot = { _, localId, _, _ ->
                 fetchCount++
                 snapshot(localId)
             },
@@ -464,7 +464,7 @@ class PrefetchTest {
             loadToken = { "tok" },
             snapshotFetchedAt = { null },
             saveSnapshot = { saved += it.localAccountId },
-            fetchSnapshot = { _, localId, _ ->
+            fetchSnapshot = { _, localId, _, _ ->
                 if (localId == "bad") throw RuntimeException("boom")
                 snapshot(localId)
             },
@@ -487,7 +487,7 @@ class PrefetchTest {
             loadToken = { "tok" },
             snapshotFetchedAt = { null },
             saveSnapshot = {},
-            fetchSnapshot = { _, localId, _ ->
+            fetchSnapshot = { _, localId, _, _ ->
                 fetchCount++
                 snapshot(localId)
             },
@@ -518,7 +518,7 @@ class PrefetchTest {
             loadToken = { "tok" },
             snapshotFetchedAt = { null },
             saveSnapshot = { saved += it },
-            fetchSnapshot = { _, localId, _ ->
+            fetchSnapshot = { _, localId, _, _ ->
                 engine.shutdown() // activity destroyed mid-fetch
                 snapshot(localId)
             },
@@ -531,7 +531,7 @@ class PrefetchTest {
     }
 
     @Test
-    fun engineUsageSeamRateLimitMarksBackoff() {
+    fun engineUsageRateLimitMarksBackoff() {
         val scheduler = FakeScheduler()
         val saved = mutableListOf<String>()
         val engine = PrefetchEngine(
@@ -540,8 +540,8 @@ class PrefetchTest {
             loadToken = { "tok" },
             snapshotFetchedAt = { null },
             saveSnapshot = { saved += it.localAccountId },
-            fetchSnapshot = { _, localId, _ -> snapshot(localId) },
-            fetchUsageRateLimited = { _, _ -> true },
+            fetchSnapshot = { _, localId, _, _ -> snapshot(localId) },
+            prefetchUsage = { _, _, _, _ -> true },
             clock = { now },
             schedule = scheduler.schedule,
         )

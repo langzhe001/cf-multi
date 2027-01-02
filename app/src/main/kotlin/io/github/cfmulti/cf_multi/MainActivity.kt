@@ -44,7 +44,11 @@ import io.github.cfmulti.cf_multi.importing.ImportTokenStore
 import io.github.cfmulti.cf_multi.importing.MetadataAccount
 import io.github.cfmulti.cf_multi.importing.PassphraseCrypto
 import io.github.cfmulti.cf_multi.importing.ProfileCookieSink
+import io.github.cfmulti.cf_multi.importing.GraphqlHttpClient
+import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
 import io.github.cfmulti.cf_multi.importing.ResourcesApi
+import io.github.cfmulti.cf_multi.importing.UsageCachePolicy
+import io.github.cfmulti.cf_multi.importing.UsageStore
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.ui.AccountGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
@@ -891,6 +895,7 @@ class MainActivity : Activity() {
         val templateManager = io.github.cfmulti.cf_multi.ui.template.TemplateManager(
             io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv))
         val fingerprintStore = FingerprintStore(kv)
+        val usageStore = UsageStore(kv)
         fingerprintStore.load()
         fingerprintStore.onChanged = { accountId ->
             (dashboardPage as? DashboardPage)?.markDirty(accountId)
@@ -930,6 +935,7 @@ class MainActivity : Activity() {
                 try { vaultStore.remove(id) } catch (e: Exception) { }
                 try { resourcesStore.deleteAllForAccount(id) }
                 catch (e: Exception) { }
+                try { usageStore.delete(id) } catch (e: Exception) { }
                 try { fingerprintStore.remove(id) } catch (e: Exception) { }
             }
             override fun reorder(orderedIds: List<String>) =
@@ -1181,6 +1187,7 @@ class MainActivity : Activity() {
                     "resources" -> ResourcesPage(
                         activity = this, account = account,
                         store = resourcesStore,
+                        usageStore = usageStore,
                         paletteProvider = { palette() },
                         onBack = { closeOverlay() },
                         onCreateToken = { acct, url ->
@@ -1276,13 +1283,30 @@ class MainActivity : Activity() {
             templateManager = templateManager,
             prefetchFactory = {
                 val api = ResourcesApi(ResourcesHttpClient)
+                val usageApi = GraphqlUsageApi(GraphqlHttpClient)
                 PrefetchEngine.createDefault(
                     accounts = { accountStore.accounts },
                     hasSavedToken = { id -> try { resourcesStore.hasSavedToken(id) } catch (e: Exception) { false } },
                     loadToken = { id -> try { resourcesStore.loadToken(id) } catch (e: Exception) { null } },
                     snapshotFetchedAt = { id -> try { resourcesStore.loadSnapshot(id)?.fetchedAtMillis } catch (e: Exception) { null } },
                     saveSnapshot = { snapshot -> resourcesStore.saveSnapshot(snapshot) },
-                    fetchSnapshot = { token, localId, cfId -> api.fetchAll(token, localId, cfId) },
+                    fetchSnapshot = { token, localId, cfId, gate ->
+                        api.fetchAll(token, localId, cfId, gate = gate)
+                    },
+                    usageFetchedAt = { id ->
+                        try { usageStore.load(id)?.fetchedAtMillis }
+                        catch (e: Exception) { null }
+                    },
+                    prefetchUsage = { token, localId, cfId, gate ->
+                        val usage = usageApi.fetchUsage(token, cfId, gate = gate)
+                        val existing = try { usageStore.load(localId) }
+                            catch (e: Exception) { null }
+                        if (UsageCachePolicy.shouldSave(usage, existing != null)) {
+                            try { usageStore.save(localId, usage) }
+                            catch (e: Exception) { }
+                        }
+                        UsageCachePolicy.isRateLimited(usage)
+                    },
                 )
             },
         )

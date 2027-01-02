@@ -31,14 +31,16 @@ import java.util.concurrent.TimeUnit
  *    call; it is never logged, persisted anywhere new, or put in any
  *    state object / toString.
  *
- * GraphQL usage: the resources page also fetches GraphQL usage on
- * manual refresh, but that result is memory-only in the page
- * (`AccountState.usage`, never persisted). Prefetching it here would
- * burn GraphQL quota (several datasets per account) and raise 429
- * risk for data that would be thrown away, so the production wiring
- * deliberately does NOT fetch usage. [PrefetchEngine] accepts an
- * optional usage seam for the day usage gains a persisted cache; until
- * then only the persisted snapshot is prefetched.
+ * GraphQL usage: since v0.7.7 usage has a persisted encrypted
+ * cache (`usage.v1`, importing/UsageStore.kt), so prefetch fetches
+ * it too — resources sections and usage sections in parallel under
+ * one shared [SectionGate] (per-account cap 4, global cap 8, first
+ * 429 stops launching new sections; core/ParallelFetch.kt). Only
+ * the stale half is fetched: a fresh snapshot with stale usage
+ * fetches usage only, and vice versa. The usage seam returns
+ * whether usage was rate-limited; persisting (with the
+ * degraded-never-overwrites-good-cache guard) is the wiring's job,
+ * mirroring [PrefetchPlanner.shouldSave] for the snapshot.
  *
  * Failure posture (background work must never make things worse):
  *  - Per-account isolation: one account throwing never stops others,
@@ -72,6 +74,10 @@ data class PrefetchCandidate(
     /** [ResourcesSnapshot.fetchedAtMillis] of the cached snapshot,
      *  or null when there is none. */
     val snapshotFetchedAtMillis: Long?,
+    /** Fetch time of the cached GraphQL usage (`usage.v1`), or
+     *  null when there is none. Only consulted when the planner is
+     *  told usage is tracked (production wiring fetches it). */
+    val usageFetchedAtMillis: Long? = null,
 )
 
 enum class PrefetchSkipReason {
@@ -167,6 +173,10 @@ object PrefetchPlanner {
         nowMillis: Long,
         inFlight: Set<String> = emptySet(),
         backoffUntilByAccount: Map<String, Long> = emptyMap(),
+        /** True when usage is prefetched too: an account is then
+         *  eligible when EITHER cache is stale, fresh only when
+         *  both are fresh. */
+        usageTracked: Boolean = false,
     ): PrefetchPlan {
         val jobs = mutableListOf<PrefetchJob>()
         val skipped = mutableListOf<PrefetchSkipped>()
@@ -181,7 +191,9 @@ object PrefetchPlanner {
                 id in inFlight -> PrefetchSkipReason.IN_FLIGHT
                 isBackedOff(backoffUntilByAccount[id], nowMillis) ->
                     PrefetchSkipReason.RATE_LIMIT_BACKOFF
-                !isStale(candidate.snapshotFetchedAtMillis, nowMillis) ->
+                !isStale(candidate.snapshotFetchedAtMillis, nowMillis) &&
+                    (!usageTracked ||
+                        !isStale(candidate.usageFetchedAtMillis, nowMillis)) ->
                     PrefetchSkipReason.FRESH
                 else -> null
             }
@@ -320,19 +332,24 @@ class PrefetchEngine(
     private val snapshotFetchedAt: (String) -> Long?,
     private val saveSnapshot: (ResourcesSnapshot) -> Unit,
     /** Blocking fetch of one account's snapshot (ResourcesApi.fetchAll
-     *  in production). Called on a pool thread, never the UI thread. */
+     *  in production, sections parallel under [SectionGate]).
+     *  Called on a pool thread, never the UI thread. */
     private val fetchSnapshot: (
-        token: String, localAccountId: String, cloudflareAccountId: String,
+        token: String, localAccountId: String,
+        cloudflareAccountId: String, gate: SectionGate,
     ) -> ResourcesSnapshot,
+    /** Fetch time of the cached usage, or null. Consulted only
+     *  when [prefetchUsage] is wired. */
+    private val usageFetchedAt: (String) -> Long? = { null },
     /**
-     * Optional GraphQL-usage fetch; returns true when usage was
-     * rate-limited. Null in production today — usage is memory-only
-     * in the page, so prefetching it would discard the result (see
-     * file header). Wire it only together with a persisted usage
-     * cache; its failure never loses the saved snapshot.
+     * GraphQL-usage fetch + persist (usage.v1 in production);
+     * returns true when usage was rate-limited. Runs concurrently
+     * with the snapshot fetch under the same gate. Its failure
+     * never loses the saved snapshot.
      */
-    private val fetchUsageRateLimited: ((
-        token: String, cloudflareAccountId: String,
+    private val prefetchUsage: ((
+        token: String, localAccountId: String,
+        cloudflareAccountId: String, gate: SectionGate,
     ) -> Boolean)? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     /** Schedule [task] after [delayMillis]; returns a cancel handle.
@@ -402,6 +419,9 @@ class PrefetchEngine(
                     snapshotFetchedAtMillis = runCatching {
                         snapshotFetchedAt(account.id)
                     }.getOrNull(),
+                    usageFetchedAtMillis = runCatching {
+                        usageFetchedAt(account.id)
+                    }.getOrNull(),
                 )
             }
         } catch (_: Exception) {
@@ -411,6 +431,7 @@ class PrefetchEngine(
             candidates, now,
             inFlight = state.inFlightSnapshot(),
             backoffUntilByAccount = state.backoffSnapshot(),
+            usageTracked = prefetchUsage != null,
         )
         lastPlan = plan
         for (job in plan.jobs) {
@@ -448,33 +469,63 @@ class PrefetchEngine(
             val existingFetchedAt = runCatching {
                 snapshotFetchedAt(job.accountId)
             }.getOrNull()
-            if (!PrefetchPlanner.isStale(existingFetchedAt, clock())) return
+            val needSnapshot =
+                PrefetchPlanner.isStale(existingFetchedAt, clock())
+            val usage = prefetchUsage
+            val needUsage = usage != null &&
+                PrefetchPlanner.isStale(
+                    runCatching { usageFetchedAt(job.accountId) }
+                        .getOrNull(),
+                    clock(),
+                )
+            if (!needSnapshot && !needUsage) return
             // Stored-token path only (see header): same ungated
             // loadToken manual refresh uses; never the vault.
             val token = runCatching { loadToken(job.accountId) }
                 .getOrNull() ?: return
-            val fresh = fetchSnapshot(
-                token, job.accountId, job.cloudflareAccountId,
-            )
-            if (PrefetchPlanner.isRateLimited(fresh)) {
+            // Resources + usage halves concurrently under ONE gate:
+            // per-account cap and 429 stop cover both together.
+            // Only the stale half runs; the fresh half's cache is
+            // left untouched.
+            val gate = SectionGate()
+            var fresh: ResourcesSnapshot? = null
+            var usageLimited = false
+            val halves = mutableListOf<() -> Unit>()
+            if (needSnapshot) {
+                halves += {
+                    fresh = fetchSnapshot(
+                        token, job.accountId,
+                        job.cloudflareAccountId, gate,
+                    )
+                }
+            }
+            if (needUsage) {
+                halves += {
+                    // Isolated: usage failure cannot lose the
+                    // snapshot saved below.
+                    usageLimited = runCatching {
+                        usage!!(
+                            token, job.accountId,
+                            job.cloudflareAccountId, gate,
+                        )
+                    }.getOrDefault(false)
+                }
+            }
+            ParallelSections.runAll(halves, maxThreads = 2)
+            val fetched = fresh
+            if ((fetched != null &&
+                    PrefetchPlanner.isRateLimited(fetched)) ||
+                usageLimited || gate.rateLimited
+            ) {
                 state.markRateLimited(job.accountId, clock())
             }
-            if (!shutDown && PrefetchPlanner.shouldSave(
-                    fresh, hasExistingSnapshot = existingFetchedAt != null,
+            if (fetched != null && !shutDown &&
+                PrefetchPlanner.shouldSave(
+                    fetched,
+                    hasExistingSnapshot = existingFetchedAt != null,
                 )
             ) {
-                runCatching { saveSnapshot(fresh) }
-            }
-            // Usage seam (unused in production, see header): isolated
-            // so its failure cannot lose the snapshot saved above.
-            val usage = fetchUsageRateLimited
-            if (usage != null && !shutDown) {
-                val usageLimited = runCatching {
-                    usage(token, job.cloudflareAccountId)
-                }.getOrDefault(false)
-                if (usageLimited) {
-                    state.markRateLimited(job.accountId, clock())
-                }
+                runCatching { saveSnapshot(fetched) }
             }
         } catch (_: Exception) {
             // Per-account isolation: swallow (never log — exception
@@ -513,10 +564,13 @@ class PrefetchEngine(
             snapshotFetchedAt: (String) -> Long?,
             saveSnapshot: (ResourcesSnapshot) -> Unit,
             fetchSnapshot: (
-                token: String, localAccountId: String, cloudflareAccountId: String,
+                token: String, localAccountId: String,
+                cloudflareAccountId: String, gate: SectionGate,
             ) -> ResourcesSnapshot,
-            fetchUsageRateLimited: ((
-                token: String, cloudflareAccountId: String,
+            usageFetchedAt: (String) -> Long? = { null },
+            prefetchUsage: ((
+                token: String, localAccountId: String,
+                cloudflareAccountId: String, gate: SectionGate,
             ) -> Boolean)? = null,
         ): PrefetchEngine {
             val pool = newPool()
@@ -527,7 +581,8 @@ class PrefetchEngine(
                 snapshotFetchedAt = snapshotFetchedAt,
                 saveSnapshot = saveSnapshot,
                 fetchSnapshot = fetchSnapshot,
-                fetchUsageRateLimited = fetchUsageRateLimited,
+                usageFetchedAt = usageFetchedAt,
+                prefetchUsage = prefetchUsage,
                 schedule = defaultScheduler(pool),
                 onShutdown = { pool.shutdownNow() },
             )

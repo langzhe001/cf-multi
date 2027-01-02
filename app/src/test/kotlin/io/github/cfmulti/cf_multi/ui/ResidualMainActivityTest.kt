@@ -142,11 +142,12 @@ class ResidualMainActivityTest {
         context: Context,
         private val probeResult: String,
         val scripts: MutableList<String>,
+        private val liveUrl: String =
+            "https://dash.cloudflare.com/login/two-factor",
     ) : WebView(context) {
         override fun loadUrl(url: String) {}
         // Live-url re-check at inject time reads webView.url.
-        override fun getUrl(): String =
-            "https://dash.cloudflare.com/login/two-factor"
+        override fun getUrl(): String = liveUrl
         override fun evaluateJavascript(
             script: String,
             resultCallback: ValueCallback<String>?,
@@ -228,7 +229,8 @@ class ResidualMainActivityTest {
         val activity = launch()
         val vault = vaultWithTotp(unlocked = true)
         val scripts = mutableListOf<String>()
-        val webView = FakeWebView(activity, "\"weak\"", scripts)
+        val webView = FakeWebView(activity, "\"weak\"", scripts,
+            liveUrl = "https://dash.cloudflare.com/login")
         activity.fillTotp(vault, FakeGate(succeed = true), account,
             webView, "https://dash.cloudflare.com/login")
         // Probe ran, fill did not.

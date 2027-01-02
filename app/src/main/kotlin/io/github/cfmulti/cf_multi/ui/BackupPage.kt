@@ -98,7 +98,6 @@ class BackupSectionController(
     // R.drawable has no upload icon; reuse the download glyph
     // rotated via a wrapper is overkill — ic_storage reads as
     // restore-into-app. Kept as a function so the choice is explicit.
-    private fun R.drawable.ic_storage: Int = R.drawable.ic_storage
 
     /** Collapsed-by-default notes: what is/isn't in the backup. */
     private fun notesBlock(p: CfTheme.Palette): View {

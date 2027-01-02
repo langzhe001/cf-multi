@@ -1247,7 +1247,7 @@ object BackupEngine {
 
     private fun enforcePassphrase(passphrase: CharArray) {
         try {
-            PassphraseEnvelope.enforcePassphrasePolicy(passphrase)
+            PassphraseEnvelope.enforcePassphrasePolicy(String(passphrase))
         } catch (e: NativeCryptoException) {
             throw BackupException(BackupException.WEAK_PASSPHRASE,
                 "passphrase must be at least " +
@@ -1261,7 +1261,7 @@ object BackupEngine {
         salt: ByteArray,
         iterations: Int,
     ): ByteArray = try {
-        PassphraseEnvelope.deriveKey(passphrase, salt, iterations)
+        PassphraseEnvelope.deriveKey(String(passphrase), salt, iterations)
     } catch (e: Exception) {
         throw BackupException(BackupException.AUTH_FAILED,
             "key derivation failed")

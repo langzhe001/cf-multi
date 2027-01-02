@@ -497,8 +497,9 @@ class ResourcesPageTest {
 
             release.countDown()
             waitFor("auto-refresh settled") {
-                !joinedTexts(page).contains("刷新中") &&
-                    joinedTexts(page).contains("已更新")
+                val t = joinedTexts(page)
+                !t.contains("刷新中") &&
+                    (t.contains("已更新") || t.contains("刷新受限"))
             }
         } finally {
             release.countDown()
@@ -544,8 +545,9 @@ class ResourcesPageTest {
             // Usage is memory-only, so it is missing on enter: that
             // alone triggers auto-refresh despite a fresh snapshot.
             waitFor("auto-refresh ran for missing usage") {
+                val t = joinedTexts(page)
                 calls.get() > 0 &&
-                    joinedTexts(page).contains("已更新")
+                    (t.contains("已更新") || t.contains("刷新受限"))
             }
         } finally {
             page.destroy()

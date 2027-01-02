@@ -1,4 +1,4 @@
-# Template system (Slice D, cf-multi v0.7.0)
+# Template system (cf-multi v0.7.0 core, v0.7.2 host+hardening)
 
 WordPress-style swappable UI templates: **pure HTML+CSS, zero JavaScript**,
 fetchable over https, previewed before enabling, with a built-in fallback.
@@ -141,26 +141,51 @@ the allowlisted display values already visible on screen.
   stored copy is hash-verified thereafter, so later host compromise does
   not silently change an enabled theme (no auto-update path exists).
 
-## Wiring TODO (integration slices)
+## Host wiring (v0.7.2)
 
-Not wired in Slice D to avoid conflicts with in-progress
-ResourcesPage/MainActivity/AccountList work. To integrate:
+- Settings > 外观 > 界面模板 opens `TemplateSettingsPage`: status
+  (builtin/custom id, source host only, SHA-256 prefix, pin/signature
+  state), https URL + optional SHA-256 pin + optional Ed25519 key/sig,
+  paste-HTML import, stage -> isolated preview with report -> explicit
+  hash-bound enable (`previewBound()` / `enableStaged(expectedSha256)`,
+  preview and enable are the same bytes or enable refuses), discard,
+  rollback to builtin. Fetch runs off the UI thread; errors are
+  category-mapped, URL query/path/body never displayed or logged.
+- Resources page: enabled custom template renders in a native-chrome
+  主题模板 card above the quota dashboard (label + id/sha + 使用内置
+  always reachable), data refilled on account switch / window change /
+  new usage. Render failure or watchdog timeout hides the WebView and
+  falls back to the built-in dashboard, which is always present.
+- Renderer watchdog: 3s load timeout, main-frame error and
+  render-process-gone are failures with constant reason codes;
+  `shouldInterceptRequest` blocks all network — sole exception is
+  sanitizer-allowed inline `data:image/(png|jpeg|gif|webp);base64`
+  (no network; blocking it would remove template images).
 
-1. Settings entry (new isolated file or SettingsPage edit by owner):
-   URL field + optional SHA-256 pin field → `TemplateFetcher.fetch(url,
-   HttpsTemplateTransport(), pin)` → `manager.stage(candidate)` →
-   preview screen (`TemplateWebViewFactory` + `manager.preview(sample)`)
-   showing `TemplateReport` (stripped items, unknown placeholders, hash,
-   signature status) → Enable / Discard buttons →
-   `enableStaged()` / `discardStaged()`; "Use built-in" →
-   `rollbackToBuiltin()`.
-2. Resources/account surface: build `TemplateData.from(mapOf("note" to …,
-   "email" to …, "cfId" to …, "workersUsed" to …, …))`, render via
-   `manager.renderEnabled(data)`, host the WebView from
-   `TemplateWebViewFactory.create(context)` inside native chrome that
-   labels it as a theme surface. Surface `usedFallback` in logs/UI.
-3. Fetch must run off the UI thread (transport is blocking).
-4. Paste/import path (optional): `TemplateFetcher.validateBody(bytes, null,
-   pin, key, sig)` then same stage/preview/enable flow.
-5. Do **not** add placeholder keys for secrets or bridges; extending
-   `TemplateData.ALLOWED_KEYS` requires a security review note here.
+## Hardening re-review (v0.7.2)
+
+- Encoding: BOM (UTF-8/16/32), NUL/C0/DEL/C1, UTF-7 sequences rejected
+  at validate; strict UTF-8 rejects overlong/surrogate; render strips
+  bidi/control chars as depth defense.
+- Entities/CSS escapes decoded/unescaped BEFORE checks (semicolon-less
+  and legacy entities, `\75rl(`, `expr/**/ession`, `@\69mport`,
+  escaped properties/position values); double-encoding decodes once and
+  re-escapes; CSS values escaping to structural chars rejected.
+- Placeholder second-injection inert: values never re-scanned, never in
+  attributes/style.
+- Fetch: private/loopback/link-local/reserved IP literal hosts rejected
+  in all forms (dotted, short, decimal, hex, octal, IPv6 incl.
+  v4-mapped/NAT64/6to4), localhost/.local rejected, redirect hops fully
+  re-validated; transport resolves host pre-connect and rejects any
+  non-public address (DNS rebinding). Residual TOCTOU: URLConnection
+  re-resolves at connect; pinning the IP would break TLS SNI/cert
+  validation, so TTL-0 rebinding between check and connect is not
+  fully excluded — sanitizer + preview + explicit enable bound impact.
+- DoS caps: nodes 5000, depth 64, attrs/tag 32, attr/style/data-image
+  lengths, text, placeholders 512, CSS rules/declarations/selector,
+  @media nesting 4; excess stripped/truncated into `TemplateReport.limits`.
+- Storage: load/save fully re-validate (size/encoding/pin/sha/id/source
+  URL), tamper fails closed to builtin; stored JSON size-capped.
+- Compatibility notes: data:image base64 must be canonical (no folded
+  whitespace); hrefs to credentialed/private-IP https are stripped;
+  literal `+ADw`-like text may false-positive the UTF-7 guard.

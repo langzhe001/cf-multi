@@ -2,6 +2,8 @@ package io.github.cfmulti.cf_multi.ui.template
 
 import io.github.cfmulti.cf_multi.core.KvStore
 import io.github.cfmulti.cf_multi.core.MiniJson
+import java.io.IOException
+import java.net.InetAddress
 import java.net.URI
 import java.security.KeyFactory
 import java.security.MessageDigest
@@ -49,6 +51,21 @@ object TemplateLimits {
     const val FETCH_CONNECT_TIMEOUT_MS = 5_000
     const val FETCH_READ_TIMEOUT_MS = 10_000
     const val MAX_REDIRECTS = 3
+    // DoS caps: exceeding any of these strips/truncates with a report
+    // entry (TemplateReport.limits), never crashes. Source is already
+    // byte-capped; these bound node/attr/CSS fan-out inside that budget.
+    const val MAX_NODES = 5_000
+    const val MAX_DEPTH = 64
+    const val MAX_ATTRS_PER_TAG = 32
+    const val MAX_ATTR_VALUE_CHARS = 2_048
+    const val MAX_STYLE_ATTR_CHARS = 16 * 1024
+    const val MAX_DATA_IMAGE_CHARS = 128 * 1024
+    const val MAX_TEXT_CHARS = 128 * 1024
+    const val MAX_PLACEHOLDERS = 512
+    const val MAX_CSS_RULES = 512
+    const val MAX_CSS_DECLARATIONS = 1_024
+    const val MAX_SELECTOR_CHARS = 512
+    const val MAX_CSS_NESTING = 4
 }
 
 /** Built-in fallback. Always available, always renders, no network. */
@@ -108,10 +125,14 @@ data class TemplateReport(
     val strippedCss: List<String> = emptyList(),
     val unknownPlaceholders: List<String> = emptyList(),
     val droppedDataKeys: List<String> = emptyList(),
+    /** DoS caps hit while rendering ("limit:depth" etc). Content past a
+     *  cap was stripped/truncated, not rendered. */
+    val limits: List<String> = emptyList(),
 ) {
     val isClean: Boolean
         get() = strippedTags.isEmpty() && strippedAttrs.isEmpty() &&
-            strippedCss.isEmpty() && unknownPlaceholders.isEmpty()
+            strippedCss.isEmpty() && unknownPlaceholders.isEmpty() &&
+            limits.isEmpty()
 }
 
 data class RenderedTemplate(val html: String, val report: TemplateReport)
@@ -154,6 +175,7 @@ object TemplateSanitizer {
         "track", "canvas", "map", "area", "form", "input", "button",
         "select", "textarea", "label", "fieldset", "legend", "datalist",
         "output", "keygen", "menu", "dialog", "portal", "slot",
+        "xmp", "noembed", "noframes", "plaintext",
     )
 
     /** Wrapper tags dropped but children kept (full-document templates). */
@@ -176,9 +198,9 @@ object TemplateSanitizer {
         "low", "high", "optimum", "start",
     )
 
-    private val PLACEHOLDER = Regex("\\{\\{\\s*([A-Za-z][A-Za-z0-9_]*)\\s*\\}\\}")
+    private val PLACEHOLDER = Regex("\\{\\{\\s*([A-Za-z][A-Za-z0-9_]{0,63})\\s*\\}\\}")
     private val DATA_IMAGE = Regex(
-        "^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\\s]+$",
+        "^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$",
         RegexOption.IGNORE_CASE,
     )
 
@@ -190,7 +212,14 @@ object TemplateSanitizer {
         val strippedAttrs = linkedSetOf<String>()
         val strippedCss = linkedSetOf<String>()
         val unknownPlaceholders = linkedSetOf<String>()
+        val limits = linkedSetOf<String>()
         val cssBlocks = mutableListOf<String>()
+        var nodeCount = 0
+        var textChars = 0
+        var placeholderCount = 0
+        // Opens suppressed by the depth cap, so their closers do not
+        // prematurely close a same-named ancestor that was emitted.
+        val suppressed = ArrayDeque<String>()
         val body = StringBuilder()
 
         var i = 0
@@ -203,26 +232,53 @@ object TemplateSanitizer {
 
         fun emitText(raw: String) {
             if (dropDepth > 0) return
+            if (++nodeCount > TemplateLimits.MAX_NODES) {
+                limits += "limit:nodes"
+                return
+            }
+            fun appendPlain(plain: String) {
+                val clean = stripControls(plain)
+                val room = TemplateLimits.MAX_TEXT_CHARS - textChars
+                if (room <= 0) {
+                    if (clean.isNotEmpty()) limits += "limit:text"
+                    return
+                }
+                val kept = if (clean.length > room) {
+                    limits += "limit:text"
+                    clean.take(room)
+                } else clean
+                textChars += kept.length
+                body.append(escapeText(kept))
+            }
             // Placeholders substitute on the RAW text, then everything is
             // escaped in one pass — a value containing {{..}} or markup is
             // inert text, never re-scanned.
             var last = 0
             for (m in PLACEHOLDER.findAll(raw)) {
-                body.append(escapeText(decodeEntities(raw.substring(last, m.range.first))))
+                appendPlain(decodeEntities(raw.substring(last, m.range.first)))
                 val key = m.groupValues[1]
                 val value = data.values[key]
-                if (key in TemplateData.ALLOWED_KEYS && value != null) {
-                    body.append(escapeText(value))
+                if (++placeholderCount > TemplateLimits.MAX_PLACEHOLDERS) {
+                    limits += "limit:placeholders"
+                    appendPlain(m.value) // literal, never substituted
+                } else if (key in TemplateData.ALLOWED_KEYS && value != null) {
+                    // Single pass: value is escaped as-is, never re-scanned
+                    // for {{..}} or markup (second-injection proof).
+                    appendPlain(value)
                 } else {
                     if (key !in TemplateData.ALLOWED_KEYS) unknownPlaceholders += key
                     // Allowlisted but absent -> empty, not an error.
                 }
                 last = m.range.last + 1
             }
-            body.append(escapeText(decodeEntities(raw.substring(last))))
+            appendPlain(decodeEntities(raw.substring(last)))
         }
 
         while (i < n) {
+            if (nodeCount > TemplateLimits.MAX_NODES) {
+                limits += "limit:nodes"
+                break
+            }
             val lt = source.indexOf('<', i)
             if (lt < 0) {
                 emitText(source.substring(i))
@@ -251,6 +307,7 @@ object TemplateSanitizer {
             }
             val inside = source.substring(lt + 1, tagEnd)
             i = tagEnd + 1
+            nodeCount++
             val closing = inside.startsWith("/")
             val selfClosing = inside.trimEnd().endsWith("/")
             val nameMatch = TAG_NAME.find(inside.removePrefix("/").trimStart())
@@ -286,16 +343,18 @@ object TemplateSanitizer {
                     }
                 }
                 tag in DROP_SUBTREE -> {
-                    strippedTags += tag
+                    strippedTags += tag.take(32)
                     if (!closing && !selfClosing && tag !in VOID_LIKE) {
                         dropDepth = 1
                         dropTag = tag
                     }
                 }
-                tag in UNWRAP_TAGS -> strippedTags += tag
-                tag !in ALLOWED_TAGS -> strippedTags += tag // unwrap unknown
+                tag in UNWRAP_TAGS -> strippedTags += tag.take(32)
+                tag !in ALLOWED_TAGS -> strippedTags += tag.take(32) // unwrap unknown
                 closing -> {
-                    if (tag in open) {
+                    if (suppressed.isNotEmpty() && suppressed.last() == tag) {
+                        suppressed.removeLast()
+                    } else if (tag in open) {
                         while (open.isNotEmpty()) {
                             val t = open.removeLast()
                             body.append("</").append(t).append('>')
@@ -304,23 +363,51 @@ object TemplateSanitizer {
                     }
                 }
                 else -> {
-                    val attrs = parseAttrs(attrText)
+                    if (tag !in VOID_TAGS && !selfClosing &&
+                        open.size >= TemplateLimits.MAX_DEPTH
+                    ) {
+                        limits += "limit:depth"
+                        suppressed.addLast(tag)
+                        continue
+                    }
+                    val (attrs, attrsTruncated) = parseAttrs(attrText)
+                    if (attrsTruncated) limits += "limit:attrs"
                     val kept = StringBuilder()
                     val allowed = GLOBAL_ATTRS + (TAG_ATTRS[tag] ?: emptySet()) + "style"
+                    val seenAttrs = mutableSetOf<String>()
                     for ((name, value) in attrs) {
                         val lname = name.lowercase()
+                        val rname = reportAttrName(lname)
+                        // Duplicate attributes: browsers honor the first;
+                        // emitting both would let the second ride along.
+                        if (!seenAttrs.add(lname)) {
+                            strippedAttrs += "$tag.$rname(duplicate)"
+                            continue
+                        }
                         // Event handlers, srcdoc, formaction, xlink:href,
                         // xmlns, data-* : none are allowlisted, all strip.
                         if (lname !in allowed || lname.startsWith("on")) {
-                            strippedAttrs += "$tag.$lname"
+                            strippedAttrs += "$tag.$rname"
                             continue
                         }
-                        if (value.contains("{{")) {
-                            // Placeholders never substitute inside attributes.
-                            strippedAttrs += "$tag.$lname(placeholder)"
+                        val valueCap = when (lname) {
+                            "src" -> TemplateLimits.MAX_DATA_IMAGE_CHARS
+                            "style" -> TemplateLimits.MAX_STYLE_ATTR_CHARS
+                            else -> TemplateLimits.MAX_ATTR_VALUE_CHARS
+                        }
+                        if (value.length > valueCap) {
+                            limits += if (lname == "src") "limit:data-image"
+                            else "limit:attr-value"
+                            strippedAttrs += "$tag.$rname(oversize)"
                             continue
                         }
-                        val decoded = decodeEntities(value)
+                        val decoded = stripControls(decodeEntities(value))
+                        if (value.contains("{{") || decoded.contains("{{")) {
+                            // Placeholders never substitute inside attributes,
+                            // including entity-encoded braces (&#123;&#123;).
+                            strippedAttrs += "$tag.$rname(placeholder)"
+                            continue
+                        }
                         when {
                             lname == "style" -> {
                                 val (clean, dropped) = CssSanitizer.sanitizeDeclarations(decoded)
@@ -344,7 +431,7 @@ object TemplateSanitizer {
                                 if (NUMERIC_VALUE.matches(decoded.trim())) {
                                     kept.append(' ').append(lname).append("=\"")
                                         .append(decoded.trim()).append('"')
-                                } else strippedAttrs += "$tag.$lname"
+                                } else strippedAttrs += "$tag.$rname"
                             }
                             lname == "open" || lname == "reversed" ->
                                 kept.append(' ').append(lname)
@@ -371,7 +458,9 @@ object TemplateSanitizer {
         }
         while (open.isNotEmpty()) body.append("</").append(open.removeLast()).append('>')
 
-        val css = cssBlocks.joinToString("\n").take(TemplateLimits.MAX_CSS_CHARS)
+        val joinedCss = cssBlocks.joinToString("\n")
+        if (joinedCss.length > TemplateLimits.MAX_CSS_CHARS) limits += "limit:css-size"
+        val css = joinedCss.take(TemplateLimits.MAX_CSS_CHARS)
         val html = buildString {
             append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
             append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
@@ -389,6 +478,7 @@ object TemplateSanitizer {
             TemplateReport(
                 strippedTags.toList(), strippedAttrs.toList(),
                 strippedCss.toList(), unknownPlaceholders.toList(),
+                limits = limits.toList(),
             ),
         )
     }
@@ -414,7 +504,9 @@ object TemplateSanitizer {
         return -1
     }
 
-    private fun parseAttrs(text: String): List<Pair<String, String>> {
+    /** Parse at most [TemplateLimits.MAX_ATTRS_PER_TAG] attrs; second
+     *  return value flags truncation (rest of the tag is ignored). */
+    private fun parseAttrs(text: String): Pair<List<Pair<String, String>>, Boolean> {
         val out = mutableListOf<Pair<String, String>>()
         var j = 0
         while (j < text.length) {
@@ -443,9 +535,30 @@ object TemplateSanitizer {
                     value = text.substring(vs, j)
                 }
             }
+            if (out.size >= TemplateLimits.MAX_ATTRS_PER_TAG) return out to true
             out += name to value
         }
-        return out
+        return out to false
+    }
+
+    /** Report-safe attr name: bounded, no attacker-chosen free text. */
+    private fun reportAttrName(name: String): String =
+        name.take(32).map { c ->
+            if (c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '_' || c == ':') c else '?'
+        }.joinToString("")
+
+    /** Strip NUL/C0 (except tab/LF/CR), DEL, C1, BOM and bidi controls.
+     *  Applied to every emitted text/attr value even if the source never
+     *  went through validateBody (defense in depth). */
+    fun stripControls(s: String): String {
+        if (s.none { it.code < 0x20 || it.code in 0x7f..0x9f ||
+                it.code == 0xfeff || it.code in 0x202a..0x202e ||
+                it.code in 0x2066..0x2069 }) return s
+        return s.filter { c ->
+            c == '\t' || c == '\n' || c == '\r' ||
+                (c.code >= 0x20 && c.code !in 0x7f..0x9f && c.code != 0xfeff &&
+                    c.code !in 0x202a..0x202e && c.code !in 0x2066..0x2069)
+        }
     }
 
     /** https:// and #fragment only; scheme checked after entity decode +
@@ -460,6 +573,10 @@ object TemplateSanitizer {
         if (!lower.startsWith("https://")) return null
         val uri = try { URI(compact) } catch (e: Exception) { return null }
         if (uri.scheme?.lowercase() != "https" || uri.host.isNullOrBlank()) return null
+        // Same gate as template fetch URLs: no embedded credentials, no
+        // fragment, no private/loopback/local host — even though the
+        // WebView blocks navigation, a kept href must be a clean https URL.
+        if (TemplateFetcher.validateHttpsUrl(compact) != null) return null
         return compact
     }
 
@@ -494,12 +611,42 @@ object TemplateSanitizer {
 
     private val NAMED_ENTITIES = mapOf(
         "amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"",
-        "apos" to "'", "nbsp" to " ", "colon" to ":", "sol" to "/",
-        "Tab" to "\t", "NewLine" to "\n",
+        "apos" to "'", "nbsp" to "\u00a0", "colon" to ":", "sol" to "/",
+        "Tab" to "\t", "NewLine" to "\n", "semi" to ";", "comma" to ",",
+        "period" to ".", "quest" to "?", "commat" to "@", "percnt" to "%",
+        "num" to "#", "dollar" to "$", "ast" to "*", "plus" to "+",
+        "equals" to "=", "lpar" to "(", "rpar" to ")", "lsqb" to "[",
+        "rsqb" to "]", "lcub" to "{", "rcub" to "}", "verbar" to "|",
+        "bsol" to "\\", "Hat" to "^", "grave" to "`", "lowbar" to "_",
+        "excl" to "!", "hyphen" to "-", "ndash" to "\u2013",
+        "mdash" to "\u2014", "hellip" to "\u2026", "copy" to "\u00a9",
+        "reg" to "\u00ae", "trade" to "\u2122", "deg" to "\u00b0",
+        "middot" to "\u00b7", "laquo" to "\u00ab", "raquo" to "\u00bb",
+        "times" to "\u00d7", "divide" to "\u00f7", "minus" to "\u2212",
+        "check" to "\u2713", "cross" to "\u2717", "star" to "\u2605",
+        "hearts" to "\u2665", "larr" to "\u2190", "rarr" to "\u2192",
+        "uarr" to "\u2191", "darr" to "\u2193",
     )
 
-    /** Decode named/numeric entities so checks see what the browser sees.
-     *  Unknown entities pass through and are re-escaped on emit. */
+    /** Named entities HTML parsers also decode WITHOUT a semicolon
+     *  (legacy set). Decoded here so checks see what the browser sees;
+     *  output is re-escaped, so this can only fail closed. */
+    private val LEGACY_ENTITIES = setOf(
+        "amp", "lt", "gt", "quot", "nbsp", "copy", "reg", "deg",
+        "middot", "laquo", "raquo", "times", "divide",
+    )
+
+    /**
+     * Decode named/numeric entities ONCE so checks see what the browser
+     * sees. Covers semicolon-less numeric refs (&#115, &#x73 — browsers
+     * consume them), uppercase hex (&#X53;), leading zeros, and maps
+     * NUL / surrogates / out-of-range codepoints to U+FFFD like browsers
+     * do, instead of passing the raw entity through. Double-encoded
+     * input (&amp;#115;) decodes to the literal text &#115; and is
+     * re-escaped on emit — never decoded twice. Unknown entities pass
+     * through and are re-escaped on emit. The ';' search is bounded so
+     * a flood of '&' cannot force quadratic scanning.
+     */
     fun decodeEntities(s: String): String {
         if (!s.contains('&')) return s
         val out = StringBuilder(s.length)
@@ -508,28 +655,74 @@ object TemplateSanitizer {
             val amp = s.indexOf('&', j)
             if (amp < 0) { out.append(s, j, s.length); break }
             out.append(s, j, amp)
-            val semi = s.indexOf(';', amp + 1)
-            if (semi < 0 || semi - amp > 12) {
-                out.append('&'); j = amp + 1; continue
+            val parsed = parseEntity(s, amp)
+            if (parsed == null) {
+                out.append('&')
+                j = amp + 1
+            } else {
+                out.append(parsed.first)
+                j = parsed.second
             }
-            val body = s.substring(amp + 1, semi)
-            val decoded: String? = when {
-                body.startsWith("#x", true) ->
-                    body.drop(2).toIntOrNull(16)?.let { codePoint(it) }
-                body.startsWith("#") ->
-                    body.drop(1).toIntOrNull()?.let { codePoint(it) }
-                else -> NAMED_ENTITIES[body]
-            }
-            if (decoded == null) {
-                out.append(s, amp, semi + 1)
-            } else out.append(decoded)
-            j = semi + 1
         }
         return out.toString()
     }
 
-    private fun codePoint(cp: Int): String? =
-        if (cp in 1..0x10FFFF && cp !in 0xD800..0xDFFF) String(Character.toChars(cp)) else null
+    /** Entity at [amp] -> decoded text + index just past it, or null. */
+    private fun parseEntity(s: String, amp: Int): Pair<String, Int>? {
+        val start = amp + 1
+        if (start >= s.length) return null
+        if (s[start] == '#') {
+            var k = start + 1
+            val hex = k < s.length && (s[k] == 'x' || s[k] == 'X')
+            if (hex) k++
+            val digitsStart = k
+            var value = 0L
+            var overflow = false
+            while (k < s.length && k - digitsStart < 16 &&
+                (if (hex) s[k] in '0'..'9' || s[k] in 'a'..'f' || s[k] in 'A'..'F'
+                 else s[k] in '0'..'9')
+            ) {
+                val d = s[k].digitToInt(if (hex) 16 else 10)
+                value = value * (if (hex) 16 else 10) + d
+                if (value > 0x10FFFF) overflow = true
+                k++
+            }
+            if (k == digitsStart) return null
+            // Consume a trailing ';' when present; semicolon-less numeric
+            // refs are still consumed by HTML parsers, so decode either way.
+            val end = if (k < s.length && s[k] == ';') k + 1 else k
+            return (if (overflow) "\uFFFD" else codePoint(value.toInt())) to end
+        }
+        // Named: letters/digits, bounded length.
+        var k = start
+        while (k < s.length && k - start < 12 && s[k].isLetterOrDigit()) k++
+        if (k == start) return null
+        if (k < s.length && s[k] == ';') {
+            val name = s.substring(start, k)
+            val decoded = NAMED_ENTITIES[name] ?: return null
+            return decoded to (k + 1)
+        }
+        // Semicolon-less legacy names: longest match that is not followed
+        // by alphanumerics/'=' (attribute-value rule; applying it in text
+        // too only fails closed because output is re-escaped).
+        for (len in minOf(k - start, 6) downTo 2) {
+            val name = s.substring(start, start + len)
+            if (name in LEGACY_ENTITIES) {
+                val next = start + len
+                if (next < s.length && (s[next].isLetterOrDigit() || s[next] == '=')) {
+                    return null
+                }
+                return NAMED_ENTITIES.getValue(name) to next
+            }
+        }
+        return null
+    }
+
+    private fun codePoint(cp: Int): String =
+        if (cp in 1..0x10FFFF && cp !in 0xD800..0xDFFF) {
+            String(Character.toChars(cp))
+        } else "\uFFFD"
+
 }
 
 /**
@@ -569,66 +762,108 @@ object CssSanitizer {
         "accent-color", "caret-color", "outline", "outline-color",
     )
 
+    /** Checked against the CSS-unescaped value, so \75rl(, expr\65ssion(,
+     *  javascript\: and comment-merged tokens (expr/**/ession, comments
+     *  are stripped first) are all seen in plain form. Legitimate
+     *  data:image url(...) spans are scrubbed before this check. */
     private val FORBIDDEN_VALUE = listOf(
         "expression(", "javascript:", "vbscript:", "behavior", "-moz-binding",
-        "</", "<!--", "@import", "url(", // url( re-checked below for data:image
+        "@import", "url(", "data:", "http:", "https:", "//",
+        "image-set(", "cross-fade(", "element(", "paint(", "attr(",
+        "var(", "env(", "src(", "<", ">", "{", "}", ";",
     )
     private val DATA_IMAGE_URL = Regex(
-        "url\\(\\s*['\"]?data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\\s]+['\"]?\\s*\\)",
+        "url\\(\\s*['\"]?data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}['\"]?\\s*\\)",
         RegexOption.IGNORE_CASE,
     )
     private val SELECTOR_OK = Regex("^[A-Za-z0-9_\\-\\.\\#\\s\\>\\+\\~\\:\\[\\]=\\\"'\\(\\)\\,\\*\\|\\^\\$]+$")
+    private val QUERY_OK = Regex("^[A-Za-z0-9_\\-\\s\\:\\(\\)\\,\\.]+$")
+    private val PROP_OK = Regex("^[a-z][a-z0-9-]{0,39}$")
+    private val IMPORTANT = Regex("!\\s*important\\s*$", RegexOption.IGNORE_CASE)
+
+    /** Shared rule/declaration budget across nested @media blocks. */
+    private class Budget {
+        var rules = 0
+        var declarations = 0
+    }
 
     /** Sanitize a declaration block (style attribute body). */
-    fun sanitizeDeclarations(css: String): Pair<String, List<String>> {
+    fun sanitizeDeclarations(css: String): Pair<String, List<String>> =
+        sanitizeDeclarations(css, Budget())
+
+    private fun sanitizeDeclarations(css: String, budget: Budget): Pair<String, List<String>> {
         val dropped = linkedSetOf<String>()
         val kept = mutableListOf<String>()
-        for (decl in splitTopLevel(stripComments(css), ';')) {
+        for (decl in splitTopLevel(stripComments(TemplateSanitizer.stripControls(css)), ';')) {
+            if (decl.isBlank()) continue
+            if (++budget.declarations > TemplateLimits.MAX_CSS_DECLARATIONS) {
+                dropped += "limit:css-declarations"
+                break
+            }
             val idx = decl.indexOf(':')
             if (idx < 0) {
-                if (decl.isNotBlank()) dropped += decl.trim().take(40)
+                dropped += "css-declaration"
                 continue
             }
-            val prop = decl.substring(0, idx).trim().lowercase()
-            var value = decl.substring(idx + 1).trim()
+            // Unescape before the allowlist check: \63olor is color, and
+            // the canonical name is what gets emitted.
+            val prop = cssUnescape(decl.substring(0, idx).trim()).lowercase()
+            if (!PROP_OK.matches(prop)) {
+                dropped += "css-property"
+                continue
+            }
             if (prop !in ALLOWED_PROPS) {
                 dropped += prop
                 continue
             }
-            // !important is allowed (templates legitimately override), but
-            // strip it before value checks so it cannot hide constructs.
-            val important = value.endsWith("!important", ignoreCase = true)
-            if (important) value = value.dropLast("!important".length).trim()
-            if (!valueOk(value)) {
+            val rawValue = decl.substring(idx + 1).trim()
+            // Validate the unescaped form; emit the authored form. An
+            // escape decoding to a structural char (; { } < >) rejects
+            // the declaration, so emitted escapes can never re-tokenize
+            // into new declarations/rules in the browser.
+            val check = cssUnescape(rawValue)
+            val important = IMPORTANT.containsMatchIn(check)
+            val checkCore = if (important) IMPORTANT.replace(check, "").trim() else check
+            if (!valueOk(checkCore)) {
                 dropped += "$prop(value)"
                 continue
             }
+            var emitValue = rawValue
             if (prop == "position") {
-                val v = value.lowercase()
-                if (v == "fixed" || v == "sticky") {
-                    value = "static"
-                    dropped += "position:$v->static"
-                } else if (v !in setOf("static", "relative", "absolute")) {
-                    dropped += "position"
-                    continue
+                when (val v = checkCore.lowercase()) {
+                    "fixed", "sticky" -> {
+                        emitValue = "static" + if (important) " !important" else ""
+                        dropped += "position:$v->static"
+                    }
+                    "static", "relative", "absolute" -> Unit
+                    else -> {
+                        dropped += "position"
+                        continue
+                    }
                 }
             }
-            kept += "$prop:$value" + if (important) " !important" else ""
+            kept += "$prop:$emitValue"
         }
         return kept.joinToString(";") to dropped.toList()
     }
 
     /** Sanitize a stylesheet (style element body). */
-    fun sanitize(css: String): Pair<String, List<String>> {
+    fun sanitize(css: String): Pair<String, List<String>> =
+        sanitize(css, depth = 0, budget = Budget())
+
+    private fun sanitize(css: String, depth: Int, budget: Budget): Pair<String, List<String>> {
         val dropped = linkedSetOf<String>()
         val out = StringBuilder()
-        val src = stripComments(css)
+        val src = stripComments(TemplateSanitizer.stripControls(css))
         var j = 0
         while (j < src.length) {
             val brace = src.indexOf('{', j)
             if (brace < 0) {
-                val rest = src.substring(j).trim()
-                if (rest.isNotEmpty()) dropped += rest.take(40)
+                if (src.substring(j).isNotBlank()) dropped += "css-statement"
+                break
+            }
+            if (++budget.rules > TemplateLimits.MAX_CSS_RULES) {
+                dropped += "limit:css-rules"
                 break
             }
             var prelude = src.substring(j, brace).trim()
@@ -638,33 +873,40 @@ object CssSanitizer {
             if (';' in prelude) {
                 val parts = prelude.split(';')
                 for (stmt in parts.dropLast(1)) {
-                    val s = stmt.trim()
-                    if (s.isNotEmpty()) {
-                        dropped += s.substringBefore(' ').substringBefore('(').lowercase()
-                    }
+                    if (stmt.isNotBlank()) dropped += atRuleName(stmt)
                 }
                 prelude = parts.last().trim()
             }
             val (block, after) = readBlock(src, brace)
             j = after
             when {
-                prelude.startsWith("@media", ignoreCase = true) -> {
+                // Escaped at-rules (@\69mport) land here too: the prelude
+                // starts with '@' and only plain @media is ever kept.
+                prelude.startsWith("@media", ignoreCase = true) &&
+                    !prelude.contains('\\') -> {
                     val query = prelude.drop("@media".length).trim()
-                    if (QUERY_OK.matches(query)) {
-                        val (inner, innerDropped) = sanitize(block)
-                        dropped += innerDropped
-                        if (inner.isNotBlank()) {
-                            out.append("@media ").append(query)
-                                .append('{').append(inner).append('}')
+                    when {
+                        depth >= TemplateLimits.MAX_CSS_NESTING ->
+                            dropped += "limit:css-nesting"
+                        QUERY_OK.matches(query) -> {
+                            val (inner, innerDropped) = sanitize(block, depth + 1, budget)
+                            dropped += innerDropped
+                            if (inner.isNotBlank()) {
+                                out.append("@media ").append(query)
+                                    .append('{').append(inner).append('}')
+                            }
                         }
-                    } else dropped += "@media(query)"
+                        else -> dropped += "@media(query)"
+                    }
                 }
-                prelude.startsWith("@") -> dropped += prelude.substringBefore(' ')
-                    .substringBefore('(').lowercase()
+                prelude.startsWith("@") || prelude.startsWith("\\") ->
+                    dropped += atRuleName(prelude)
+                prelude.length > TemplateLimits.MAX_SELECTOR_CHARS ->
+                    dropped += "limit:selector"
                 prelude.isEmpty() || !SELECTOR_OK.matches(prelude) ->
-                    dropped += "selector:${prelude.take(40)}"
+                    dropped += "selector"
                 else -> {
-                    val (decls, declDropped) = sanitizeDeclarations(block)
+                    val (decls, declDropped) = sanitizeDeclarations(block, budget)
                     dropped += declDropped
                     if (decls.isNotBlank()) {
                         out.append(prelude).append('{').append(decls).append('}')
@@ -675,10 +917,22 @@ object CssSanitizer {
         return out.toString() to dropped.toList()
     }
 
-    private val QUERY_OK = Regex("^[A-Za-z0-9_\\-\\s\\:\\(\\)\\,\\.]+$")
+    /** Report-safe at-rule name: bounded charset, no free-text echo. */
+    private fun atRuleName(stmt: String): String {
+        val name = cssUnescape(stmt.trim())
+            .substringBefore(' ').substringBefore('(').substringBefore('{')
+            .lowercase().take(24)
+        return if (name.startsWith("@") &&
+            name.all { it == '@' || it in 'a'..'z' || it == '-' }
+        ) name else "@rule"
+    }
 
     private fun valueOk(value: String): Boolean {
-        if (value.isEmpty() || value.length > 8192) return false
+        if (value.isEmpty()) return false
+        val cap = if (value.contains("data:image/", ignoreCase = true)) {
+            TemplateLimits.MAX_DATA_IMAGE_CHARS
+        } else 8192
+        if (value.length > cap) return false
         // Remove legitimate data:image url(...) spans, then any remaining
         // forbidden construct (incl. any other url() ) rejects the value.
         val scrubbed = DATA_IMAGE_URL.replace(value, "none")
@@ -686,15 +940,85 @@ object CssSanitizer {
         return FORBIDDEN_VALUE.none { lower.contains(it) }
     }
 
+    /**
+     * Decode CSS escapes for checking: \75rl( -> url(, \69mport -> import,
+     * javascript\: -> javascript:. Hex escapes take 1-6 digits plus one
+     * optional whitespace terminator; \<newline> is a line continuation;
+     * \<char> is that char. Invalid codepoints become U+FFFD.
+     */
+    fun cssUnescape(s: String): String {
+        if (!s.contains('\\')) return s
+        val out = StringBuilder(s.length)
+        var j = 0
+        while (j < s.length) {
+            val c = s[j]
+            if (c != '\\') {
+                out.append(c); j++
+                continue
+            }
+            if (j + 1 >= s.length) {
+                out.append('\uFFFD'); j++
+                continue
+            }
+            val next = s[j + 1]
+            when {
+                next == '\n' || next == '\r' || next == '\u000C' -> {
+                    j += 2
+                    if (next == '\r' && j < s.length && s[j] == '\n') j++
+                }
+                next in '0'..'9' || next in 'a'..'f' || next in 'A'..'F' -> {
+                    var k = j + 1
+                    var value = 0
+                    while (k < s.length && k - (j + 1) < 6 &&
+                        (s[k] in '0'..'9' || s[k] in 'a'..'f' || s[k] in 'A'..'F')
+                    ) {
+                        value = value * 16 + s[k].digitToInt(16)
+                        k++
+                    }
+                    // One whitespace terminator is consumed by the escape.
+                    if (k < s.length && s[k] in " \t\n\r\u000C") {
+                        k++
+                        if (s[k - 1] == '\r' && k < s.length && s[k] == '\n') k++
+                    }
+                    out.append(
+                        if (value in 1..0x10FFFF && value !in 0xD800..0xDFFF) {
+                            String(Character.toChars(value))
+                        } else "\uFFFD",
+                    )
+                    j = k
+                }
+                else -> {
+                    out.append(next); j += 2
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * Strip CSS comments (merging tokens they split: expr/**/ession is
+     * checked as expression), CDATA sections (bogus comments in HTML
+     * style elements — contents dropped whole), and CDO/CDC markers
+     * (<!-- / -->, which CSS parsers ignore around rules).
+     */
     private fun stripComments(css: String): String {
         val out = StringBuilder(css.length)
         var j = 0
         while (j < css.length) {
-            if (css.startsWith("/*", j)) {
-                val end = css.indexOf("*/", j + 2)
-                j = if (end < 0) css.length else end + 2
-            } else {
-                out.append(css[j]); j++
+            when {
+                css.startsWith("/*", j) -> {
+                    val end = css.indexOf("*/", j + 2)
+                    j = if (end < 0) css.length else end + 2
+                }
+                css.startsWith("<![CDATA[", j) -> {
+                    val end = css.indexOf("]]>", j + 9)
+                    j = if (end < 0) css.length else end + 3
+                }
+                css.startsWith("<!--", j) -> j += 4
+                css.startsWith("-->", j) -> j += 3
+                else -> {
+                    out.append(css[j]); j++
+                }
             }
         }
         return out.toString()
@@ -743,7 +1067,6 @@ object CssSanitizer {
         return s.substring(brace + 1) to s.length
     }
 }
-
 /** A fetched/pasted template candidate plus its provenance. */
 data class TemplateCandidate(
     val id: String,
@@ -811,8 +1134,14 @@ object TemplateFetcher {
                 if (++hops > TemplateLimits.MAX_REDIRECTS) {
                     return TemplateFetchResult.Rejected("too many redirects")
                 }
-                // Resolve relative redirects against the current URL, then
-                // re-validate: a redirect to http:// is rejected next loop.
+                // Reject whitespace/control/backslash Locations outright
+                // (parser-differential smuggling), then resolve relative
+                // redirects and re-validate next loop: http:// downgrade,
+                // embedded credentials, fragments and private-IP hosts in
+                // a redirect are all rejected by validateHttpsUrl.
+                if (loc.length > 4096 || loc.any { it.code <= 0x20 || it.code == 0x7f || it == '\\' }) {
+                    return TemplateFetchResult.Rejected("bad redirect Location")
+                }
                 current = try {
                     URI(current).resolve(loc).toString()
                 } catch (e: Exception) {
@@ -825,7 +1154,9 @@ object TemplateFetcher {
             }
             val ct = resp.contentType?.substringBefore(';')?.trim()?.lowercase()
             if (ct != null && ct !in setOf("text/html", "text/plain", "application/xhtml+xml")) {
-                return TemplateFetchResult.Rejected("content-type $ct not allowed")
+                // Reason is static: server-supplied values are never
+                // echoed into errors/logs (redaction).
+                return TemplateFetchResult.Rejected("content-type not allowed")
             }
             return validateBody(
                 resp.body, sourceUrl = current, pinnedSha256,
@@ -848,6 +1179,7 @@ object TemplateFetcher {
                 "template ${body.size} bytes exceeds ${TemplateLimits.MAX_SOURCE_BYTES}",
             )
         }
+        encodingRejection(body)?.let { return TemplateFetchResult.Rejected(it) }
         val sha = sha256Hex(body)
         if (pinnedSha256 != null &&
             !MessageDigest.isEqual(
@@ -872,7 +1204,15 @@ object TemplateFetcher {
                 .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                 .decode(java.nio.ByteBuffer.wrap(body)).toString()
         } catch (e: Exception) {
+            // Strict decoder also rejects overlong forms (C0 AF, E0 80 AF),
+            // UTF-8-encoded surrogates (ED A0 80) and >U+10FFFF sequences.
             return TemplateFetchResult.Rejected("template is not valid UTF-8")
+        }
+        if (html.any { it.code in 0x80..0x9f || it.code == 0xfeff }) {
+            return TemplateFetchResult.Rejected("template contains control characters")
+        }
+        if (UTF7_SEQUENCE.containsMatchIn(html)) {
+            return TemplateFetchResult.Rejected("template contains UTF-7 sequences")
         }
         return TemplateFetchResult.Ok(
             TemplateCandidate(
@@ -886,13 +1226,265 @@ object TemplateFetcher {
         )
     }
 
+    /**
+     * BOM / control-byte gate, run before decoding. UTF-8, UTF-16 and
+     * UTF-32 BOMs all reject (a BOM invites charset sniffing downstream;
+     * templates are plain UTF-8 with no BOM). NUL and other C0 controls
+     * except tab/LF/CR, plus DEL, reject — they have no place in HTML
+     * source and are a classic parser-differential vector. Charset
+     * <meta> declarations are irrelevant: the sanitizer drops <meta>
+     * and the emitted document pins charset=utf-8.
+     */
+    private fun encodingRejection(body: ByteArray): String? {
+        fun startsWith(vararg bytes: Int): Boolean =
+            body.size >= bytes.size && bytes.indices.all { body[it] == bytes[it].toByte() }
+        if (startsWith(0xEF, 0xBB, 0xBF) || // UTF-8 BOM
+            startsWith(0xFF, 0xFE) || // UTF-16LE / UTF-32LE BOM
+            startsWith(0xFE, 0xFF) || // UTF-16BE BOM
+            startsWith(0x00, 0x00, 0xFE, 0xFF) // UTF-32BE BOM
+        ) {
+            return "template must be UTF-8 without BOM"
+        }
+        for (b in body) {
+            val v = b.toInt() and 0xFF
+            if ((v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0x7F) {
+                return "template contains control characters"
+            }
+        }
+        return null
+    }
+
+    /** UTF-7 shift sequences for markup-significant chars (+ADw- is '<',
+     *  +AD4- '>', +ACY- '&', +ACI- '"', +ACc- '\'', +/v.. is the UTF-7
+     *  BOM). Rejected even though output pins UTF-8: no layer downstream
+     *  should ever get a chance to reinterpret the bytes. */
+    private val UTF7_SEQUENCE = Regex(
+        "\\+(ADw|AD4|ACY|ACI|ACc|AC8|AD0|ADs|ADq|/v)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * https-only URL gate for the initial URL and every redirect hop.
+     * Rejects embedded credentials, fragments, whitespace/control/
+     * backslash smuggling, localhost/.local names, and private /
+     * loopback / link-local / reserved IP literals in every form
+     * inet_aton-style parsers accept (dotted quad, short forms like
+     * 127.1, single decimal 2130706433, hex 0x7f000001, octal
+     * 0177.0.0.1, IPv6 incl. v4-mapped/NAT64/6to4 embeddings).
+     * Returns a static, redacted reason or null when acceptable.
+     * Hostnames are NOT resolved here (no DNS in validation); the real
+     * transport resolves and re-checks before connecting.
+     */
     fun validateHttpsUrl(url: String): String? {
+        if (url.isEmpty() || url.length > 4096 ||
+            url.any { it.code <= 0x20 || it.code == 0x7f || it == '\\' }
+        ) {
+            return "unparseable URL"
+        }
         val uri = try { URI(url) } catch (e: Exception) { return "unparseable URL" }
         if (uri.scheme?.lowercase() != "https") return "only https:// template URLs allowed"
-        if (uri.host.isNullOrBlank()) return "URL has no host"
         if (uri.userInfo != null) return "URLs with embedded credentials not allowed"
         if (uri.fragment != null) return "URL fragments not allowed"
+        if (uri.port != -1 && uri.port !in 1..65535) return "URL port out of range"
+        // java.net.URI keeps the brackets on IPv6 literal hosts.
+        val host = uri.host?.lowercase()?.removeSuffix(".")
+            ?.removeSurrounding("[", "]")
+        if (host.isNullOrBlank()) return "URL has no host"
+        if ('%' in host) return "URL host not allowed" // zone ids / encoded hosts
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local")
+        ) {
+            return "local template hosts not allowed"
+        }
+        if (':' in host) {
+            val bytes = parseIpv6(host) ?: return "URL host not allowed"
+            if (!isPublicIpv6(bytes)) return "non-public template host not allowed"
+            return null
+        }
+        when (val numeric = parseNumericIpv4(host)) {
+            is NumericHost.Address ->
+                if (!isPublicIpv4(numeric.value)) {
+                    return "non-public template host not allowed"
+                }
+            NumericHost.Invalid -> return "URL host not allowed"
+            NumericHost.NotNumeric -> Unit // ordinary DNS name
+        }
         return null
+    }
+
+    private sealed interface NumericHost {
+        data class Address(val value: Long) : NumericHost
+        data object Invalid : NumericHost
+        data object NotNumeric : NumericHost
+    }
+
+    /**
+     * inet_aton grammar: 1-4 dot-separated parts, each decimal, octal
+     * (leading 0) or hex (0x). All parts but the last are single bytes;
+     * the last fills the remaining bytes (127.1 == 127.0.0.1). A host
+     * whose parts are all numeric but out of range is Invalid (reject),
+     * never handed to DNS where another parser might read it as an IP.
+     */
+    private fun parseNumericIpv4(host: String): NumericHost {
+        val parts = host.split('.')
+        if (parts.any { it.isEmpty() }) return NumericHost.NotNumeric
+        val values = mutableListOf<Long>()
+        for (part in parts) {
+            val value = parseNumericPart(part) ?: return NumericHost.NotNumeric
+            values += value
+        }
+        if (parts.size > 4) return NumericHost.Invalid
+        for (v in values.dropLast(1)) {
+            if (v > 0xFF) return NumericHost.Invalid
+        }
+        val lastBits = 8 * (5 - parts.size)
+        if (values.last() >= (1L shl lastBits)) return NumericHost.Invalid
+        var addr = values.last()
+        for ((index, v) in values.dropLast(1).withIndex()) {
+            addr = addr or (v shl (24 - 8 * index))
+        }
+        return NumericHost.Address(addr)
+    }
+
+    private fun parseNumericPart(part: String): Long? {
+        val (digits, radix) = when {
+            part.startsWith("0x", ignoreCase = true) -> part.drop(2) to 16
+            part.length > 1 && part[0] == '0' -> part.drop(1) to 8
+            else -> part to 10
+        }
+        if (digits.isEmpty() || digits.length > 10) return null
+        var value = 0L
+        for (c in digits) {
+            val d = c.digitToIntOrNull(radix) ?: return null
+            value = value * radix + d
+            if (value > 0xFFFF_FFFFL) return Long.MAX_VALUE // out of range marker
+        }
+        return value
+    }
+
+    /** Strict IPv6 literal parse (no DNS): 8 groups, one "::", optional
+     *  dotted-quad tail. Returns 16 bytes or null. */
+    private fun parseIpv6(host: String): ByteArray? {
+        val halves = host.split("::")
+        if (halves.size > 2) return null
+        fun groups(text: String): List<Int>? {
+            if (text.isEmpty()) return emptyList()
+            val out = mutableListOf<Int>()
+            val parts = text.split(':')
+            for ((index, part) in parts.withIndex()) {
+                if (part.contains('.')) {
+                    if (index != parts.lastIndex) return null
+                    val quad = part.split('.')
+                    if (quad.size != 4) return null
+                    var hi = 0
+                    var lo = 0
+                    for ((qi, q) in quad.withIndex()) {
+                        if (q.isEmpty() || q.length > 3 ||
+                            (q.length > 1 && q[0] == '0') ||
+                            q.any { it !in '0'..'9' }
+                        ) return null
+                        val v = q.toInt()
+                        if (v > 255) return null
+                        if (qi < 2) hi = (hi shl 8) or v else lo = (lo shl 8) or v
+                    }
+                    out += hi; out += lo
+                } else {
+                    if (part.isEmpty() || part.length > 4 ||
+                        part.any { it.digitToIntOrNull(16) == null }
+                    ) return null
+                    out += part.toInt(16)
+                }
+            }
+            return out
+        }
+        val head = groups(halves[0]) ?: return null
+        val tail = if (halves.size == 2) groups(halves[1]) ?: return null else emptyList()
+        val all = when {
+            halves.size == 1 -> if (head.size == 8) head else return null
+            head.size + tail.size > 7 -> return null
+            else -> head + List(8 - head.size - tail.size) { 0 } + tail
+        }
+        val bytes = ByteArray(16)
+        for ((index, group) in all.withIndex()) {
+            bytes[index * 2] = (group shr 8).toByte()
+            bytes[index * 2 + 1] = group.toByte()
+        }
+        return bytes
+    }
+
+    /** Public = globally routable unicast. Everything else rejects. */
+    fun isPublicIpv4(addr: Long): Boolean {
+        val a = (addr shr 24) and 0xFF
+        val b = (addr shr 16) and 0xFF
+        val c = (addr shr 8) and 0xFF
+        return when {
+            a == 0L -> false // 0.0.0.0/8 "this host"
+            a == 10L -> false // private
+            a == 100L && b in 64..127 -> false // CGNAT 100.64/10
+            a == 127L -> false // loopback
+            a == 169L && b == 254L -> false // link-local
+            a == 172L && b in 16..31 -> false // private
+            a == 192L && b == 0L && c == 0L -> false // 192.0.0.0/24 special
+            a == 192L && b == 0L && c == 2L -> false // TEST-NET-1
+            a == 192L && b == 168L -> false // private
+            a == 198L && b in 18..19 -> false // benchmarking 198.18/15
+            a == 198L && b == 51L && c == 100L -> false // TEST-NET-2
+            a == 203L && b == 0L && c == 113L -> false // TEST-NET-3
+            a >= 224L -> false // multicast + reserved + broadcast
+            else -> true
+        }
+    }
+
+    fun isPublicIpv6(bytes: ByteArray): Boolean {
+        if (bytes.size != 16) return false
+        fun u(i: Int) = bytes[i].toInt() and 0xFF
+        fun embeddedV4(offset: Int): Long =
+            (u(offset).toLong() shl 24) or (u(offset + 1).toLong() shl 16) or
+                (u(offset + 2).toLong() shl 8) or u(offset + 3).toLong()
+        val first12Zero = (0 until 12).all { bytes[it] == 0.toByte() }
+        return when {
+            // ::, ::1 and v4-compatible ::a.b.c.d
+            first12Zero -> isPublicIpv4(embeddedV4(12)) &&
+                embeddedV4(12) > 1
+            // ::ffff:a.b.c.d v4-mapped
+            (0 until 10).all { bytes[it] == 0.toByte() } &&
+                u(10) == 0xFF && u(11) == 0xFF -> isPublicIpv4(embeddedV4(12))
+            // 64:ff9b::/96 NAT64 embeds the v4 target
+            u(0) == 0x00 && u(1) == 0x64 && u(2) == 0xFF && u(3) == 0x9B &&
+                (4 until 12).all { bytes[it] == 0.toByte() } ->
+                isPublicIpv4(embeddedV4(12))
+            u(0) == 0x00 && u(1) == 0x64 && u(2) == 0xFF && u(3) == 0x9B &&
+                u(4) == 0x00 && u(5) == 0x01 -> false // 64:ff9b:1::/48 local NAT64
+            u(0) == 0x01 && (1 until 8).all { bytes[it] == 0.toByte() } ->
+                false // 100::/64 discard-only
+            u(0) == 0x20 && u(1) == 0x01 && u(2) == 0x0D && u(3) == 0xB8 ->
+                false // documentation
+            u(0) == 0x20 && u(1) == 0x01 && u(2) == 0x00 && u(3) == 0x02 ->
+                false // benchmarking 2001:2::/48
+            u(0) == 0x20 && u(1) == 0x01 && (u(2) and 0xFE) == 0x20 ->
+                false // ORCHIDv2 2001:20::/28 (incl. deprecated 2001:10::/28-ish)
+            u(0) == 0x20 && u(1) == 0x02 -> isPublicIpv4(embeddedV4(2)) // 6to4
+            (u(0) and 0xFE) == 0xFC -> false // fc00::/7 unique-local
+            u(0) == 0xFE && (u(1) and 0xC0) == 0x80 -> false // fe80::/10 link-local
+            u(0) == 0xFF -> false // multicast
+            else -> true
+        }
+    }
+
+    /** Resolved-address check for the transport (DNS-rebinding guard). */
+    fun isPublicAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress ||
+            address.isAnyLocalAddress
+        ) return false
+        val bytes = address.address
+        return when (bytes.size) {
+            4 -> isPublicIpv4(
+                bytes.fold(0L) { acc, byte -> (acc shl 8) or (byte.toInt() and 0xFF).toLong() },
+            )
+            16 -> isPublicIpv6(bytes)
+            else -> false
+        }
     }
 
     fun sha256Hex(body: ByteArray): String =
@@ -913,9 +1505,42 @@ object TemplateFetcher {
         }
 }
 
-/** Real transport: HttpsURLConnection, manual redirects, streaming cap. */
-class HttpsTemplateTransport : TemplateTransport {
+/**
+ * Real transport: HttpsURLConnection, manual redirects, streaming cap.
+ *
+ * DNS-rebinding guard: the host is resolved through [resolver] before
+ * connecting and EVERY returned address must be public — a name that
+ * resolves to a private/loopback/link-local/reserved address (or mixes
+ * one in) is refused, so a template URL cannot reach LAN services.
+ * Residual (TOCTOU): HttpsURLConnection re-resolves the name itself;
+ * pinning the checked address would break TLS SNI/certificate hostname
+ * verification, so a resolver that changes its answer between the check
+ * and the connect (TTL-0 rebinding) is not fully excluded. The check
+ * still stops the static and first-answer rebinding cases, and the
+ * response is only ever parsed as an untrusted template.
+ * [resolver] is injectable so the guard is testable without network.
+ */
+class HttpsTemplateTransport(
+    private val resolver: (String) -> List<InetAddress> =
+        { host -> InetAddress.getAllByName(host).toList() },
+) : TemplateTransport {
     override fun get(url: String): RawResponse {
+        // Defense in depth: never trust that the caller validated.
+        TemplateFetcher.validateHttpsUrl(url)?.let {
+            throw IOException("template URL rejected")
+        }
+        val host = URI(url).host?.removeSurrounding("[", "]")
+            ?: throw IOException("template URL rejected")
+        val addresses = try {
+            resolver(host)
+        } catch (e: Exception) {
+            throw IOException("template host resolution failed")
+        }
+        if (addresses.isEmpty() ||
+            addresses.any { !TemplateFetcher.isPublicAddress(it) }
+        ) {
+            throw IOException("template host resolves to a non-public address")
+        }
         val conn = URL(url).openConnection() as HttpsURLConnection
         conn.instanceFollowRedirects = false
         conn.connectTimeout = TemplateLimits.FETCH_CONNECT_TIMEOUT_MS
@@ -956,32 +1581,28 @@ data class TemplateState(
 )
 
 class TemplateStore(private val kv: KvStore) {
+    /**
+     * Fail-closed load. Unknown fields are tolerated (ignored) for
+     * forward compatibility, but anything load-bearing that is missing,
+     * mistyped, oversize, hash/pin-mismatched, encoding-invalid or
+     * pointing at a non-https source drops the custom template; a
+     * tampered enabledId that does not name the surviving custom
+     * template falls back to builtin. Duplicate JSON keys are rejected
+     * by MiniJson itself. Nothing here echoes stored content.
+     */
     fun load(): TemplateState {
         val raw = try { kv.read(KEY) } catch (e: Exception) { return TemplateState() }
             ?: return TemplateState()
+        // Stored JSON for a max-size template, worst-case \uXXXX escaping,
+        // is ~1.6MB; anything beyond is not ours — do not even parse it.
+        if (raw.length > MAX_STORED_CHARS) return TemplateState()
         return try {
             val obj = MiniJson.parseObject(raw)
-            val enabled = obj["enabledId"] as? String ?: BUILTIN_TEMPLATE_ID
-            val customObj = obj["custom"] as? Map<*, *>
-            val custom = customObj?.let {
-                val html = it["html"] as? String ?: return@let null
-                val sha = it["sha256"] as? String ?: return@let null
-                // Integrity: stored body must still hash to the stored pin;
-                // tampered/corrupt state falls back to builtin, never renders.
-                if (TemplateFetcher.sha256Hex(html.toByteArray(Charsets.UTF_8)) != sha) {
-                    return@let null
-                }
-                if (html.toByteArray(Charsets.UTF_8).size > TemplateLimits.MAX_SOURCE_BYTES) {
-                    return@let null
-                }
-                TemplateCandidate(
-                    id = it["id"] as? String ?: "custom",
-                    sourceUrl = it["sourceUrl"] as? String,
-                    html = html,
-                    sha256 = sha,
-                    pinnedSha256 = it["pinnedSha256"] as? String,
-                    signatureVerified = it["signatureVerified"] as? Boolean ?: false,
-                )
+            val enabled = obj["enabledId"] as? String
+            val custom = when (val customRaw = obj["custom"]) {
+                null -> null
+                is Map<*, *> -> parseCustom(customRaw)
+                else -> null // mistyped custom: drop, fail closed
             }
             TemplateState(
                 enabledId = if (custom != null && enabled == custom.id) enabled
@@ -993,10 +1614,57 @@ class TemplateStore(private val kv: KvStore) {
         }
     }
 
+    private fun parseCustom(obj: Map<*, *>): TemplateCandidate? {
+        val html = obj["html"] as? String ?: return null
+        val sha = obj["sha256"] as? String ?: return null
+        val id = obj["id"] as? String ?: return null
+        // Optional fields: absent/null is fine, present-but-mistyped drops.
+        val sourceUrl = when (val v = obj["sourceUrl"]) {
+            null -> null
+            is String -> v
+            else -> return null
+        }
+        val pinned = when (val v = obj["pinnedSha256"]) {
+            null -> null
+            is String -> v
+            else -> return null
+        }
+        val sigVerified = when (val v = obj["signatureVerified"]) {
+            null -> false
+            is Boolean -> v
+            else -> return null
+        }
+        if (sourceUrl != null && TemplateFetcher.validateHttpsUrl(sourceUrl) != null) {
+            return null
+        }
+        // Full re-validation of the stored body: size cap, BOM/control/
+        // UTF-7 encoding gates, strict UTF-8 and the SHA-256 pin. The
+        // stored sha must equal the recomputed one and the id must be
+        // the derived id — any tampering drops the custom template.
+        val check = TemplateFetcher.validateBody(
+            html.toByteArray(Charsets.UTF_8), sourceUrl, pinned,
+        ) as? TemplateFetchResult.Ok ?: return null
+        if (check.candidate.sha256 != sha || check.candidate.id != id) return null
+        return check.candidate.copy(signatureVerified = sigVerified)
+    }
+
     fun save(state: TemplateState) {
-        val custom = state.custom
+        // Never persist a state load() would reject: re-validate the
+        // candidate and the enabled pointer before writing.
+        val custom = state.custom?.takeIf { candidate ->
+            val check = TemplateFetcher.validateBody(
+                candidate.html.toByteArray(Charsets.UTF_8),
+                candidate.sourceUrl, candidate.pinnedSha256,
+            ) as? TemplateFetchResult.Ok
+            check != null && check.candidate.sha256 == candidate.sha256 &&
+                check.candidate.id == candidate.id &&
+                (candidate.sourceUrl == null ||
+                    TemplateFetcher.validateHttpsUrl(candidate.sourceUrl) == null)
+        }
         val obj = linkedMapOf<String, Any?>(
-            "enabledId" to state.enabledId,
+            "enabledId" to if (custom != null && state.enabledId == custom.id) {
+                state.enabledId
+            } else BUILTIN_TEMPLATE_ID,
             "custom" to custom?.let {
                 linkedMapOf<String, Any?>(
                     "id" to it.id,
@@ -1011,7 +1679,10 @@ class TemplateStore(private val kv: KvStore) {
         kv.write(KEY, MiniJson.stringify(obj))
     }
 
-    companion object { const val KEY = "templates.v1" }
+    companion object {
+        const val KEY = "templates.v1"
+        private const val MAX_STORED_CHARS = 2_000_000
+    }
 }
 
 /**
@@ -1024,18 +1695,79 @@ class TemplateManager(private val store: TemplateStore) {
 
     private var staged: TemplateCandidate? = null
 
+    /**
+     * SHA-256 of the exact bytes most recently previewed, or null when
+     * nothing has been previewed since staging. Enabling with
+     * [enableStaged] (expectedSha256 overload) binds enable to preview:
+     * if the staged candidate changed after preview, enable refuses.
+     */
+    var previewedSha256: String? = null
+        private set
+
     fun state(): TemplateState = store.load()
 
-    fun stage(candidate: TemplateCandidate) {
+    /**
+     * Stage a candidate after re-validating it (size/encoding/pin and
+     * derived id/sha must all check out — a hand-constructed candidate
+     * object is not trusted). Returns false and stages nothing when
+     * invalid. Staging clears any previous preview binding.
+     */
+    fun stage(candidate: TemplateCandidate): Boolean {
+        val check = TemplateFetcher.validateBody(
+            candidate.html.toByteArray(Charsets.UTF_8),
+            candidate.sourceUrl, candidate.pinnedSha256,
+        ) as? TemplateFetchResult.Ok
+        if (check == null || check.candidate.sha256 != candidate.sha256 ||
+            check.candidate.id != candidate.id ||
+            (candidate.sourceUrl != null &&
+                TemplateFetcher.validateHttpsUrl(candidate.sourceUrl) != null)
+        ) {
+            staged = null
+            previewedSha256 = null
+            return false
+        }
         staged = candidate
+        previewedSha256 = null
+        return true
     }
 
     fun stagedCandidate(): TemplateCandidate? = staged
 
-    /** Render the staged candidate with sample/real data. No state change. */
-    fun preview(data: TemplateData): RenderedTemplate? {
+    /** Preview result bound to the exact candidate bytes rendered. */
+    data class BoundPreview(
+        val rendered: RenderedTemplate,
+        val candidateId: String,
+        val sha256: String,
+    )
+
+    /** Render the staged candidate with sample/real data. No state change
+     *  to what is enabled; records [previewedSha256]. */
+    fun preview(data: TemplateData): RenderedTemplate? =
+        previewBound(data)?.rendered
+
+    fun previewBound(data: TemplateData): BoundPreview? {
         val c = staged ?: return null
-        return TemplateSanitizer.render(c.html, data)
+        val rendered = TemplateSanitizer.render(c.html, data)
+        previewedSha256 = c.sha256
+        return BoundPreview(rendered, c.id, c.sha256)
+    }
+
+    /**
+     * Enable only if the staged bytes are exactly the previewed bytes
+     * ([expectedSha256] from [BoundPreview.sha256] / [previewedSha256]).
+     * A mismatch refuses and keeps the candidate staged for re-preview.
+     */
+    fun enableStaged(expectedSha256: String): Boolean {
+        val c = staged ?: return false
+        val expected = expectedSha256.trim().lowercase()
+        if (!MessageDigest.isEqual(
+                c.sha256.toByteArray(Charsets.US_ASCII),
+                expected.toByteArray(Charsets.US_ASCII),
+            )
+        ) {
+            return false
+        }
+        return enableStaged()
     }
 
     /** Explicit user action only. Persists candidate + enabled id. */
@@ -1045,17 +1777,22 @@ class TemplateManager(private val store: TemplateStore) {
         val check = TemplateFetcher.validateBody(
             c.html.toByteArray(Charsets.UTF_8), c.sourceUrl, c.pinnedSha256,
         )
-        if (check !is TemplateFetchResult.Ok) {
+        if (check !is TemplateFetchResult.Ok ||
+            check.candidate.sha256 != c.sha256
+        ) {
             staged = null
+            previewedSha256 = null
             return false
         }
         store.save(TemplateState(enabledId = c.id, custom = c))
         staged = null
+        previewedSha256 = null
         return true
     }
 
     fun discardStaged() {
         staged = null
+        previewedSha256 = null
     }
 
     /** Roll back to builtin (keeps the custom template stored, disabled). */

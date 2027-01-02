@@ -14,6 +14,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.webkit.WebView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.QuotaLimits
@@ -31,6 +32,12 @@ import io.github.cfmulti.cf_multi.importing.ResourcesPermissions
 import io.github.cfmulti.cf_multi.importing.TokenTemplate
 import io.github.cfmulti.cf_multi.importing.UsageSection
 import io.github.cfmulti.cf_multi.importing.UsageWindow
+import io.github.cfmulti.cf_multi.ui.template.BUILTIN_TEMPLATE_ID
+import io.github.cfmulti.cf_multi.ui.template.TemplateCandidate
+import io.github.cfmulti.cf_multi.ui.template.TemplateData
+import io.github.cfmulti.cf_multi.ui.template.TemplateManager
+import io.github.cfmulti.cf_multi.ui.template.TemplateState
+import io.github.cfmulti.cf_multi.ui.template.TemplateWebViewFactory
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -105,6 +112,16 @@ class ResourcesPage(
      * via [accountProvider] and re-renders immediately.
      */
     private val onSaveCfAccountId: (String, String?) -> Unit = { _, _ -> },
+    /**
+     * Custom interface template host (docs/template-system.md).
+     * Null (default) = built-in quota dashboard only, exactly the
+     * pre-template page. When a custom template is enabled, its
+     * isolated card renders above the dashboard; the built-in
+     * dashboard is always present below it, and any template render
+     * failure/timeout falls back to that dashboard with a status
+     * note — never a blank page.
+     */
+    private val templateManager: TemplateManager? = null,
 ) : FrameLayout(activity) {
 
     /** Everything remembered per account across switches. */
@@ -157,6 +174,19 @@ class ResourcesPage(
     /** Dashboard card holder, rebuilt in place on window switch. */
     private var dashboardHolder: LinearLayout? = null
 
+    // Template host state. The enabled-template snapshot is read once
+    // per page instance (TemplateStore.load decrypts the KV file, so
+    // it must not run on every render); the overlay is recreated on
+    // each open, and 使用内置 updates the snapshot in place.
+    private var templateStateCache: TemplateState? = null
+    private var templateWebView: WebView? = null
+    /** Load key (template sha + account + window + data) last loaded. */
+    private var templateLoadedKey: String? = null
+    /** Load key whose render failed/timed out; not retried until the
+     *  account, window, data or template changes. */
+    private var templateFailedKey: String? = null
+    private var templateNote: String? = null
+
     private fun stateFor(id: String): AccountState =
         states.getOrPut(id) { AccountState() }
 
@@ -202,6 +232,9 @@ class ResourcesPage(
 
     fun destroy() {
         executor.shutdownNow()
+        templateWebView?.let { TemplateWebViewFactory.destroy(it) }
+        templateWebView = null
+        templateLoadedKey = null
     }
 
     /**
@@ -477,10 +510,14 @@ class ResourcesPage(
             ),
         )
 
+        // Detach the template WebView before the rebuild; the host
+        // section below re-parents the same instance.
+        (templateWebView?.parent as? ViewGroup)?.removeView(templateWebView)
         body.removeAllViews()
         dashboardHolder = null
         body.addView(accountCard(p, acct, st))
         body.addView(tokenSection(p, acct, st))
+        templateSection(p, acct, st)?.let { body.addView(it) }
         body.addView(quotaDashboard(p, st))
         val snap = st.snapshot
         if (snap == null) {
@@ -955,6 +992,258 @@ class ResourcesPage(
                 )
             }
         }
+    }
+
+    // ---- custom template host ----------------------------------------
+    // Native chrome (主题模板 label + 使用内置) always frames the
+    // isolated WebView so a theme can never impersonate app UI, and
+    // the built-in quota dashboard below is unconditional. Account
+    // switch / window change / fresh usage changes the load key, so
+    // render() refills the template with the new account's data.
+
+    private fun templateState(): TemplateState? {
+        val manager = templateManager ?: return null
+        templateStateCache?.let { return it }
+        val loaded = try {
+            manager.state()
+        } catch (e: Exception) {
+            TemplateState()
+        }
+        templateStateCache = loaded
+        return loaded
+    }
+
+    /** Enabled custom candidate, or null for builtin/no manager. */
+    private fun enabledTemplate(): TemplateCandidate? {
+        val state = templateState() ?: return null
+        val custom = state.custom ?: return null
+        return if (state.enabledId == custom.id &&
+            state.enabledId != BUILTIN_TEMPLATE_ID
+        ) {
+            custom
+        } else {
+            null
+        }
+    }
+
+    private fun templateSection(
+        p: CfTheme.Palette,
+        acct: Account,
+        st: AccountState,
+    ): View? {
+        val manager = templateManager ?: return null
+        val candidate = enabledTemplate() ?: return null
+
+        val data = templateData(acct, st)
+        val loadKey = candidate.sha256 + "|" + acct.id + "|" +
+            st.window.name + "|" +
+            (st.usage?.fetchedAtMillis ?: 0L) + "|" +
+            data.values.entries.joinToString(",") { "${it.key}=${it.value}" }
+        val failed = templateFailedKey == loadKey
+
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+            )
+        }
+        // Native chrome row: label + always-reachable escape hatch.
+        val chrome = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chrome.addView(
+            CfWidgets.icon(
+                activity, R.drawable.ic_dashboard, p.onSurfaceVariant, 18,
+            ),
+        )
+        chrome.addView(spacerH(8))
+        chrome.addView(
+            CfTheme.text(
+                activity, "主题模板", 14f, semibold = true,
+                color = p.onSurface,
+            ),
+            LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ),
+        )
+        chrome.addView(
+            CfWidgets.textButton(activity, p, "使用内置") {
+                try {
+                    manager.rollbackToBuiltin()
+                } catch (e: Exception) {
+                    // Snapshot below still flips this page to builtin;
+                    // the settings page surfaces the persisted state.
+                }
+                templateStateCache = TemplateState(
+                    enabledId = BUILTIN_TEMPLATE_ID,
+                    custom = candidate,
+                )
+                templateFailedKey = null
+                templateLoadedKey = null
+                templateNote = null
+                render()
+            }.apply { contentDescription = "使用内置模板" },
+        )
+        content.addView(chrome)
+        content.addView(
+            CfTheme.text(
+                activity,
+                "${candidate.id} · SHA-256 " +
+                    "${candidate.sha256.take(12)}… · " +
+                    "隔离渲染，无脚本/联网",
+                12f, color = p.faint,
+            ),
+        )
+        content.addView(spacer(10))
+
+        if (failed) {
+            // Auto rollback display: no WebView, explicit note, and
+            // the built-in dashboard below carries the page.
+            content.addView(
+                CfTheme.text(
+                    activity,
+                    templateNote
+                        ?: "主题模板渲染失败，已显示下方内置仪表盘。",
+                    13f, color = p.error,
+                ),
+            )
+            return wrapWithTitle(
+                p, "主题模板", cardWithRows(p, listOf(content)),
+            )
+        }
+
+        val webView = templateWebView
+            ?: TemplateWebViewFactory.create(activity).also {
+                templateWebView = it
+            }
+        webView.tag = TAG_TEMPLATE_WEBVIEW
+        webView.contentDescription = "主题模板"
+        content.addView(
+            webView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                CfTheme.dp(activity, TEMPLATE_HEIGHT_DP),
+            ),
+        )
+        templateNote?.let { note ->
+            content.addView(spacer(8))
+            content.addView(
+                CfTheme.text(activity, note, 12f, color = p.faint),
+            )
+        }
+
+        if (templateLoadedKey != loadKey) {
+            templateLoadedKey = loadKey
+            val outcome = try {
+                manager.renderEnabled(data)
+            } catch (e: Exception) {
+                null
+            }
+            if (outcome == null || outcome.usedFallback ||
+                outcome.templateId == BUILTIN_TEMPLATE_ID
+            ) {
+                // Stored template unreadable/corrupt: fail closed to
+                // the built-in dashboard, say so, never blank.
+                templateFailedKey = loadKey
+                templateNote =
+                    "主题模板不可用，已自动回退内置仪表盘；" +
+                        "可在设置「界面模板」中检查或切回内置。"
+                // Re-render once with the failure note (failed key
+                // now matches, so this cannot loop).
+                body.post { render() }
+            } else {
+                templateNote = null
+                TemplateWebViewFactory.load(
+                    webView, outcome.rendered,
+                    onFinished = { /* template visible */ },
+                    onFailure = {
+                        templateFailedKey = loadKey
+                        templateNote =
+                            "主题模板渲染失败或超时，已自动回退" +
+                                "下方内置仪表盘。"
+                        render()
+                    },
+                )
+            }
+        }
+        return wrapWithTitle(
+            p, "主题模板", cardWithRows(p, listOf(content)),
+        )
+    }
+
+    /**
+     * Allowlisted display data for the template: account note /
+     * email / CF id plus usage numbers already fetched for the
+     * dashboard. Limits/percent only for the TODAY window (the only
+     * period that aligns with daily free limits, same honesty rule
+     * as the dashboard); absent usage omits the numbers entirely
+     * instead of inventing zeroes. No token/cookie key exists.
+     */
+    private fun templateData(
+        acct: Account,
+        st: AccountState,
+    ): TemplateData {
+        val raw = linkedMapOf<String, String>()
+        raw["note"] = acct.displayName
+        acct.email?.trim()?.ifEmpty { null }?.let { raw["email"] = it }
+        acct.cloudflareAccountId?.trim()?.ifEmpty { null }
+            ?.let { raw["cfId"] = it }
+        val usage = st.usage
+        if (usage != null) {
+            val window = st.window
+            val today = window == UsageWindow.TODAY
+            val workers = usageSection(usage, "workers", window, "Workers")
+            lineValue(workers, "请求", "requests")?.let { used ->
+                raw["workersUsed"] = used.toString()
+                if (today) {
+                    raw["workersLimit"] =
+                        QuotaLimits.WORKERS_DAILY_REQUESTS.toString()
+                    val percent = meterInfo(
+                        used, QuotaLimits.WORKERS_DAILY_REQUESTS,
+                    ).percent
+                    raw["quotaPercent"] =
+                        String.format(Locale.US, "%.1f", percent)
+                }
+            }
+            val kv = usageSection(usage, "kv_ops", window, "KV 操作")
+            if (kv != null && kv.error == null) {
+                kvActionValue(kv, "read")?.let {
+                    raw["kvReadsUsed"] = it.toString()
+                }
+                kvActionValue(kv, "write")?.let {
+                    raw["kvWritesUsed"] = it.toString()
+                }
+                if (today) {
+                    raw["kvReadsLimit"] =
+                        QuotaLimits.KV_DAILY_READS.toString()
+                    raw["kvWritesLimit"] =
+                        QuotaLimits.KV_DAILY_WRITES.toString()
+                }
+            }
+            val d1 = usageSection(usage, "d1_rows", window, "D1")
+            lineValue(d1, "行读", "rowsRead")?.let {
+                raw["d1RowsRead"] = it.toString()
+            }
+            lineValue(d1, "行写", "rowsWritten")?.let {
+                raw["d1RowsWritten"] = it.toString()
+            }
+            val kvStorage =
+                usageSection(usage, "kv_storage", null, "KV 存储")
+            lineValue(kvStorage, "字节", "byteCount")?.let {
+                raw["storageBytesUsed"] = it.toString()
+            }
+            val r2Storage =
+                usageSection(usage, "r2_storage", null, "R2 存储")
+            val r2Payload = lineValue(r2Storage, "payloadSize")
+            if (r2Payload != null) {
+                val r2Metadata =
+                    lineValue(r2Storage, "metadataSize") ?: 0L
+                raw["r2BytesUsed"] = (r2Payload + r2Metadata).toString()
+            }
+        }
+        return TemplateData.from(raw).first
     }
 
     // ---- quota dashboard ---------------------------------------------
@@ -2215,6 +2504,8 @@ class ResourcesPage(
 
     companion object {
         const val TAG_SCROLL = "resources-scroll"
+        const val TAG_TEMPLATE_WEBVIEW = "resources-template-webview"
+        private const val TEMPLATE_HEIGHT_DP = 220
 
         /** Usage section keys rendered explicitly in the dashboard. */
         private val KNOWN_USAGE_KEYS: Set<String> = setOf(

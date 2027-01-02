@@ -291,7 +291,7 @@ class MainActivity : Activity() {
                 closeOverlay(); overlayPage = v
                 pageHost?.addView(v, matchParent())
                 v.visibility = View.VISIBLE; refreshBottomBar() } },
-            onOpenTemplate = { showTemplateDialog() },
+            onOpenTemplate = { showTemplateSettings() },
             onPoolCapChanged = { cap ->
                 val s = d.settingsGateway.settings()
                 d.settingsGateway.update(s.copy(webViewPoolCap = cap))
@@ -618,96 +618,18 @@ class MainActivity : Activity() {
     }
 
 
-    private fun showTemplateDialog() {
+    private fun showTemplateSettings() {
         val mgr = deps?.templateManager ?: return
-        val p = palette()
-        val state = mgr.state()
-        val urlInput = io.github.cfmulti.cf_multi.ui.CfWidgets.input(
-            this, p, "https://…/template.html")
-        val shaInput = io.github.cfmulti.cf_multi.ui.CfWidgets.input(
-            this, p, "SHA256 钉选（可选，64 位十六进制）")
-        val status = io.github.cfmulti.cf_multi.ui.CfTheme.text(
-            this, "当前：${state.enabledId}。模板纯 HTML+CSS，零 JS，" +
-                "净化后在隔离 WebView 预览，确认才启用。", 13f,
-            color = p.onSurfaceVariant)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(status); addView(urlInput); addView(shaInput)
-        }
-        io.github.cfmulti.cf_multi.ui.CfDialogs.show(
-            this, p, "界面模板", content, listOf(
-                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("回滚内置") { d ->
-                    mgr.rollbackToBuiltin(); d.dismiss()
-                    android.widget.Toast.makeText(this, "已回滚内置模板",
-                        android.widget.Toast.LENGTH_SHORT).show()
-                },
-                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("取消") { it.dismiss() },
-                io.github.cfmulti.cf_multi.ui.CfDialogs.Action(
-                    "获取并预览", primary = true) { d ->
-                    val url = urlInput.text.toString().trim()
-                    val sha = shaInput.text.toString().trim()
-                        .ifEmpty { null }
-                    status.text = "获取中…"
-                    Thread {
-                        val r = io.github.cfmulti.cf_multi.ui.template
-                            .TemplateFetcher.fetch(url,
-                                io.github.cfmulti.cf_multi.ui.template
-                                    .HttpsTemplateTransport(), sha)
-                        runOnUiThread {
-                            when (r) {
-                                is io.github.cfmulti.cf_multi.ui.template
-                                    .TemplateFetchResult.Rejected ->
-                                    status.text = "已拒绝：${r.reason}"
-                                is io.github.cfmulti.cf_multi.ui.template
-                                    .TemplateFetchResult.Ok -> {
-                                    mgr.stage(r.candidate); d.dismiss()
-                                    showTemplatePreview(mgr)
-                                }
-                            }
-                        }
-                    }.start()
-                },
-            ))
-    }
-
-    private fun showTemplatePreview(
-        mgr: io.github.cfmulti.cf_multi.ui.template.TemplateManager) {
-        val p = palette()
-        val data = io.github.cfmulti.cf_multi.ui.template.TemplateData
-            .from(mapOf("note" to "示例账号", "email" to "a@example.com",
-                "workersUsed" to "42000", "workersLimit" to "100000"))
-            .first
-        val rendered = mgr.preview(data) ?: return
-        val wv = io.github.cfmulti.cf_multi.ui.template
-            .TemplateWebViewFactory.create(this)
-        wv.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            io.github.cfmulti.cf_multi.ui.CfTheme.dp(this, 320))
-        io.github.cfmulti.cf_multi.ui.template.TemplateWebViewFactory
-            .load(wv, rendered)
-        val rep = rendered.report
-        val info = io.github.cfmulti.cf_multi.ui.CfTheme.text(this,
-            "已剥离标签 ${rep.strippedTags.size} · 属性 " +
-                "${rep.strippedAttrs.size} · CSS ${rep.strippedCss.size} · " +
-                "未知占位符 ${rep.unknownPlaceholders.joinToString()}",
-            12f, color = p.onSurfaceVariant)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(info); addView(wv)
-        }
-        io.github.cfmulti.cf_multi.ui.CfDialogs.show(
-            this, p, "模板预览（未启用）", content, listOf(
-                io.github.cfmulti.cf_multi.ui.CfDialogs.Action("放弃") { d ->
-                    mgr.discardStaged(); wv.destroy(); d.dismiss()
-                },
-                io.github.cfmulti.cf_multi.ui.CfDialogs.Action(
-                    "启用此模板", primary = true) { d ->
-                    val ok = mgr.enableStaged(); wv.destroy(); d.dismiss()
-                    android.widget.Toast.makeText(this,
-                        if (ok) "模板已启用" else "启用失败，已保持原模板",
-                        android.widget.Toast.LENGTH_SHORT).show()
-                },
-            ))
+        closeOverlay()
+        val v = io.github.cfmulti.cf_multi.ui.template
+            .TemplateSettingsPage(
+                activity = this, manager = mgr,
+                paletteProvider = { palette() },
+                onBack = { closeOverlay() })
+        overlayPage = v
+        pageHost?.addView(v, matchParent())
+        v.visibility = View.VISIBLE
+        refreshBottomBar()
     }
 
     private fun showOverlay(kind: String, account: Account) {
@@ -722,6 +644,7 @@ class MainActivity : Activity() {
     private fun closeOverlay() {
         val had = overlayPage != null
         (overlayPage as? ResourcesPage)?.destroy()
+        (overlayPage as? io.github.cfmulti.cf_multi.ui.template.TemplateSettingsPage)?.destroy()
         overlayPage?.let { pageHost?.removeView(it) }
         overlayPage = null
         if (had) refreshBottomBar()
@@ -923,6 +846,8 @@ class MainActivity : Activity() {
         settingsStore.load()
         val vaultStore = VaultStore(kv)
         val resourcesStore = ResourcesStore(kv)
+        val templateManager = io.github.cfmulti.cf_multi.ui.template.TemplateManager(
+            io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv))
         val fingerprintStore = FingerprintStore(kv)
         fingerprintStore.load()
         fingerprintStore.onChanged = { accountId ->
@@ -1234,6 +1159,7 @@ class MainActivity : Activity() {
                                 accountPage?.refresh()
                             }
                         },
+                        templateManager = templateManager,
                     )
                     "fingerprint" -> FingerprintPage(
                         activity = this, accountId = account.id,
@@ -1305,8 +1231,7 @@ class MainActivity : Activity() {
                 "0.2.0"
             },
             coreAccountById = { id -> accountStore.byId(id) },
-            templateManager = io.github.cfmulti.cf_multi.ui.template.TemplateManager(
-                io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv)),
+            templateManager = templateManager,
         )
     }
 

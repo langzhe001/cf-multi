@@ -240,7 +240,7 @@ object ScrollPreserve {
             // Rebuilt children report stale height / top=0 until
             // the next layout pass; restoring against that geometry
             // would clamp to the wrong place and mark done.
-            if (content.isLayoutRequested ||
+            if (content?.isLayoutRequested == true ||
                 scroll.isLayoutRequested) return false
             val y = desiredY(contentHeight, viewportHeight)
             done = true

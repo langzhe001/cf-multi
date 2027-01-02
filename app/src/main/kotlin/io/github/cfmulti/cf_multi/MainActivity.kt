@@ -1175,7 +1175,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (handleBackupSafResult(requestCode, resultCode, data)) return
         if (handleVaultSafResult(requestCode, resultCode, data)) return
-        if ((overlayPage as? TemplateSettingsPage)?.onActivityResult(
+        if ((overlayPage as? io.github.cfmulti.cf_multi.ui.template.TemplateSettingsPage)?.onActivityResult(
                 requestCode, resultCode, data) == true) return
         if ((vaultPage as? VaultPage)?.onActivityResult(
                 requestCode, resultCode) == true) return

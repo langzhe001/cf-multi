@@ -34,7 +34,7 @@ class DashboardSensitiveNavTest {
         override fun getOriginalUrl(): String = itemUrl
         override fun getTitle(): String = ""
         override fun getFavicon(): Bitmap? = null
-        override fun getId(): Int = 0
+        override fun clone(): WebHistoryItem = FakeItem(itemUrl)
     }
 
     private class FakeHistory(

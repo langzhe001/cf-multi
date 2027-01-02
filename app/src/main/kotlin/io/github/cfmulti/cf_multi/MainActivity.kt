@@ -62,6 +62,7 @@ import io.github.cfmulti.cf_multi.ui.SettingsPage
 import io.github.cfmulti.cf_multi.ui.FingerprintPage
 import io.github.cfmulti.cf_multi.ui.ResourcesPage
 import io.github.cfmulti.cf_multi.ui.SettingsUi
+import io.github.cfmulti.cf_multi.ui.ToolsPage
 import io.github.cfmulti.cf_multi.ui.VaultPage
 import io.github.cfmulti.cf_multi.mcp.*
 import io.github.cfmulti.cf_multi.web.DashboardAccountStore
@@ -113,7 +114,7 @@ import io.github.cfmulti.cf_multi.web.ProfileWebView
  * stored data unreadable shows the fatal page instead of silently
  * falling back to in-memory state (lib/main.dart parity).
  */
-enum class Page { ACCOUNTS, DASHBOARD, IMPORT, VAULT, SETTINGS }
+enum class Page { ACCOUNTS, DASHBOARD, IMPORT, VAULT, TOOLS, SETTINGS }
 
 class MainActivity : Activity() {
 
@@ -161,6 +162,7 @@ class MainActivity : Activity() {
     private var dashboardPage: View? = null
     private var dashboardOpen: Boolean = false
     private var vaultPage: View? = null
+    private var toolsPage: ToolsPage? = null
     private var overlayPage: View? = null
     private var navBarInset: Int = 0
 
@@ -362,6 +364,7 @@ class MainActivity : Activity() {
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
         vaultPage?.let { pageHost?.addView(it, matchParent()) }
+        toolsPage?.let { pageHost?.addView(it, matchParent()) }
         overlayPage?.let { pageHost?.addView(it, matchParent()) }
         importPage?.let { pageHost?.addView(it, matchParent()) }
         dashboardPage?.let { pageHost?.addView(it, matchParent()) }
@@ -430,6 +433,7 @@ class MainActivity : Activity() {
             Triple(Page.ACCOUNTS, R.drawable.ic_people, "账号"),
             Triple(Page.IMPORT, R.drawable.ic_download, "导入"),
             Triple(Page.VAULT, R.drawable.ic_lock, "密码库"),
+            Triple(Page.TOOLS, R.drawable.ic_tools, "工具"),
             Triple(Page.SETTINGS, R.drawable.ic_settings, "设置"),
         )
         items.forEach { (page, iconRes, label) ->
@@ -521,6 +525,9 @@ class MainActivity : Activity() {
         (importPage as? ImportPage)?.clearSecrets()
         importPage?.let { pageHost?.removeView(it) }
         importPage = null
+        toolsPage?.clearSecrets()
+        toolsPage?.let { pageHost?.removeView(it) }
+        toolsPage = null
         destroyDashboard()
         val savedQuery = accountPage?.searchQuery ?: ""
         buildShell()
@@ -544,6 +551,11 @@ class MainActivity : Activity() {
         if (currentPage == Page.IMPORT && page != Page.IMPORT) {
             (importPage as? ImportPage)?.clearSecrets()
         }
+        if (currentPage == Page.TOOLS && page != Page.TOOLS) {
+            // Tool inputs/outputs are sensitive and memory-only:
+            // wipe them whenever the tab is left.
+            toolsPage?.clearSecrets()
+        }
         if (currentPage == Page.DASHBOARD && page != Page.DASHBOARD) {
             // Leaving the dashboard keeps resident pages pooled;
             // only destroyDashboard() (theme rebuild / Activity
@@ -562,6 +574,10 @@ class MainActivity : Activity() {
             importPage = d.importFactory()
             pageHost?.addView(importPage, matchParent())
         }
+        if (page == Page.TOOLS && toolsPage == null) {
+            toolsPage = ToolsPage(this) { palette() }
+            pageHost?.addView(toolsPage, matchParent())
+        }
         if (page == Page.VAULT && vaultPage == null) {
             vaultPage = d.vaultFactory?.invoke()
             vaultPage?.let { pageHost?.addView(it, matchParent()) }
@@ -577,12 +593,15 @@ class MainActivity : Activity() {
             if (page == Page.SETTINGS) View.VISIBLE else View.GONE
         vaultPage?.visibility =
             if (page == Page.VAULT) View.VISIBLE else View.GONE
+        toolsPage?.visibility =
+            if (page == Page.TOOLS) View.VISIBLE else View.GONE
         dashboardPage?.visibility = View.GONE
         when (page) {
             Page.ACCOUNTS -> accountPage?.refresh()
             Page.IMPORT -> (importPage as? ImportPage)?.refresh()
             Page.SETTINGS -> settingsPage?.refresh()
             Page.VAULT -> (vaultPage as? VaultPage)?.refresh()
+            Page.TOOLS -> toolsPage?.refresh()
             Page.DASHBOARD -> Unit
         }
         refreshBottomBar()
@@ -620,6 +639,7 @@ class MainActivity : Activity() {
             accountPage?.visibility = View.GONE
             importPage?.visibility = View.GONE
             settingsPage?.visibility = View.GONE
+            toolsPage?.visibility = View.GONE
             existing.visibility = View.VISIBLE
             currentPage = Page.DASHBOARD
             if (initialUrl != null) {
@@ -636,6 +656,7 @@ class MainActivity : Activity() {
         accountPage?.visibility = View.GONE
         importPage?.visibility = View.GONE
         settingsPage?.visibility = View.GONE
+        toolsPage?.visibility = View.GONE
         page.visibility = View.VISIBLE
         currentPage = Page.DASHBOARD
         if (initialUrl != null) {
@@ -672,6 +693,10 @@ class MainActivity : Activity() {
             val handled = (dashboardPage as? DashboardPage)
                 ?.handleSystemBack() ?: false
             if (!handled) closeDashboard()
+            return true
+        }
+        if (currentPage == Page.TOOLS &&
+            toolsPage?.handleBack() == true) {
             return true
         }
         if (currentPage != Page.ACCOUNTS) {

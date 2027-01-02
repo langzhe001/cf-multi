@@ -1190,6 +1190,7 @@ class DashboardPage(
                 },
                 CfDialogs.Action("继续进入", primary = true,
                     danger = true) {
+                    if (sensitiveDialog == null) return@Action
                     dismissSensitiveDialog()
                     if (grantToken) {
                         sensitiveGate.grant(

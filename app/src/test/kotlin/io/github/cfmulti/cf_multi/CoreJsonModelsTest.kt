@@ -176,7 +176,9 @@ class CoreJsonModelsTest {
         store.update(dark)
         assertEquals(
             """{"dashboardUrl":"https://dash.cloudflare.com/",""" +
-                """"userAgentOverride":"UA/1","themeModeIndex":2,"webViewPoolCap":4}""",
+                """"userAgentOverride":"UA/1","themeModeIndex":2,"webViewPoolCap":4,""" +
+                """"sensitiveNavConfirmEnabled":true,"sensitiveNavPatterns":null,""" +
+                """"sensitivePageLayerInjectionEnabled":false}""",
             kv.read("settings.v1"),
         )
         val reloaded = SettingsStore(kv)

@@ -107,8 +107,13 @@ object DevTools {
             throw IllegalArgumentException("仅使用自定义字符集时，自定义字符集不能为空")
         }
 
-        fun filtered(cls: String): String =
-            if (o.excludeAmbiguous) cls.filter { it !in AMBIGUOUS } else cls
+        // Separator characters are excluded from the pool when grouping is
+        // active, so groups stay unambiguous.
+        val separatorChars =
+            if (o.separator.isNotEmpty() && o.groupSize > 0) o.separator.toSet() else emptySet()
+        fun filtered(cls: String): String = cls.filter {
+            it !in separatorChars && (!o.excludeAmbiguous || it !in AMBIGUOUS)
+        }
 
         val classes = ArrayList<String>()
         if (!o.customOnly) {
@@ -119,7 +124,7 @@ object DevTools {
         }
         val poolChars = LinkedHashSet<Char>()
         for (cls in classes) for (c in cls) poolChars.add(c)
-        for (c in o.customCharset) poolChars.add(c)
+        for (c in o.customCharset) if (c !in separatorChars) poolChars.add(c)
         if (poolChars.isEmpty()) {
             throw IllegalArgumentException("字符池为空：请至少启用一类字符或填写自定义字符集")
         }

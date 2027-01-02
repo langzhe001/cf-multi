@@ -136,7 +136,7 @@ class TemplateSettingsPage(
                 busy = false
                 // Query/fragment may carry tokens: never keep them
                 // in the visible draft after a fetch attempt.
-                urlDraft = url.substringBefore('?').substringBefore('#')
+                urlDraft = runCatching { val u = java.net.URI(url); "${u.scheme}://${u.host}" }.getOrDefault("")
                 onCandidateResult(result, "已拉取并生成预览，尚未启用")
             }
         }

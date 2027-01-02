@@ -408,15 +408,15 @@ class TemplateHostTest {
             UiTestSupport.layout(page)
             val shown = texts(page)
             assertTrue(shown.contains("预览（尚未启用）"))
-            assertTrue(shown.any { it.contains("内置样例「简洁用量卡」") })
-            assertTrue(shown.any { it.contains("未发现需剥离") })
+            assertTrue(shown.contains("内置样例「简洁用量卡」") })
+            assertTrue(shown.contains("未发现需剥离") })
             assertEquals(BUILTIN_TEMPLATE_ID, manager.state().enabledId)
 
             assertTrue(UiTestSupport.clickText(page, "启用此模板"))
             ShadowLooper.idleMainLooper()
             UiTestSupport.layout(page)
             assertTrue(texts(page).contains("自定义模板已启用"))
-            assertTrue(texts(page).any { it.contains("简洁用量卡 · 已启用") })
+            assertTrue(texts(page).contains("简洁用量卡 · 已启用") })
 
             // Rollback keeps the sample saved; one tap re-previews it,
             // still not enabled until the explicit enable tap.
@@ -509,7 +509,7 @@ class TemplateHostTest {
         try {
             assertTrue(UiTestSupport.clickText(page, "检查模板更新"))
             waitFor("update preview") {
-                texts(page).any { it.contains("发现新版本") }
+                texts(page).contains("发现新版本") }
             }
             UiTestSupport.layout(page)
             assertTrue(texts(page).contains("预览（尚未启用）"))
@@ -547,7 +547,7 @@ class TemplateHostTest {
             setInput(page, "模板地址", "https://themes.example.com/t.html")
             assertTrue(UiTestSupport.clickText(page, "拉取并预览"))
             waitFor("fetch error with retry") {
-                texts(page).any { it.contains("拉取失败（HTTP 404）") }
+                texts(page).contains("拉取失败（HTTP 404）") }
             }
             UiTestSupport.layout(page)
             // URL draft is kept for editing/retry.
@@ -632,7 +632,7 @@ class TemplateHostTest {
                 ),
             )
             waitFor("export done") {
-                texts(page).any { it.contains("模板文件已导出") }
+                texts(page).contains("模板文件已导出") }
             }
             assertEquals(
                 manager.state().custom!!.html,

@@ -22,6 +22,7 @@ import io.github.cfmulti.cf_multi.ui.CfSnack
 import io.github.cfmulti.cf_multi.ui.CfSwitch
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
+import io.github.cfmulti.cf_multi.ui.ScrollPreserve
 import java.net.URI
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -648,6 +649,9 @@ class McpSettingsPage(
     }
 
     fun refresh() {
+        // Fold/scroll: rebuild creates a fresh ScrollView at 0;
+        // carry the old position over, restored pre-draw.
+        val savedScrollY = ScrollPreserve.capture(this)
         removeAllViews()
         val p = palette
         val backdrop = CfWidgets.backdrop(activity, p)
@@ -681,6 +685,7 @@ class McpSettingsPage(
                 CfWidgets.row(activity, p, R.drawable.ic_refresh, tint = 2,
                     title = "重新读取") { reload() },
             )))
+            ScrollPreserve.restoreIn(this, savedScrollY)
             return
         }
 
@@ -690,6 +695,7 @@ class McpSettingsPage(
         highRiskSection(body, p, settings)
         auditSection(body, p, settings)
         securitySection(body, p)
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     /**
@@ -920,6 +926,44 @@ class McpSettingsPage(
         val block = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
+        // In-place fold (Slice C): notes are built into
+        // contentHost on expand and removed on collapse, so
+        // collapsed text stays out of the tree exactly as
+        // before, but the page/ScrollView is never rebuilt
+        // and scroll position cannot jump to the top.
+        var subtitleView: TextView? = null
+        var chevronView: View? = null
+        val contentHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun renderNotes() {
+            contentHost.removeAllViews()
+            if (securityExpanded) {
+                contentHost.addView(CfTheme.divider(activity, p))
+                contentHost.addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
+                        CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
+                    notes.forEachIndexed { index, (iconRes, text) ->
+                        if (index > 0) {
+                            addView(View(activity), LinearLayout.LayoutParams(
+                                1, CfTheme.dp(activity, 12)))
+                        }
+                        addView(LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            addView(CfWidgets.icon(activity, iconRes,
+                                p.onSurfaceVariant, 18))
+                            addView(View(activity), LinearLayout.LayoutParams(
+                                CfTheme.dp(activity, 12), 1))
+                            addView(CfTheme.text(activity, text, 14f,
+                                color = p.onSurface),
+                                LinearLayout.LayoutParams(0,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        })
+                    }
+                })
+            }
+        }
         block.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -932,8 +976,16 @@ class McpSettingsPage(
             contentDescription =
                 if (securityExpanded) "收起安全说明" else "展开安全说明"
             setOnClickListener {
-                securityExpanded = !securityExpanded
-                refresh()
+                ScrollPreserve.toggleInPlace(it) {
+                    securityExpanded = !securityExpanded
+                    it.contentDescription = if (securityExpanded) "收起安全说明" else "展开安全说明"
+                    subtitleView?.text =
+                        if (securityExpanded) "点按收起"
+                        else "共 ${notes.size} 条 · 点开查看"
+                    chevronView?.rotation =
+                        if (securityExpanded) 180f else 0f
+                    renderNotes()
+                }
             }
             addView(CfWidgets.iconDisc(activity, p,
                 R.drawable.ic_lock, tint = 6))
@@ -949,40 +1001,19 @@ class McpSettingsPage(
                     } else {
                         "共 ${notes.size} 条 · 点开查看"
                     }, 13f, color = p.onSurfaceVariant).apply {
+                    subtitleView = this
                     setPadding(0, CfTheme.dp(activity, 2), 0, 0)
                 })
             }, LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(CfWidgets.icon(activity, R.drawable.ic_expand_more,
                 p.onSurfaceVariant, 20).apply {
+                chevronView = this
                 rotation = if (securityExpanded) 180f else 0f
             })
         })
-        if (securityExpanded) {
-            block.addView(CfTheme.divider(activity, p))
-            block.addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
-                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 14))
-                notes.forEachIndexed { index, (iconRes, text) ->
-                    if (index > 0) {
-                        addView(View(activity), LinearLayout.LayoutParams(
-                            1, CfTheme.dp(activity, 12)))
-                    }
-                    addView(LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        addView(CfWidgets.icon(activity, iconRes,
-                            p.onSurfaceVariant, 18))
-                        addView(View(activity), LinearLayout.LayoutParams(
-                            CfTheme.dp(activity, 12), 1))
-                        addView(CfTheme.text(activity, text, 14f,
-                            color = p.onSurface),
-                            LinearLayout.LayoutParams(0,
-                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                    })
-                }
-            })
-        }
+        block.addView(contentHost)
+        renderNotes()
         body.addView(group(listOf(block)))
     }
 

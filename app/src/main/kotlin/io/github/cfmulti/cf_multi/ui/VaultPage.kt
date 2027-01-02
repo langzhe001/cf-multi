@@ -130,7 +130,7 @@ class VaultPage(
             } else if (totpViews.isNotEmpty()) {
                 // Auto-lock fired while the page was open.
                 vault.lock()
-                refresh()
+                refresh(preserveScroll = false)
                 CfSnack.show(activity, palette, "密码库已自动锁定")
                 return
             }
@@ -169,7 +169,8 @@ class VaultPage(
     /** Lock now and re-render the gate. */
     fun lockNow() {
         vault.lock()
-        refresh()
+        // Locking is a navigation to the gate: start at its top.
+        refresh(preserveScroll = false)
     }
 
     private fun applyFlagSecure() {
@@ -186,7 +187,9 @@ class VaultPage(
     // Rendering
     // ------------------------------------------------------------------
 
-    fun refresh() {
+    fun refresh(preserveScroll: Boolean = true) {
+        val savedScrollY =
+            if (preserveScroll) ScrollPreserve.capture(this) else 0
         remaskRunnables.forEach { handler.removeCallbacks(it) }
         remaskRunnables.clear()
         totpViews.clear()
@@ -241,6 +244,7 @@ class VaultPage(
                     title = "重试") { refresh() },
             )))
         }
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     private fun renderLocked(body: LinearLayout) {

@@ -2,6 +2,7 @@ package io.github.cfmulti.cf_multi.ui
 
 import android.app.Activity
 import android.graphics.Color
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -58,6 +59,17 @@ import kotlin.math.roundToLong
  * area so dragging stays usable. Searching keeps the gateway's scored
  * order (usage sort does not re-order search results) and forces group
  * sections expanded.
+ *
+ * Card final layout: avatar top-left on the same row as the name,
+ * health dot immediately after the name text, note/ID sub-row below,
+ * resources/switch/more icon row at the right. No 未检测 badge, no
+ * 当前 word and no blue vertical bar on the card: the selected
+ * (active) account is marked only by a blue (palette primary) border
+ * plus a subtle primary-tinted elevation glow. The Workers bar spans
+ * the full card content width on one row with the bare remaining
+ * percent and the (up to five) metric dots right-aligned. An expired
+ * login shows exactly one 登录已过期 badge plus 重新登录, never a
+ * duplicate status chip.
  */
 class AccountListPage(
     private val activity: Activity,
@@ -110,6 +122,7 @@ class AccountListPage(
     fun refresh() = rebuildAll()
 
     private fun rebuildAll() {
+        val savedScrollY = ScrollPreserve.capture(this)
         removeAllViews()
         val p = palette
         val backdrop = CfWidgets.backdrop(activity, p)
@@ -224,6 +237,7 @@ class AccountListPage(
         backdrop.addView(fab)
 
         refreshList()
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     private fun visibleAccounts(all: List<AccountUi>): List<AccountUi> {
@@ -238,6 +252,19 @@ class AccountListPage(
         account.group?.trim()?.ifEmpty { null }
 
     private fun refreshList() {
+        // Group collapse / sort / reorder rebuild the list inside
+        // the same ScrollView; keep scrollY (clamped pre-draw) so
+        // folding a group never snaps the page around.
+        val savedScrollY =
+            if (::scrollView.isInitialized) scrollView.scrollY else 0
+        try {
+            refreshListInner()
+        } finally {
+            ScrollPreserve.restoreIn(this, savedScrollY)
+        }
+    }
+
+    private fun refreshListInner() {
         val p = palette
         val all = gateway.accounts()
         val searching = query.trim().isNotEmpty()
@@ -469,7 +496,12 @@ class AccountListPage(
                         "保存失败：${msg(e)}")
                     return@setOnClickListener
                 }
+                // Anchor on this group header across the list
+                // rebuild (tag = group-header-<name>), pre-draw.
+                val anchor = ScrollPreserve.captureAnchor(it)
                 refreshList()
+                ScrollPreserve.restoreAnchor(
+                    this@AccountListPage, anchor)
             }
         }
     }
@@ -515,8 +547,12 @@ class AccountListPage(
         val p = palette
         val isActive = gateway.activeAccountId() == account.id
         // No cached summary = no quota layout at all. Reorder mode
-        // also hides it so the drag affordances stay uncluttered.
+        // also hides it so the drag affordances stay uncluttered. A
+        // summary with neither Workers nor dots is no data too (the
+        // builder never returns one; guard anyway).
         val quota = if (dragIndex == null) summary else null
+        val hasQuotaData = quota != null &&
+            (quota.workers != null || quota.dots.isNotEmpty())
         // Title is the note when one is set (displayName), so the label
         // moves into the subtitle to stay identifiable; without a note
         // the label is the title and is not repeated below.
@@ -527,15 +563,49 @@ class AccountListPage(
             account.cfAccountId?.takeIf { it.trim().isNotEmpty() }
                 ?.let { "ID $it" },
         ).joinToString(" · ")
+        // Expired login: exactly one 登录已过期 badge + 重新登录, and
+        // never a duplicate status chip (失效需重登, or a stale 已登录
+        // when only the persisted badge set says expired). Reorder
+        // mode hides badge + button like the quota area. Undetected
+        // states (UNKNOWN / LOGIN_PENDING / ERROR) render no badge at
+        // all; only a verified 已登录 / 未登录 keeps its chip.
+        val loginExpired = LoginExpiry.badgeVisible(
+            loginExpiredSnapshot, account.id,
+            account.loginState == LoginState.EXPIRED,
+        )
+        val showExpiredBadge = dragIndex == null && loginExpired
+        val showLoginChip = !loginExpired &&
+            (account.loginState == LoginState.LOGGED_IN ||
+                account.loginState == LoginState.LOGGED_OUT)
 
+        // Selected = blue border + subtle glow only: no 当前 word, no
+        // blue vertical bar. Border/glow colours come from the palette
+        // primary token, so both themes stay on-token (light accent,
+        // dark lifted accent).
         val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             tag = "account-card-${account.id}"
-            background = CfTheme.rounded(p.cardFill, CfTheme.RADIUS_LG,
-                activity, p.cardBorder)
+            isSelected = isActive
+            background = if (isActive) {
+                CfTheme.rounded(p.cardFill, CfTheme.RADIUS_LG, activity,
+                    p.primary, strokeDp = 1.5f)
+            } else {
+                CfTheme.rounded(p.cardFill, CfTheme.RADIUS_LG, activity,
+                    p.cardBorder)
+            }
             foreground = CfWidgets.ripple(activity, p, CfTheme.RADIUS_LG)
             clipToOutline = true
+            elevation = if (isActive) {
+                CfTheme.dp(activity, 6).toFloat()
+            } else 0f
+            if (Build.VERSION.SDK_INT >= 28) {
+                outlineSpotShadowColor = if (isActive) {
+                    CfTheme.withAlpha(p.primary, 0.45f)
+                } else Color.TRANSPARENT
+                outlineAmbientShadowColor = if (isActive) {
+                    CfTheme.withAlpha(p.primary, 0.35f)
+                } else Color.TRANSPARENT
+            }
             setPadding(CfTheme.dp(activity, 16), CfTheme.dp(activity, 14),
                 CfTheme.dp(activity, 8), CfTheme.dp(activity, 14))
             if (dragIndex == null) {
@@ -545,201 +615,240 @@ class AccountListPage(
                 setOnLongClickListener { showAccountMenu(account); true }
             }
         }
-        card.addView(avatarView(account))
-        card.addView(View(activity), LinearLayout.LayoutParams(
+
+        // Header row: avatar top-left on the same row as the name,
+        // text column in the middle, icon row at the right. Everything
+        // top-aligned so the avatar/name row stays the card's top row
+        // however tall the status/quota area below it grows.
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            tag = "account-header-${account.id}"
+        }
+        header.addView(avatarView(account).apply {
+            tag = "account-avatar-${account.id}"
+        })
+        header.addView(View(activity), LinearLayout.LayoutParams(
             CfTheme.dp(activity, 12), 1))
-        card.addView(LinearLayout(activity).apply {
+        header.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            addView(LinearLayout(activity).apply {
+            // Name row: the health dot follows the name text
+            // immediately (never pushed to the row's far end). The
+            // name shrink-wraps short titles and ellipsizes long ones
+            // into the space left after reserving the dot, so the dot
+            // is never starved or pushed into the icon row.
+            val nameView = CfTheme.text(activity, account.displayName,
+                15f, semibold = true, color = p.onSurface).apply {
+                tag = "account-name-${account.id}"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            // Health is null only for a metric-less summary, which
+            // hasQuotaData already excludes; guard anyway.
+            val healthDot = if (hasQuotaData) quota?.health?.let { health ->
+                View(activity).apply {
+                    tag = "quota-dot-${account.id}"
+                    contentDescription = healthLabel(health)
+                    background = CfTheme.oval(healthColor(p, health))
+                    layoutParams = LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 10),
+                        CfTheme.dp(activity, 10))
+                }
+            } else null
+            val dotReservePx = if (healthDot != null) {
+                CfTheme.dp(activity, 6) + CfTheme.dp(activity, 10)
+            } else 0
+            addView(object : LinearLayout(activity) {
+                override fun onMeasure(widthMeasureSpec: Int,
+                                       heightMeasureSpec: Int) {
+                    if (MeasureSpec.getMode(widthMeasureSpec) !=
+                        MeasureSpec.UNSPECIFIED) {
+                        val available = MeasureSpec.getSize(
+                            widthMeasureSpec) - paddingLeft - paddingRight
+                        nameView.maxWidth =
+                            (available - dotReservePx).coerceAtLeast(0)
+                    }
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }.apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(CfTheme.text(activity, account.displayName, 15f,
-                    semibold = true, color = p.onSurface).apply {
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                if (isActive) {
+                tag = "account-name-row-${account.id}"
+                addView(nameView, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT))
+                if (healthDot != null) {
                     addView(View(activity), LinearLayout.LayoutParams(
                         CfTheme.dp(activity, 6), 1))
-                    addView(CfTheme.text(activity, "当前", 11f,
-                        semibold = true, color = p.onPrimaryContainer)
-                        .apply {
-                            background = CfTheme.rounded(p.primaryContainer,
-                                CfTheme.RADIUS_XS, activity)
-                            setPadding(CfTheme.dp(activity, 6),
-                                CfTheme.dp(activity, 1),
-                                CfTheme.dp(activity, 6),
-                                CfTheme.dp(activity, 1))
-                        })
-                }
-                // Overall health dot at the title row's end
-                // (top-right of the card's text column). Health is
-                // null only for a metric-less summary, which the
-                // builder never returns; guard anyway.
-                quota?.health?.let { health ->
-                    addView(View(activity), LinearLayout.LayoutParams(
-                        CfTheme.dp(activity, 8), 1))
-                    addView(View(activity).apply {
-                        tag = "quota-dot-${account.id}"
-                        contentDescription = healthLabel(health)
-                        background = CfTheme.oval(healthColor(p, health))
-                        layoutParams = LinearLayout.LayoutParams(
-                            CfTheme.dp(activity, 10),
-                            CfTheme.dp(activity, 10))
-                    })
+                    addView(healthDot)
                 }
             })
+            // Sub-row: note's label / email / ID, under the name.
             if (subtitle.isNotEmpty()) {
                 addView(CfTheme.text(activity, subtitle, 13f,
                     color = p.onSurfaceVariant).apply {
+                    tag = "account-subtitle-${account.id}"
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, CfTheme.dp(activity, 2), 0, 0)
                 })
             }
-            addView(View(activity), LinearLayout.LayoutParams(
-                1, CfTheme.dp(activity, 6)))
-            addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(CfWidgets.loginChip(activity, p, account.loginState))
-                // 登录已过期 badge + one-tap 重新登录 (Phase 2 slice
-                // A). Hidden in reorder mode so dragging stays
-                // usable; the button is its own clickable child, so
-                // tapping it never triggers the card's open.
-                val loginExpired = dragIndex == null &&
-                    LoginExpiry.badgeVisible(
-                        loginExpiredSnapshot, account.id,
-                        account.loginState == LoginState.EXPIRED,
-                    )
-                if (loginExpired) {
-                    addView(View(activity), LinearLayout.LayoutParams(
-                        CfTheme.dp(activity, 6), 1))
-                    addView(CfTheme.text(activity, "登录已过期", 11f,
-                        semibold = true, color = p.onWarningContainer)
-                        .apply {
-                            tag = "login-expired-badge-${account.id}"
-                            background = CfTheme.rounded(
-                                p.warningContainer, CfTheme.RADIUS_XS,
-                                activity)
-                            setPadding(CfTheme.dp(activity, 6),
-                                CfTheme.dp(activity, 2),
-                                CfTheme.dp(activity, 6),
-                                CfTheme.dp(activity, 2))
-                        })
-                    addView(View(activity), LinearLayout.LayoutParams(
-                        CfTheme.dp(activity, 6), 1))
-                    addView(CfTheme.text(activity, "重新登录", 12f,
-                        semibold = true, color = p.onPrimaryContainer)
-                        .apply {
-                            tag = "relogin-${account.id}"
-                            contentDescription =
-                                "重新登录 ${account.displayName}"
-                            background = CfTheme.rounded(
-                                p.primaryContainer, CfTheme.RADIUS_XS,
-                                activity)
-                            setPadding(CfTheme.dp(activity, 8),
-                                CfTheme.dp(activity, 3),
-                                CfTheme.dp(activity, 8),
-                                CfTheme.dp(activity, 3))
-                            isClickable = true
-                            isFocusable = true
-                            setOnClickListener { relogin(account) }
-                        })
-                }
-            })
-            if (quota != null) {
-                addView(quotaBlock(account, quota))
+            if (showLoginChip || showExpiredBadge) {
+                addView(View(activity), LinearLayout.LayoutParams(
+                    1, CfTheme.dp(activity, 6)))
+                addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    tag = "account-status-${account.id}"
+                    if (showLoginChip) {
+                        addView(CfWidgets.loginChip(activity, p,
+                            account.loginState))
+                    }
+                    if (showExpiredBadge) {
+                        addView(CfTheme.text(activity, "登录已过期", 11f,
+                            semibold = true, color = p.onWarningContainer)
+                            .apply {
+                                tag = "login-expired-badge-${account.id}"
+                                background = CfTheme.rounded(
+                                    p.warningContainer, CfTheme.RADIUS_XS,
+                                    activity)
+                                setPadding(CfTheme.dp(activity, 6),
+                                    CfTheme.dp(activity, 2),
+                                    CfTheme.dp(activity, 6),
+                                    CfTheme.dp(activity, 2))
+                            })
+                        addView(View(activity), LinearLayout.LayoutParams(
+                            CfTheme.dp(activity, 6), 1))
+                        // The button is its own clickable child, so
+                        // tapping it never triggers the card's open.
+                        addView(CfTheme.text(activity, "重新登录", 12f,
+                            semibold = true, color = p.onPrimaryContainer)
+                            .apply {
+                                tag = "relogin-${account.id}"
+                                contentDescription =
+                                    "重新登录 ${account.displayName}"
+                                background = CfTheme.rounded(
+                                    p.primaryContainer, CfTheme.RADIUS_XS,
+                                    activity)
+                                setPadding(CfTheme.dp(activity, 8),
+                                    CfTheme.dp(activity, 3),
+                                    CfTheme.dp(activity, 8),
+                                    CfTheme.dp(activity, 3))
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener { relogin(account) }
+                            })
+                    }
+                })
             }
         }, LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
+        // Right icon row, kept exactly: resources / switch / more
+        // (reorder mode swaps in up / down / drag handle).
+        val actions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            tag = "account-actions-${account.id}"
+        }
         if (dragIndex != null) {
             // Move buttons are the guaranteed path; the long-press drag
             // handle stays as a secondary affordance (Dart CI lesson).
-            card.addView(CfWidgets.iconButton(activity, p,
+            actions.addView(CfWidgets.iconButton(activity, p,
                 R.drawable.ic_arrow_upward, "上移",
                 enabled = dragIndex > 0) { onMove(-1) })
-            card.addView(CfWidgets.iconButton(activity, p,
+            actions.addView(CfWidgets.iconButton(activity, p,
                 R.drawable.ic_arrow_downward, "下移",
                 enabled = dragIndex < dragCount - 1) { onMove(1) })
-            card.addView(dragHandle(card, dragIndex, dragCount))
+            actions.addView(dragHandle(card, dragIndex, dragCount))
         } else {
-            card.addView(CfWidgets.iconButton(activity, p,
+            actions.addView(CfWidgets.iconButton(activity, p,
                 R.drawable.ic_dashboard, "资源与额度") {
                 openResources(account)
             })
-            card.addView(CfWidgets.iconButton(activity, p,
+            actions.addView(CfWidgets.iconButton(activity, p,
                 if (isActive) R.drawable.ic_check_circle
                 else R.drawable.ic_swap_horiz,
                 if (isActive) "已是当前账号" else "快速切换为当前账号",
                 tint = if (isActive) p.primary else null,
                 enabled = !isActive) { fastSwitch(account) })
-            card.addView(CfWidgets.iconButton(activity, p,
+            actions.addView(CfWidgets.iconButton(activity, p,
                 R.drawable.ic_more_vert, "更多操作") {
                 showAccountMenu(account)
             })
         }
+        header.addView(actions)
+        card.addView(header)
+        if (hasQuotaData && quota != null) {
+            card.addView(quotaBlock(account, quota))
+        }
         return card
     }
 
-    // ---- Phase 1: card quota area -----------------------------------
-    // Rendered only with a cached summary. The percent is the bare
-    // remaining number ("82%", no 剩余 wording); tapping the Workers
-    // row swaps it to remaining count + relative update time for ~3s.
-    // Metric dots carry no visible labels; tapping one snacks its
-    // detail. Both rows are clickable so taps never open the account.
+    // ---- Card quota row ----------------------------------------------
+    // Rendered only with a cached summary that has data; no data = no
+    // quota layout at all. One full-width row under the header (it
+    // spans the whole card content width, under the avatar too):
+    // Workers bar flexing to fill, bare remaining percent ("82%", no
+    // 剩余 wording), then the metric dots right-aligned at the row's
+    // end. Tapping the row swaps the percent to remaining count +
+    // relative update time for ~3s; tapping a dot snacks its detail.
+    // Both are clickable so taps never open the account; a dot tap is
+    // consumed by the dot, so it never triggers the row detail either.
 
     private fun quotaBlock(account: AccountUi,
                            summary: QuotaSummary): LinearLayout {
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, CfTheme.dp(activity, 8), 0, 0)
-            summary.workers?.let { workers ->
-                addView(workersQuotaRow(account, summary, workers))
-            }
-            val dots = summary.dots.orEmpty()
-            if (dots.isNotEmpty()) {
-                addView(quotaDotsRow(account, dots))
-            }
-        }
-    }
-
-    private fun workersQuotaRow(account: AccountUi,
-                                summary: QuotaSummary,
-                                workers: QuotaMetric): LinearLayout {
         val p = palette
-        val percentText = percentLabel(workers.remainingPercent)
-        val percentView = CfTheme.text(activity, percentText, 12f,
-            semibold = true, color = healthColor(p, workers.health))
-            .apply {
+        val workers = summary.workers
+        val dots = summary.dots
+        val percentText = workers?.let { percentLabel(it.remainingPercent) }
+        val percentView = if (workers != null && percentText != null) {
+            CfTheme.text(activity, percentText, 12f, semibold = true,
+                color = healthColor(p, workers.health)).apply {
                 tag = "quota-percent-${account.id}"
                 maxLines = 1
             }
+        } else null
         val handler = Handler(Looper.getMainLooper())
         var revert: Runnable? = null
         return LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             tag = "quota-area-${account.id}"
-            contentDescription = "Workers 额度"
+            contentDescription =
+                if (workers != null) "Workers 额度" else "额度"
             isClickable = true
             isFocusable = true
             foreground = CfWidgets.ripple(activity, p, CfTheme.RADIUS_SM)
-            setPadding(0, CfTheme.dp(activity, 4),
-                CfTheme.dp(activity, 4), CfTheme.dp(activity, 4))
-            addView(QuotaMeterBarView(activity, usedFraction(workers),
-                healthColor(p, workers.health), p.surfaceHighest,
-                defaultHeightDp = 6).apply {
-                tag = "quota-bar-${account.id}"
-                contentDescription =
-                    "Workers 已用 ${percentLabel(workers.percent)}"
-            }, LinearLayout.LayoutParams(0, CfTheme.dp(activity, 6), 1f))
-            addView(View(activity), LinearLayout.LayoutParams(
-                CfTheme.dp(activity, 8), 1))
-            addView(percentView)
+            setPadding(0, CfTheme.dp(activity, 8), 0, 0)
+            if (workers != null && percentView != null) {
+                addView(QuotaMeterBarView(activity, usedFraction(workers),
+                    healthColor(p, workers.health), p.surfaceHighest,
+                    defaultHeightDp = 6).apply {
+                    tag = "quota-bar-${account.id}"
+                    contentDescription =
+                        "Workers 已用 ${percentLabel(workers.percent)}"
+                }, LinearLayout.LayoutParams(0,
+                    CfTheme.dp(activity, 6), 1f))
+                addView(View(activity), LinearLayout.LayoutParams(
+                    CfTheme.dp(activity, 8), 1))
+                addView(percentView)
+            } else {
+                // Dots-only summary: the flex spacer keeps the dots
+                // right-aligned with no bar/percent invented.
+                addView(View(activity), LinearLayout.LayoutParams(
+                    0, 1, 1f))
+            }
+            if (dots.isNotEmpty()) {
+                addView(View(activity), LinearLayout.LayoutParams(
+                    CfTheme.dp(activity, 8), 1))
+                addView(quotaDots(account, dots))
+            }
             setOnClickListener {
+                if (workers == null || percentView == null ||
+                    percentText == null) {
+                    return@setOnClickListener
+                }
                 revert?.let { handler.removeCallbacks(it) }
                 percentView.text =
                     "${metricAmount(workers, workers.remaining)} · " +
@@ -753,16 +862,17 @@ class AccountListPage(
         }
     }
 
-    private fun quotaDotsRow(account: AccountUi,
-                             dots: List<QuotaMetric>): LinearLayout {
+    /** Up to five small metric dots (KV/D1/R2 in builder order; an
+     *  absent metric stays absent, never a fabricated dot). No visible
+     *  labels; tapping one snacks its detail. Gaps between dots fall
+     *  through to the quota row's detail tap. */
+    private fun quotaDots(account: AccountUi,
+                          dots: List<QuotaMetric>): LinearLayout {
         val p = palette
         return LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             tag = "quota-dots-${account.id}"
-            // Consume taps between dots so they never open the account.
-            isClickable = true
-            setOnClickListener {}
             dots.forEachIndexed { index, metric ->
                 addView(FrameLayout(activity).apply {
                     tag = "quota-dotitem-${account.id}-$index"

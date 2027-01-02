@@ -105,6 +105,9 @@ class FingerprintPage(
     }
 
     fun refresh() {
+        // Fold/scroll: rebuild creates a fresh ScrollView at 0;
+        // carry the old position over, restored pre-draw.
+        val savedScrollY = ScrollPreserve.capture(this)
         removeAllViews()
         fields.clear()
         val p = palette
@@ -436,6 +439,7 @@ class FingerprintPage(
         )
 
         updateValidationAndSummary()
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     // ---- draft collection / validation ----

@@ -50,6 +50,9 @@ class RecentVisitsPage(
     }
 
     fun refresh() {
+        // Fold/scroll: rebuild creates a fresh ScrollView at 0;
+        // carry the old position over, restored pre-draw.
+        val savedScrollY = ScrollPreserve.capture(this)
         removeAllViews()
         val p = palette
         val entries = runCatching { entriesProvider() }
@@ -136,6 +139,7 @@ class RecentVisitsPage(
                 CfTheme.dp(activity, 20),
                 CfTheme.dp(activity, CfTheme.GUTTER), 0)
         })
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     private fun header(

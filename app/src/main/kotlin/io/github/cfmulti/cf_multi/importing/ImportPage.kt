@@ -24,6 +24,7 @@ import android.widget.Toast
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.ui.CfDialogs
 import io.github.cfmulti.cf_multi.ui.CfWidgets
+import io.github.cfmulti.cf_multi.ui.ScrollPreserve
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import java.util.concurrent.Executors
 
@@ -172,6 +173,9 @@ class ImportPage(
     // --- rendering -------------------------------------------------------------
 
     private fun rebuild() {
+        // This page IS the ScrollView; rebuilding its child must
+        // not lose scrollY (method/security folds land here).
+        val savedScrollY = scrollY
         // Preserve in-progress secret input across expand/collapse renders.
         val saved = mapOf(
             "token" to (tokenField?.text?.toString() ?: ""),
@@ -218,6 +222,7 @@ class ImportPage(
         root.addView(tokenCard(selected, saved))
         root.addView(cookieCard(selected, saved))
         root.addView(metadataCard(saved))
+        ScrollPreserve.restore(this, savedScrollY)
     }
 
     private fun accountPickerCard(
@@ -1088,13 +1093,20 @@ class ImportPage(
             setPadding(dp(16), dp(14), dp(16), dp(14))
             isClickable = true
             isFocusable = true
+            tag = "import-route-$index"
             contentDescription =
                 if (open) "收起$title" else "展开$title"
             setOnClickListener {
+                // Accordion rebuild is unavoidable (only the open
+                // route's secret fields exist), so anchor on this
+                // header: opening a lower route closes the one
+                // above and plain scrollY would shift it away.
+                val anchor = ScrollPreserve.captureAnchor(it)
                 clearFocus()
                 if (open || index != 1) showToken = false
                 openRoute = if (open) -1 else index
                 rebuild()
+                ScrollPreserve.restoreAnchor(this@ImportPage, anchor)
             }
         }
         header.addView(numberDisc(index + 1, active = open))
@@ -1211,11 +1223,27 @@ class ImportPage(
     /**
      * Collapsed-by-default 安全说明 inside a route card: one tappable
      * header row; [notes] render only after a tap (one tap away).
-     * Toggling rebuilds, which preserves in-progress secret input.
+     * Toggling is in place (Slice C): no rebuild, so in-progress
+     * secret input and scroll position are both untouched.
      */
     private fun securityBlock(routeIndex: Int,
                               notes: List<String>): View {
-        val expanded = routeIndex in expandedSecurity
+        var expanded = routeIndex in expandedSecurity
+        var subtitleView: TextView? = null
+        var chevronView: View? = null
+        val contentHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun renderNotes() {
+            contentHost.removeAllViews()
+            if (expanded) {
+                notes.forEach { note ->
+                    contentHost.addView(bodyText(note).apply {
+                        setPadding(dp(28), 0, 0, dp(8))
+                    })
+                }
+            }
+        }
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -1233,12 +1261,23 @@ class ImportPage(
                 contentDescription =
                     if (expanded) "收起安全说明" else "展开安全说明"
                 setOnClickListener {
-                    if (expanded) {
-                        expandedSecurity.remove(routeIndex)
-                    } else {
-                        expandedSecurity.add(routeIndex)
+                    ScrollPreserve.toggleInPlace(it) {
+                        expanded = !expanded
+                        if (expanded) {
+                            expandedSecurity.add(routeIndex)
+                        } else {
+                            expandedSecurity.remove(routeIndex)
+                        }
+                        it.contentDescription =
+                            if (expanded) "收起安全说明"
+                            else "展开安全说明"
+                        subtitleView?.text =
+                            if (expanded) "点按收起"
+                            else "共 ${notes.size} 条 · 点开查看"
+                        chevronView?.rotation =
+                            if (expanded) 180f else 0f
+                        renderNotes()
                     }
-                    rebuild()
                 }
                 addView(CfWidgets.icon(activity, R.drawable.ic_lock,
                     inkMuted, 18))
@@ -1255,6 +1294,7 @@ class ImportPage(
                         setTextColor(ink)
                     })
                     addView(TextView(activity).apply {
+                        subtitleView = this
                         text = if (expanded) {
                             "点按收起"
                         } else {
@@ -1266,16 +1306,12 @@ class ImportPage(
                 })
                 addView(CfWidgets.icon(activity,
                     R.drawable.ic_expand_more, inkMuted, 20).apply {
+                    chevronView = this
                     rotation = if (expanded) 180f else 0f
                 })
             })
-            if (expanded) {
-                notes.forEach { note ->
-                    addView(bodyText(note).apply {
-                        setPadding(dp(28), 0, 0, dp(8))
-                    })
-                }
-            }
+            addView(contentHost)
+            renderNotes()
         }
     }
 

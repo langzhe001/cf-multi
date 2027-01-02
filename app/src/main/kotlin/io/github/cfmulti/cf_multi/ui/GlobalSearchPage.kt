@@ -120,8 +120,10 @@ class GlobalSearchPage(
     /** Rebuild with the current palette; query and index kept. */
     fun refresh() {
         if (destroyed) return
+        val savedScrollY = ScrollPreserve.capture(this)
         buildShell()
         renderResults()
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     /** Re-read accounts + cached snapshots and rebuild the index. */

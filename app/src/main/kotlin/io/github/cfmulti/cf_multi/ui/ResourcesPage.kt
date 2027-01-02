@@ -42,6 +42,7 @@ import io.github.cfmulti.cf_multi.ui.template.TemplateData
 import io.github.cfmulti.cf_multi.ui.template.TemplateManager
 import io.github.cfmulti.cf_multi.ui.template.TemplateState
 import io.github.cfmulti.cf_multi.ui.template.TemplateWebViewFactory
+import io.github.cfmulti.cf_multi.ui.template.templateSourceLabel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -743,9 +744,11 @@ class ResourcesPage(
             )
         }
         body.addView(sourceFooter(p, st))
-        // Restore after layout so the new body height is known; a
-        // same-account render therefore keeps the reading position.
-        scrollView.post { scrollView.scrollTo(0, savedScrollY) }
+        // Restore on the layout/pre-draw pass, not post{}: post
+        // let one frame draw at the clamped/top position first
+        // (the reported jitter). Same-account renders keep the
+        // reading position; account switch passes 0 (top).
+        ScrollPreserve.restore(scrollView, savedScrollY)
     }
 
     private fun accountCard(
@@ -1026,10 +1029,15 @@ class ResourcesPage(
             setOnClickListener {
                 // In-place expand/collapse: no rebuild, scroll kept,
                 // typed draft in the input survives the toggle.
-                st.tokenExpanded = !st.tokenExpanded
-                content.visibility =
-                    if (st.tokenExpanded) View.VISIBLE else View.GONE
-                chevron.rotation = if (st.tokenExpanded) 180f else 0f
+                // Anchor on the header so a collapse clamp cannot
+                // snap the page around (Slice C).
+                ScrollPreserve.toggleInPlace(it) {
+                    st.tokenExpanded = !st.tokenExpanded
+                    content.visibility =
+                        if (st.tokenExpanded) View.VISIBLE else View.GONE
+                    chevron.rotation =
+                        if (st.tokenExpanded) 180f else 0f
+                }
             }
         }
         val card = cardWithRows(p, listOf(header, content))
@@ -1221,8 +1229,8 @@ class ResourcesPage(
         chrome.addView(spacerH(8))
         chrome.addView(
             CfTheme.text(
-                activity, "主题模板", 14f, semibold = true,
-                color = p.onSurface,
+                activity, "主题模板 · 自定义已启用", 14f,
+                semibold = true, color = p.onSurface,
             ),
             LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
@@ -1250,8 +1258,8 @@ class ResourcesPage(
         content.addView(
             CfTheme.text(
                 activity,
-                "${candidate.id} · SHA-256 " +
-                    "${candidate.sha256.take(12)}… · " +
+                "${candidate.id} · ${templateSourceLabel(candidate)} · " +
+                    "SHA-256 ${candidate.sha256.take(12)}… · " +
                     "隔离渲染，无脚本/联网",
                 12f, color = p.faint,
             ),
@@ -1449,12 +1457,14 @@ class ResourcesPage(
             )
             addView(chevron)
             setOnClickListener {
-                val nowExpanded = key !in st.expandedDetails
-                if (nowExpanded) st.expandedDetails.add(key)
-                else st.expandedDetails.remove(key)
-                content.visibility =
-                    if (nowExpanded) View.VISIBLE else View.GONE
-                chevron.rotation = if (nowExpanded) 180f else 0f
+                ScrollPreserve.toggleInPlace(it) {
+                    val nowExpanded = key !in st.expandedDetails
+                    if (nowExpanded) st.expandedDetails.add(key)
+                    else st.expandedDetails.remove(key)
+                    content.visibility =
+                        if (nowExpanded) View.VISIBLE else View.GONE
+                    chevron.rotation = if (nowExpanded) 180f else 0f
+                }
             }
         }
         return LinearLayout(activity).apply {
@@ -2457,12 +2467,16 @@ class ResourcesPage(
                 ).joinToString(" · ").ifEmpty { null },
                 trailing = chevron,
             ) {
-                val nowExpanded = zone.id !in st.expandedZones
-                if (nowExpanded) st.expandedZones.add(zone.id)
-                else st.expandedZones.remove(zone.id)
-                dnsBlock.visibility =
-                    if (nowExpanded) View.VISIBLE else View.GONE
-                chevron.rotation = if (nowExpanded) 180f else 0f
+                // Anchor on the chevron (inside the tapped row;
+                // the row itself is not referenceable here).
+                ScrollPreserve.toggleInPlace(chevron) {
+                    val nowExpanded = zone.id !in st.expandedZones
+                    if (nowExpanded) st.expandedZones.add(zone.id)
+                    else st.expandedZones.remove(zone.id)
+                    dnsBlock.visibility =
+                        if (nowExpanded) View.VISIBLE else View.GONE
+                    chevron.rotation = if (nowExpanded) 180f else 0f
+                }
             }.apply {
                 contentDescription = "域名 ${zone.name.ifEmpty { zone.id }}"
             }
@@ -2558,12 +2572,14 @@ class ResourcesPage(
             count = section.items.size,
             chevron = chevron,
         ) {
-            val nowCollapsed = key !in st.collapsedSections
-            if (nowCollapsed) st.collapsedSections.add(key)
-            else st.collapsedSections.remove(key)
-            content.visibility =
-                if (nowCollapsed) View.GONE else View.VISIBLE
-            chevron.rotation = if (nowCollapsed) 0f else 180f
+            ScrollPreserve.toggleInPlace(chevron) {
+                val nowCollapsed = key !in st.collapsedSections
+                if (nowCollapsed) st.collapsedSections.add(key)
+                else st.collapsedSections.remove(key)
+                content.visibility =
+                    if (nowCollapsed) View.GONE else View.VISIBLE
+                chevron.rotation = if (nowCollapsed) 0f else 180f
+            }
         }
         return wrapWithTitle(
             p, title, cardWithRows(p, listOf(header, content)),

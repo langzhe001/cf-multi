@@ -7,6 +7,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.BackupEngine
 import io.github.cfmulti.cf_multi.core.BackupInventoryRow
@@ -119,6 +120,48 @@ class BackupSectionController(
         val block = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
+        // In-place fold (Slice C): notes are built into
+        // contentHost on expand and removed on collapse, so
+        // collapsed text stays out of the tree exactly as
+        // before, but the page/ScrollView is never rebuilt
+        // and scroll position cannot jump to the top.
+        var subtitleView: TextView? = null
+        var chevronView: View? = null
+        val contentHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun renderNotes() {
+            contentHost.removeAllViews()
+            if (notesExpanded) {
+                contentHost.addView(CfTheme.divider(activity, p))
+                contentHost.addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(CfTheme.dp(activity, 16),
+                        CfTheme.dp(activity, 14),
+                        CfTheme.dp(activity, 16),
+                        CfTheme.dp(activity, 14))
+                    notes.forEachIndexed { index, text ->
+                        if (index > 0) {
+                            addView(View(activity),
+                                LinearLayout.LayoutParams(
+                                    1, CfTheme.dp(activity, 12)))
+                        }
+                        addView(LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            addView(CfWidgets.icon(activity,
+                                R.drawable.ic_info, p.onSurfaceVariant, 18))
+                            addView(View(activity),
+                                LinearLayout.LayoutParams(
+                                    CfTheme.dp(activity, 12), 1))
+                            addView(CfTheme.text(activity, text, 14f,
+                                color = p.onSurface),
+                                LinearLayout.LayoutParams(0,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        })
+                    }
+                })
+            }
+        }
         block.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -131,8 +174,16 @@ class BackupSectionController(
             contentDescription =
                 if (notesExpanded) "收起备份说明" else "展开备份说明"
             setOnClickListener {
-                notesExpanded = !notesExpanded
-                onDataChanged()
+                ScrollPreserve.toggleInPlace(it) {
+                    notesExpanded = !notesExpanded
+                    it.contentDescription = if (notesExpanded) "收起备份说明" else "展开备份说明"
+                    subtitleView?.text =
+                        if (notesExpanded) "点按收起"
+                        else "共 ${notes.size} 条 · 点开查看"
+                    chevronView?.rotation =
+                        if (notesExpanded) 180f else 0f
+                    renderNotes()
+                }
             }
             addView(CfWidgets.iconDisc(activity, p,
                 R.drawable.ic_lock, tint = 6))
@@ -146,44 +197,19 @@ class BackupSectionController(
                     if (notesExpanded) "点按收起"
                     else "共 ${notes.size} 条 · 点开查看",
                     13f, color = p.onSurfaceVariant).apply {
+                    subtitleView = this
                     setPadding(0, CfTheme.dp(activity, 2), 0, 0)
                 })
             }, LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(CfWidgets.icon(activity, R.drawable.ic_expand_more,
                 p.onSurfaceVariant, 20).apply {
+                chevronView = this
                 rotation = if (notesExpanded) 180f else 0f
             })
         })
-        if (notesExpanded) {
-            block.addView(CfTheme.divider(activity, p))
-            block.addView(LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(CfTheme.dp(activity, 16),
-                    CfTheme.dp(activity, 14),
-                    CfTheme.dp(activity, 16),
-                    CfTheme.dp(activity, 14))
-                notes.forEachIndexed { index, text ->
-                    if (index > 0) {
-                        addView(View(activity),
-                            LinearLayout.LayoutParams(
-                                1, CfTheme.dp(activity, 12)))
-                    }
-                    addView(LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        addView(CfWidgets.icon(activity,
-                            R.drawable.ic_info, p.onSurfaceVariant, 18))
-                        addView(View(activity),
-                            LinearLayout.LayoutParams(
-                                CfTheme.dp(activity, 12), 1))
-                        addView(CfTheme.text(activity, text, 14f,
-                            color = p.onSurface),
-                            LinearLayout.LayoutParams(0,
-                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                    })
-                }
-            })
-        }
+        block.addView(contentHost)
+        renderNotes()
         return block
     }
 

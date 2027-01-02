@@ -1795,6 +1795,33 @@ class TemplateManager(private val store: TemplateStore) {
         previewedSha256 = null
     }
 
+    /**
+     * Stage the stored (saved but disabled) custom template so it can
+     * be previewed and re-enabled through the same hash-bound path —
+     * re-enabling never bypasses preview. False when none is stored.
+     */
+    fun stageStoredCustom(): Boolean {
+        val custom = store.load().custom ?: return false
+        return stage(custom)
+    }
+
+    /**
+     * Check the stored custom template's source for new bytes.
+     * An available update is STAGED for preview only — the enabled
+     * template (custom or builtin) is never changed here, and
+     * enabling still requires preview + explicit tap. Up-to-date /
+     * no-source / rejected leave staging and enabled state untouched.
+     */
+    fun checkForUpdate(transport: TemplateTransport): TemplateUpdateCheck {
+        val result = TemplateUpdateChecker.check(store.load().custom, transport)
+        if (result is TemplateUpdateCheck.UpdateAvailable) {
+            if (!stage(result.candidate)) {
+                return TemplateUpdateCheck.Rejected("update failed validation")
+            }
+        }
+        return result
+    }
+
     /** Roll back to builtin (keeps the custom template stored, disabled). */
     fun rollbackToBuiltin() {
         val s = store.load()
@@ -1826,4 +1853,312 @@ class TemplateManager(private val store: TemplateStore) {
             usedFallback = s.enabledId != BUILTIN_TEMPLATE_ID,
         )
     }
+}
+
+// ---- completion slice: samples, placeholder catalog, update check,
+// ---- file import/export guards (all pure JVM, same hard lines) ----
+
+/**
+ * One allowlisted placeholder, documented for the settings UI.
+ * [TemplatePlaceholderCatalog.entries] must cover
+ * [TemplateData.ALLOWED_KEYS] exactly — a test pins the two sets
+ * together so the reference list can never drift from the allowlist
+ * (and can never advertise a secret key that does not exist).
+ */
+data class TemplatePlaceholderDoc(
+    val key: String,
+    /** Human meaning shown in the reference list. */
+    val meaning: String,
+    /** True for quota numbers, false for account text. */
+    val isNumber: Boolean,
+    /** Example rendered value (illustrative only). */
+    val example: String,
+) {
+    /** Copy-paste form, e.g. `{{note}}`. */
+    val token: String get() = "{{$key}}"
+}
+
+object TemplatePlaceholderCatalog {
+    val entries: List<TemplatePlaceholderDoc> = listOf(
+        TemplatePlaceholderDoc("note", "账号备注 / 显示名", false, "示例账号"),
+        TemplatePlaceholderDoc("email", "账号邮箱", false, "name@example.com"),
+        TemplatePlaceholderDoc(
+            "cfId", "Cloudflare Account ID", false,
+            "0123456789abcdef0123456789abcdef",
+        ),
+        TemplatePlaceholderDoc(
+            "workersUsed", "Workers 今日请求数（已用）", true, "37214",
+        ),
+        TemplatePlaceholderDoc(
+            "workersLimit", "Workers 每日请求上限（仅今日窗口）", true, "100000",
+        ),
+        TemplatePlaceholderDoc(
+            "quotaPercent", "Workers 用量百分比（仅今日窗口，如 37.2）",
+            true, "37.2",
+        ),
+        TemplatePlaceholderDoc("kvReadsUsed", "KV 读取次数（已用）", true, "1204"),
+        TemplatePlaceholderDoc(
+            "kvReadsLimit", "KV 每日读取上限（仅今日窗口）", true, "100000",
+        ),
+        TemplatePlaceholderDoc("kvWritesUsed", "KV 写入次数（已用）", true, "86"),
+        TemplatePlaceholderDoc(
+            "kvWritesLimit", "KV 每日写入上限（仅今日窗口）", true, "1000",
+        ),
+        TemplatePlaceholderDoc("d1RowsRead", "D1 行读数", true, "50210"),
+        TemplatePlaceholderDoc("d1RowsWritten", "D1 行写数", true, "1930"),
+        TemplatePlaceholderDoc("r2BytesUsed", "R2 存储字节数", true, "734003200"),
+        TemplatePlaceholderDoc(
+            "storageBytesUsed", "KV 存储字节数", true, "1048576",
+        ),
+    )
+
+    fun docFor(key: String): TemplatePlaceholderDoc? =
+        entries.firstOrNull { it.key == key }
+}
+
+/**
+ * Built-in sample templates: real, usable starting points shipped in
+ * the app so a user can preview + enable a theme in two taps without
+ * hosting anything, and copy the source (export) as a base for their
+ * own. Samples go through the EXACT same path as fetched/pasted
+ * templates — [candidate] runs [TemplateFetcher.validateBody], the
+ * settings page stages + previews + hash-bound enables — and each
+ * sample must sanitize clean (pinned by test). No sample contains
+ * script, remote resources or non-allowlisted placeholders.
+ */
+data class SampleTemplate(
+    val id: String,
+    val label: String,
+    val description: String,
+    val html: String,
+) {
+    /** Validated candidate (sourceUrl null = local), or Rejected. */
+    fun candidate(): TemplateFetchResult =
+        TemplateFetcher.validateBody(html.toByteArray(Charsets.UTF_8), null)
+
+    val sha256: String
+        get() = TemplateFetcher.sha256Hex(html.toByteArray(Charsets.UTF_8))
+}
+
+val SAMPLE_TEMPLATES: List<SampleTemplate> = listOf(
+    SampleTemplate(
+        id = "sample-clean",
+        label = "简洁用量卡",
+        description = "浅色卡片：账号、Workers 用量与百分比、KV / D1 / 存储概览",
+        html = """
+            <style>
+            body{font-family:sans-serif;margin:0;color:#1e232e;background:#f4f6fb}
+            .card{margin:12px;padding:18px;background:#ffffff;border:1px solid #d8deea;border-radius:16px}
+            .note{font-size:20px;font-weight:700}
+            .sub{color:#5a6478;font-size:13px;margin-top:4px;word-break:break-all}
+            .big{font-size:34px;font-weight:700;margin-top:16px;color:#f6821f}
+            .cap{color:#5a6478;font-size:13px}
+            .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+            .cell{background:#f4f6fb;border-radius:12px;padding:10px 12px}
+            .k{color:#5a6478;font-size:12px}
+            .v{font-size:16px;font-weight:600;margin-top:2px}
+            </style>
+            <div class="card">
+            <div class="note">{{note}}</div>
+            <div class="sub">{{email}}</div>
+            <div class="sub">{{cfId}}</div>
+            <div class="big">{{quotaPercent}}%</div>
+            <div class="cap">Workers 今日用量 {{workersUsed}} / {{workersLimit}}</div>
+            <div class="grid">
+            <div class="cell"><div class="k">KV 读取</div><div class="v">{{kvReadsUsed}} / {{kvReadsLimit}}</div></div>
+            <div class="cell"><div class="k">KV 写入</div><div class="v">{{kvWritesUsed}} / {{kvWritesLimit}}</div></div>
+            <div class="cell"><div class="k">D1 行读 / 行写</div><div class="v">{{d1RowsRead}} / {{d1RowsWritten}}</div></div>
+            <div class="cell"><div class="k">存储字节 R2 / KV</div><div class="v">{{r2BytesUsed}} / {{storageBytesUsed}}</div></div>
+            </div>
+            </div>
+        """.trimIndent(),
+    ),
+    SampleTemplate(
+        id = "sample-dark",
+        label = "深色仪表盘",
+        description = "深色渐变：大号百分比 + 用量明细表，适合夜间查看",
+        html = """
+            <style>
+            body{font-family:sans-serif;margin:0;color:#e8ecf4;background:#10141d}
+            .card{margin:12px;padding:20px;border-radius:18px;background:linear-gradient(135deg,#1b2334,#121826);border:1px solid #2b3550}
+            .note{font-size:18px;font-weight:700;letter-spacing:1px}
+            .sub{color:#93a0b8;font-size:12px;margin-top:4px;word-break:break-all}
+            .big{font-size:48px;font-weight:700;margin-top:18px;color:#ffb86b;text-align:center}
+            .cap{color:#93a0b8;font-size:13px;text-align:center}
+            table{width:100%;margin-top:18px}
+            td{padding:8px 4px;font-size:14px;border-top:1px solid #2b3550}
+            .k{color:#93a0b8}
+            .v{text-align:right;font-weight:600}
+            </style>
+            <div class="card">
+            <div class="note">{{note}}</div>
+            <div class="sub">{{email}} · {{cfId}}</div>
+            <div class="big">{{quotaPercent}}%</div>
+            <div class="cap">Workers {{workersUsed}} / {{workersLimit}}</div>
+            <table>
+            <tr><td class="k">KV 读取</td><td class="v">{{kvReadsUsed}} / {{kvReadsLimit}}</td></tr>
+            <tr><td class="k">KV 写入</td><td class="v">{{kvWritesUsed}} / {{kvWritesLimit}}</td></tr>
+            <tr><td class="k">D1 行读</td><td class="v">{{d1RowsRead}}</td></tr>
+            <tr><td class="k">D1 行写</td><td class="v">{{d1RowsWritten}}</td></tr>
+            <tr><td class="k">R2 存储（字节）</td><td class="v">{{r2BytesUsed}}</td></tr>
+            <tr><td class="k">KV 存储（字节）</td><td class="v">{{storageBytesUsed}}</td></tr>
+            </table>
+            </div>
+        """.trimIndent(),
+    ),
+)
+
+/** Sample whose exact bytes hash to [sha256], or null. */
+fun sampleTemplateForSha(sha256: String): SampleTemplate? =
+    SAMPLE_TEMPLATES.firstOrNull { it.sha256 == sha256 }
+
+/**
+ * Display label for a candidate's origin: built-in sample name,
+ * source host only (never path/query/userinfo), or local import.
+ * Pure so the settings page and the resources card agree.
+ */
+fun templateSourceLabel(candidate: TemplateCandidate): String {
+    sampleTemplateForSha(candidate.sha256)?.let {
+        return "内置样例「${it.label}」"
+    }
+    val url = candidate.sourceUrl ?: return "本地导入"
+    val host = try {
+        URI(url).host
+    } catch (e: Exception) {
+        null
+    }
+    return host?.ifBlank { null } ?: "未知来源"
+}
+
+/** Outcome of re-fetching the stored template's own source URL. */
+sealed interface TemplateUpdateCheck {
+    /** No stored custom template, or it has no source URL to re-check. */
+    data object NoSource : TemplateUpdateCheck
+
+    /** Source still serves the exact stored bytes. Nothing staged. */
+    data class UpToDate(val sha256: String) : TemplateUpdateCheck
+
+    /**
+     * Source serves different bytes. [candidate] is staged for
+     * preview by [TemplateManager.checkForUpdate] and is NEVER
+     * auto-enabled; enabling still needs the explicit tap bound to
+     * the previewed hash. [wasPinned] warns that the stored template
+     * had a SHA-256 pin (or verified signature) that the new bytes
+     * do not carry — the user must eyeball the new hash.
+     */
+    data class UpdateAvailable(
+        val candidate: TemplateCandidate,
+        val currentSha256: String,
+        val wasPinned: Boolean,
+    ) : TemplateUpdateCheck
+
+    /** Re-fetch failed/was rejected; stored template untouched. */
+    data class Rejected(val reason: String) : TemplateUpdateCheck
+}
+
+object TemplateUpdateChecker {
+
+    /**
+     * Pure decision: compare a freshly fetched candidate against the
+     * stored one. Same hash = up to date; any difference = update
+     * available (never an in-place swap).
+     */
+    fun decide(
+        current: TemplateCandidate,
+        fetched: TemplateCandidate,
+    ): TemplateUpdateCheck =
+        if (fetched.sha256 == current.sha256) {
+            TemplateUpdateCheck.UpToDate(current.sha256)
+        } else {
+            TemplateUpdateCheck.UpdateAvailable(
+                candidate = fetched,
+                currentSha256 = current.sha256,
+                wasPinned = current.pinnedSha256 != null ||
+                    current.signatureVerified,
+            )
+        }
+
+    /**
+     * Re-fetch [current]'s source URL through the same https/SSRF
+     * fetch policy as a fresh template. The old pin/signature are
+     * deliberately NOT re-applied: changed bytes would always fail
+     * the old pin, making updates impossible; instead the new bytes
+     * are staged for preview with [TemplateUpdateCheck.UpdateAvailable.wasPinned]
+     * set so the UI can warn. Nothing here enables anything.
+     */
+    fun check(
+        current: TemplateCandidate?,
+        transport: TemplateTransport,
+    ): TemplateUpdateCheck {
+        val url = current?.sourceUrl ?: return TemplateUpdateCheck.NoSource
+        return when (val result = TemplateFetcher.fetch(url, transport)) {
+            is TemplateFetchResult.Ok -> decide(current, result.candidate)
+            is TemplateFetchResult.Rejected ->
+                TemplateUpdateCheck.Rejected(result.reason)
+        }
+    }
+}
+
+/**
+ * File import/export guards (SAF in the settings page). Imported
+ * bytes pass the same [TemplateFetcher.validateBody] gate as fetched
+ * or pasted templates, then stage -> preview -> explicit enable;
+ * the type guards here only reject obviously-wrong files early with
+ * a clear reason (content validation remains the real gate).
+ */
+object TemplateFileImport {
+    val ALLOWED_EXTENSIONS = setOf("html", "htm", "txt")
+    val ALLOWED_MIME_TYPES = setOf(
+        "text/html", "text/plain", "application/xhtml+xml",
+        "application/octet-stream",
+    )
+
+    /**
+     * Validate picked-file metadata + bytes. [fileName] / [mimeType]
+     * may be null (some providers report neither); when present and
+     * clearly not a template text file, reject before parsing.
+     */
+    fun validate(
+        fileName: String?,
+        mimeType: String?,
+        bytes: ByteArray,
+        pinnedSha256: String? = null,
+        ed25519PublicKeyBase64: String? = null,
+        signatureBase64: String? = null,
+    ): TemplateFetchResult {
+        if (bytes.isEmpty()) {
+            return TemplateFetchResult.Rejected("empty template file")
+        }
+        if (bytes.size > TemplateLimits.MAX_SOURCE_BYTES) {
+            return TemplateFetchResult.Rejected(
+                "template file ${bytes.size} bytes exceeds " +
+                    "${TemplateLimits.MAX_SOURCE_BYTES}",
+            )
+        }
+        val ext = fileName?.substringAfterLast('.', "")
+            ?.lowercase()?.ifEmpty { null }
+        if (ext != null && ext !in ALLOWED_EXTENSIONS) {
+            return TemplateFetchResult.Rejected("template file type not allowed")
+        }
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase()
+            ?.ifEmpty { null }
+        if (mime != null && mime !in ALLOWED_MIME_TYPES) {
+            return TemplateFetchResult.Rejected("template file type not allowed")
+        }
+        return TemplateFetcher.validateBody(
+            bytes, null, pinnedSha256,
+            ed25519PublicKeyBase64, signatureBase64,
+        )
+    }
+
+    /** Suggested export file name, derived from the content hash. */
+    fun exportFileName(candidate: TemplateCandidate): String =
+        "cf-template-${candidate.sha256.take(12)}.html"
+
+    /**
+     * Export bytes: the stored custom HTML exactly as-is, so
+     * re-importing the file reproduces the identical SHA-256.
+     */
+    fun exportBytes(candidate: TemplateCandidate): ByteArray =
+        candidate.html.toByteArray(Charsets.UTF_8)
 }

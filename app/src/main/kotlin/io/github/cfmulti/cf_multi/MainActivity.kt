@@ -71,6 +71,7 @@ import io.github.cfmulti.cf_multi.importing.UsageStore
 import io.github.cfmulti.cf_multi.importing.buildQuotaSummary
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.ui.AccountGateway
+import io.github.cfmulti.cf_multi.ui.ScrollPreserve
 import io.github.cfmulti.cf_multi.ui.BackupGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
 import io.github.cfmulti.cf_multi.ui.AccountUi
@@ -930,14 +931,16 @@ class MainActivity : Activity() {
         importPage?.setBackgroundColor(palette().surface)
         (dashboardPage as? DashboardPage)?.applyPalette(palette())
         show(currentPage)
+        // Pre-draw restore (Slice C): post{} drew one frame at
+        // the top first.
         if (savedAccountScroll > 0) {
             firstScrollView(accountPage)?.let { scroll ->
-                scroll.post { scroll.scrollTo(0, savedAccountScroll) }
+                ScrollPreserve.restore(scroll, savedAccountScroll)
             }
         }
         if (savedSettingsScroll > 0) {
             firstScrollView(settingsPage)?.let { scroll ->
-                scroll.post { scroll.scrollTo(0, savedSettingsScroll) }
+                ScrollPreserve.restore(scroll, savedSettingsScroll)
             }
         }
     }
@@ -1172,6 +1175,8 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (handleBackupSafResult(requestCode, resultCode, data)) return
         if (handleVaultSafResult(requestCode, resultCode, data)) return
+        if ((overlayPage as? TemplateSettingsPage)?.onActivityResult(
+                requestCode, resultCode, data) == true) return
         if ((vaultPage as? VaultPage)?.onActivityResult(
                 requestCode, resultCode) == true) return
         deps?.onActivityResultHook?.invoke(requestCode, resultCode)

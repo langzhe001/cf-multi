@@ -1,6 +1,13 @@
 package io.github.cfmulti.cf_multi.ui.template
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -17,6 +24,7 @@ import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.ui.CfSnack
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
+import io.github.cfmulti.cf_multi.ui.ScrollPreserve
 import java.net.URI
 import java.util.concurrent.Executors
 
@@ -48,6 +56,9 @@ import java.util.concurrent.Executors
  *
  * The host must call [destroy] when the overlay closes (executor +
  * preview WebView teardown), mirroring ResourcesPage.destroy().
+ * File import/export uses SAF launched from this page; the host
+ * Activity must forward `onActivityResult` to [onActivityResult]
+ * (same pattern as VaultPage) or the picker result never arrives.
  */
 class TemplateSettingsPage(
     private val activity: Activity,
@@ -78,8 +89,19 @@ class TemplateSettingsPage(
     /** 安全说明默认收起，点开才展开全文（不占首屏高度）。 */
     private var securityExpanded: Boolean = false
 
+    /** 占位符参考默认收起，点开逐行点按复制。 */
+    private var placeholdersExpanded: Boolean = false
+
     private var statusLine: String? = null
     private var errorLine: String? = null
+
+    /** Re-runs the failed action from the error card's 重试 button.
+     *  Drafts (URL/pin/paste) are kept, so retry uses the same input
+     *  unless the user edits it first. */
+    private var lastFailedAction: (() -> Unit)? = null
+
+    /** Candidate awaiting the SAF export picker result. */
+    private var pendingExport: TemplateCandidate? = null
 
     /** Preview of the staged candidate; null = nothing staged/shown. */
     private var preview: RenderedTemplate? = null
@@ -87,6 +109,8 @@ class TemplateSettingsPage(
     /** SHA-256 that was previewed; enable is bound to this hash. */
     private var previewSha: String? = null
     private var previewFailed = false
+    /** Watchdog reason constant (timeout/load-error/renderer-gone). */
+    private var previewFailReason: String? = null
     private var previewWebView: WebView? = null
     private var previewLoadedSha: String? = null
 
@@ -140,7 +164,10 @@ class TemplateSettingsPage(
                 // Query/fragment may carry tokens: never keep them
                 // in the visible draft after a fetch attempt.
                 urlDraft = runCatching { val u = java.net.URI(url); "${u.scheme}://${u.host}" }.getOrDefault("")
-                onCandidateResult(result, "已拉取并生成预览，尚未启用")
+                onCandidateResult(
+                    result, "已拉取并生成预览，尚未启用",
+                    retry = { fetchFromUrl() },
+                )
             }
         }
     }
@@ -172,7 +199,10 @@ class TemplateSettingsPage(
             activity.runOnUiThread {
                 if (destroyed) return@runOnUiThread
                 busy = false
-                onCandidateResult(result, "已导入并生成预览，尚未启用")
+                onCandidateResult(
+                    result, "已导入并生成预览，尚未启用",
+                    retry = { importPasted() },
+                )
             }
         }
     }
@@ -180,26 +210,37 @@ class TemplateSettingsPage(
     private fun onCandidateResult(
         result: TemplateFetchResult,
         okStatus: String,
+        retry: (() -> Unit)? = null,
     ) {
         when (result) {
             is TemplateFetchResult.Ok -> {
                 if (!manager.stage(result.candidate)) {
-                    errorLine = "模板校验未通过，未暂存"
-                    statusLine = null
-                    refresh()
+                    showError("模板校验未通过，未暂存", retry)
                     return
                 }
-                val bound = manager.previewBound(previewData())
-                preview = bound?.rendered
-                previewSha = bound?.sha256
+                val bound = try {
+                    manager.previewBound(previewData())
+                } catch (e: Exception) {
+                    null
+                }
+                if (bound == null) {
+                    showError("预览生成失败，未暂存", retry)
+                    return
+                }
+                preview = bound.rendered
+                previewSha = bound.sha256
                 previewFailed = false
+                previewFailReason = null
                 previewLoadedSha = null
                 errorLine = null
+                lastFailedAction = null
                 statusLine = okStatus
             }
             is TemplateFetchResult.Rejected -> {
-                errorLine = redactFetchError(result.reason)
-                statusLine = null
+                // Drafts stay filled; the error card offers 重试 with
+                // the same input (fetch URL included).
+                showError(redactFetchError(result.reason), retry)
+                return
             }
         }
         refresh()
@@ -242,6 +283,7 @@ class TemplateSettingsPage(
         preview = null
         previewSha = null
         previewFailed = false
+        previewFailReason = null
         previewLoadedSha = null
         errorLine = null
         statusLine = "自定义模板已启用，资源页将显示主题模板卡片"
@@ -256,6 +298,7 @@ class TemplateSettingsPage(
         preview = null
         previewSha = null
         previewFailed = false
+        previewFailReason = null
         previewLoadedSha = null
         errorLine = null
         statusLine = "已丢弃待预览模板，当前模板未改变"
@@ -277,10 +320,360 @@ class TemplateSettingsPage(
         CfSnack.show(activity, palette, "已使用内置模板")
     }
 
-    private fun showError(message: String) {
+    private fun showError(
+        message: String,
+        retry: (() -> Unit)? = null,
+    ) {
         errorLine = message
         statusLine = null
+        lastFailedAction = retry
         refresh()
+    }
+
+    /** One-tap sample: stage + preview; enable stays explicit. */
+    private fun previewSample(sample: SampleTemplate) {
+        if (busy || destroyed) return
+        onCandidateResult(
+            sample.candidate(),
+            "内置样例「${sample.label}」预览中，尚未启用",
+            retry = { previewSample(sample) },
+        )
+    }
+
+    /** Re-preview the saved-but-disabled custom template. */
+    private fun repreviewStored() {
+        if (busy || destroyed) return
+        if (!manager.stageStoredCustom()) {
+            showError("没有已保存的自定义模板可重新预览")
+            return
+        }
+        val bound = try {
+            manager.previewBound(previewData())
+        } catch (e: Exception) {
+            null
+        }
+        if (bound == null) {
+            showError("预览生成失败，当前模板未改变", { repreviewStored() })
+            return
+        }
+        preview = bound.rendered
+        previewSha = bound.sha256
+        previewFailed = false
+        previewFailReason = null
+        previewLoadedSha = null
+        errorLine = null
+        lastFailedAction = null
+        statusLine = "已保存模板预览中，尚未启用"
+        refresh()
+    }
+
+    /**
+     * Re-fetch the stored template's own source and compare SHA-256.
+     * A changed template is staged as a new preview only — never
+     * auto-enabled; the enabled template is untouched until the
+     * user previews and taps 启用此模板.
+     */
+    private fun checkForUpdate() {
+        if (busy || destroyed) return
+        val custom = manager.state().custom
+        if (custom?.sourceUrl == null) {
+            showError("当前模板没有 https 来源，无法检查更新")
+            return
+        }
+        busy = true
+        errorLine = null
+        lastFailedAction = null
+        statusLine = "正在检查模板更新…"
+        refresh()
+        executor.execute {
+            val result = try {
+                manager.checkForUpdate(transportFactory())
+            } catch (e: Exception) {
+                TemplateUpdateCheck.Rejected("fetch failed")
+            }
+            activity.runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                busy = false
+                when (result) {
+                    is TemplateUpdateCheck.UpToDate -> {
+                        errorLine = null
+                        statusLine = "已是最新版本（SHA-256 " +
+                            "${result.sha256.take(12)}…），无需更新"
+                    }
+                    is TemplateUpdateCheck.UpdateAvailable -> {
+                        val bound = try {
+                            manager.previewBound(previewData())
+                        } catch (e: Exception) {
+                            null
+                        }
+                        preview = bound?.rendered
+                        previewSha = bound?.sha256
+                        previewFailed = false
+                        previewFailReason = null
+                        previewLoadedSha = null
+                        errorLine = null
+                        statusLine = "发现新版本（SHA-256 " +
+                            "${result.candidate.sha256.take(12)}…），" +
+                            "已生成预览，尚未启用；确认后再启用。" +
+                            if (result.wasPinned) {
+                                "原模板带哈希固定/签名，新版本未携带，" +
+                                    "请核对新哈希。"
+                            } else {
+                                ""
+                            }
+                    }
+                    is TemplateUpdateCheck.NoSource ->
+                        showError("当前模板没有 https 来源，无法检查更新")
+                    is TemplateUpdateCheck.Rejected -> {
+                        showError(
+                            "检查更新失败：" +
+                                redactFetchError(result.reason) +
+                                "（当前模板未改变）",
+                            retry = { checkForUpdate() },
+                        )
+                        return@runOnUiThread
+                    }
+                }
+                refresh()
+            }
+        }
+    }
+
+    /** Reload a failed preview in a fresh WebView. */
+    private fun retryPreview() {
+        if (busy || destroyed) return
+        previewWebView?.let { TemplateWebViewFactory.destroy(it) }
+        previewWebView = null
+        previewFailed = false
+        previewFailReason = null
+        previewLoadedSha = null
+        errorLine = null
+        statusLine = "正在重新渲染预览…"
+        refresh()
+    }
+
+    private fun copyPlaceholder(doc: TemplatePlaceholderDoc) {
+        try {
+            val clipboard = activity.getSystemService(
+                Context.CLIPBOARD_SERVICE,
+            ) as ClipboardManager
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText("template-placeholder", doc.token),
+            )
+            CfSnack.show(activity, palette, "已复制 ${doc.token}")
+        } catch (e: Exception) {
+            showError("复制失败，请长按手动复制 ${doc.token}")
+        }
+    }
+
+    // ---- SAF file import / export ------------------------------------
+    // The user picks the file, so no storage permission is needed and
+    // the app never sees a path. Imported bytes pass the same
+    // sanitize + preview + explicit-enable path as paste/fetch.
+
+    private fun launchFileImport() {
+        if (busy || destroyed) return
+        val pin = pinDraft.trim().ifEmpty { null }
+        val pubKey = pubKeyDraft.trim().ifEmpty { null }
+        val signature = signatureDraft.trim().ifEmpty { null }
+        inputError(pin, pubKey, signature)?.let { showError(it); return }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Providers report varied MIME types for .html; the
+            // extension/MIME guards + content validation decide.
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "text/html", "text/plain",
+                    "application/xhtml+xml",
+                    "application/octet-stream",
+                ),
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, REQUEST_TEMPLATE_IMPORT)
+        } catch (e: ActivityNotFoundException) {
+            showError(
+                "未找到可用的文件选择应用，未导入模板",
+                retry = { launchFileImport() },
+            )
+        }
+    }
+
+    private fun launchFileExport() {
+        if (busy || destroyed) return
+        val custom = manager.state().custom
+        if (custom == null) {
+            showError("尚未保存自定义模板，没有可导出的文件")
+            return
+        }
+        pendingExport = custom
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/html"
+            putExtra(
+                Intent.EXTRA_TITLE,
+                TemplateFileImport.exportFileName(custom),
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, REQUEST_TEMPLATE_EXPORT)
+        } catch (e: ActivityNotFoundException) {
+            pendingExport = null
+            showError(
+                "未找到可用的文件保存应用，未导出模板",
+                retry = { launchFileExport() },
+            )
+        }
+    }
+
+    /**
+     * Host Activity forwards `onActivityResult` here. Returns true
+     * when the request was a template SAF round-trip.
+     */
+    fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ): Boolean {
+        if (destroyed) return false
+        when (requestCode) {
+            REQUEST_TEMPLATE_IMPORT -> {
+                val uri = data?.data
+                if (resultCode != Activity.RESULT_OK || uri == null) {
+                    errorLine = null
+                    statusLine = "已取消从文件导入，当前模板未改变"
+                    refresh()
+                    return true
+                }
+                readImportedFile(uri)
+                return true
+            }
+            REQUEST_TEMPLATE_EXPORT -> {
+                val candidate = pendingExport
+                pendingExport = null
+                val uri = data?.data
+                if (resultCode != Activity.RESULT_OK || uri == null) {
+                    errorLine = null
+                    statusLine = "已取消导出模板文件"
+                    refresh()
+                    return true
+                }
+                if (candidate == null) {
+                    showError(
+                        "导出已中断，请重新导出",
+                        retry = { launchFileExport() },
+                    )
+                    return true
+                }
+                writeExportedFile(uri, candidate)
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun readImportedFile(uri: Uri) {
+        val pin = pinDraft.trim().ifEmpty { null }
+        val pubKey = pubKeyDraft.trim().ifEmpty { null }
+        val signature = signatureDraft.trim().ifEmpty { null }
+        busy = true
+        errorLine = null
+        statusLine = "正在读取并校验模板文件…"
+        refresh()
+        executor.execute {
+            val result = try {
+                val resolver = activity.contentResolver
+                val mime = try {
+                    resolver.getType(uri)
+                } catch (e: Exception) {
+                    null
+                }
+                val name = try {
+                    resolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME),
+                        null, null, null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            cursor.getString(0)
+                        } else {
+                            null
+                        }
+                    }
+                } catch (e: Exception) {
+                    null
+                }
+                val stream = resolver.openInputStream(uri)
+                    ?: throw IllegalStateException("no input stream")
+                val bytes = stream.use { input ->
+                    val buf = ByteArray(
+                        TemplateLimits.MAX_SOURCE_BYTES + 1,
+                    )
+                    var read = 0
+                    while (read < buf.size) {
+                        val r = input.read(buf, read, buf.size - read)
+                        if (r < 0) break
+                        read += r
+                    }
+                    buf.copyOf(read) // >cap sentinel kept for rejection
+                }
+                TemplateFileImport.validate(
+                    name, mime, bytes, pin, pubKey, signature,
+                )
+            } catch (e: Exception) {
+                TemplateFetchResult.Rejected("template file unreadable")
+            }
+            activity.runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                busy = false
+                onCandidateResult(
+                    result, "已从文件导入并生成预览，尚未启用",
+                    retry = { launchFileImport() },
+                )
+            }
+        }
+    }
+
+    private fun writeExportedFile(uri: Uri, candidate: TemplateCandidate) {
+        busy = true
+        errorLine = null
+        statusLine = "正在导出模板文件…"
+        refresh()
+        executor.execute {
+            val ok = try {
+                val stream = activity.contentResolver
+                    .openOutputStream(uri, "wt")
+                    ?: throw IllegalStateException("no output stream")
+                stream.use {
+                    it.write(TemplateFileImport.exportBytes(candidate))
+                }
+                true
+            } catch (e: Exception) {
+                false
+            }
+            activity.runOnUiThread {
+                if (destroyed) return@runOnUiThread
+                busy = false
+                if (ok) {
+                    errorLine = null
+                    lastFailedAction = null
+                    statusLine = "模板文件已导出（" +
+                        "${TemplateFileImport.exportFileName(candidate)}，" +
+                        "SHA-256 ${candidate.sha256.take(12)}…）"
+                    refresh()
+                    CfSnack.show(activity, palette, "模板文件已导出")
+                } else {
+                    showError(
+                        "导出失败：无法写入所选文件，未生成模板文件",
+                        retry = { launchFileExport() },
+                    )
+                }
+            }
+        }
     }
 
     private fun inputError(
@@ -306,6 +699,9 @@ class TemplateSettingsPage(
 
     fun refresh() {
         if (destroyed) return
+        // Fold/scroll: rebuild creates a fresh ScrollView at 0;
+        // carry the old position over, restored pre-draw.
+        val savedScrollY = ScrollPreserve.capture(this)
         // Detach the preview WebView before the rebuild; it is
         // re-parented into the new preview card below.
         (previewWebView?.parent as? ViewGroup)?.removeView(previewWebView)
@@ -356,8 +752,14 @@ class TemplateSettingsPage(
         body.addView(CfTheme.sectionTitle(activity, p, "当前模板"))
         body.addView(group(listOf(statusBlock(p))))
 
+        body.addView(CfTheme.sectionTitle(activity, p, "内置样例（一键预览）"))
+        body.addView(group(listOf(sampleBlock(p))))
+
         body.addView(CfTheme.sectionTitle(activity, p, "拉取模板（https）"))
         body.addView(group(listOf(fetchBlock(p))))
+
+        body.addView(CfTheme.sectionTitle(activity, p, "从文件导入"))
+        body.addView(group(listOf(fileBlock(p))))
 
         body.addView(CfTheme.sectionTitle(activity, p, "粘贴 HTML 导入"))
         body.addView(group(listOf(pasteBlock(p))))
@@ -368,8 +770,12 @@ class TemplateSettingsPage(
             body.addView(group(listOf(previewBlock(p, staged))))
         }
 
+        body.addView(CfTheme.sectionTitle(activity, p, "占位符参考"))
+        body.addView(group(listOf(placeholderBlock(p))))
+
         body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
         body.addView(group(listOf(securityBlock(p))))
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     private fun header(p: CfTheme.Palette): LinearLayout =
@@ -460,13 +866,268 @@ class TemplateSettingsPage(
         if (customEnabled) {
             block.addView(spacer(12))
             block.addView(
-                CfWidgets.textButton(activity, p, "使用内置模板") {
+                CfWidgets.textButton(
+                    activity, p, "使用内置模板（停用自定义）",
+                ) {
                     rollbackToBuiltin()
                 }.apply {
                     contentDescription = "使用内置模板"
                     gravity = Gravity.START
                 },
             )
+        }
+        if (custom != null && !customEnabled) {
+            block.addView(spacer(12))
+            block.addView(
+                CfWidgets.textButton(activity, p, "重新预览并启用") {
+                    repreviewStored()
+                }.apply {
+                    contentDescription = "重新预览并启用"
+                    gravity = Gravity.START
+                    isEnabled = !busy
+                },
+            )
+        }
+        if (custom != null) {
+            if (custom.sourceUrl != null) {
+                block.addView(spacer(4))
+                block.addView(
+                    CfWidgets.textButton(
+                        activity, p,
+                        if (busy) "处理中…" else "检查模板更新",
+                    ) {
+                        checkForUpdate()
+                    }.apply {
+                        contentDescription = "检查模板更新"
+                        gravity = Gravity.START
+                        isEnabled = !busy
+                        alpha = if (busy) 0.5f else 1f
+                    },
+                )
+            } else {
+                block.addView(spacer(8))
+                block.addView(
+                    CfTheme.text(
+                        activity,
+                        "本地模板没有 https 来源，无法检查更新。",
+                        12f, color = p.onSurfaceVariant,
+                    ),
+                )
+            }
+            block.addView(spacer(4))
+            block.addView(
+                CfWidgets.textButton(activity, p, "导出模板文件") {
+                    launchFileExport()
+                }.apply {
+                    contentDescription = "导出模板文件"
+                    gravity = Gravity.START
+                    isEnabled = !busy
+                },
+            )
+        }
+        return block
+    }
+
+    /**
+     * Built-in samples: one tap stages + previews; the explicit
+     * 启用此模板 tap in the preview card is still what enables.
+     * State is explicit per sample （已启用 / 预览中）.
+     */
+    private fun sampleBlock(p: CfTheme.Palette): View {
+        val state = manager.state()
+        val stagedSha = manager.stagedCandidate()?.sha256
+        val block = formBlock()
+        SAMPLE_TEMPLATES.forEachIndexed { index, sample ->
+            if (index > 0) block.addView(spacer(14))
+            val enabled = state.custom?.sha256 == sample.sha256 &&
+                state.enabledId == state.custom?.id
+            val previewing = stagedSha == sample.sha256 && preview != null
+            block.addView(
+                CfTheme.text(
+                    activity,
+                    sample.label + when {
+                        enabled -> " · 已启用"
+                        previewing -> " · 预览中（尚未启用）"
+                        else -> ""
+                    },
+                    15f, semibold = true, color = p.onSurface,
+                ),
+            )
+            block.addView(spacer(4))
+            block.addView(
+                CfTheme.text(
+                    activity, sample.description,
+                    13f, color = p.onSurfaceVariant,
+                ),
+            )
+            block.addView(spacer(8))
+            block.addView(
+                CfWidgets.textButton(
+                    activity, p,
+                    if (enabled) "已启用此样例" else "预览此样例",
+                ) {
+                    previewSample(sample)
+                }.apply {
+                    contentDescription = "预览样例：${sample.label}"
+                    gravity = Gravity.START
+                    isEnabled = !busy && !enabled
+                    alpha = if (isEnabled) 1f else 0.5f
+                },
+            )
+        }
+        block.addView(spacer(10))
+        block.addView(
+            CfTheme.text(
+                activity,
+                "样例与拉取的模板走同一条净化、预览、确认启用流程；" +
+                    "启用后可导出文件作为自己主题的起点。",
+                12f, color = p.onSurfaceVariant,
+            ),
+        )
+        return block
+    }
+
+    private fun fileBlock(p: CfTheme.Palette): View {
+        val block = formBlock()
+        block.addView(
+            CfTheme.text(
+                activity,
+                "选择 .html / .htm / .txt 模板文件（上限 256KB）。" +
+                    "导入后同样先净化预览，确认后才启用；" +
+                    "上方 SHA-256 / 签名填写时一并校验。",
+                13f, color = p.onSurfaceVariant,
+            ),
+        )
+        block.addView(spacer(12))
+        block.addView(
+            CfWidgets.primaryButton(
+                activity, p,
+                if (busy) "处理中…" else "从文件导入并预览",
+                iconRes = R.drawable.ic_download,
+            ) { launchFileImport() }.apply {
+                contentDescription = "从文件导入并预览"
+                isEnabled = !busy
+                alpha = if (busy) 0.5f else 1f
+            },
+        )
+        return block
+    }
+
+    /**
+     * Placeholder reference: every allowlisted key with its meaning;
+     * tap a row to copy `{{key}}`. The list is generated from
+     * [TemplatePlaceholderCatalog], which a test pins to the
+     * allowlist exactly — no secret key can appear here.
+     */
+    private fun placeholderBlock(p: CfTheme.Palette): View {
+        val block = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        block.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+            )
+            minimumHeight = CfTheme.dp(activity, 64)
+            isClickable = true
+            isFocusable = true
+            tag = TAG_PLACEHOLDER_TOGGLE
+            contentDescription =
+                if (placeholdersExpanded) "收起占位符参考" else "展开占位符参考"
+            setOnClickListener {
+                placeholdersExpanded = !placeholdersExpanded
+                refresh()
+            }
+            addView(
+                CfWidgets.iconDisc(
+                    activity, p, R.drawable.ic_content_copy, tint = 6,
+                ),
+            )
+            addView(
+                View(activity),
+                LinearLayout.LayoutParams(
+                    CfTheme.dp(activity, CfTheme.ICON_TEXT_GAP), 1,
+                ),
+            )
+            addView(
+                LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(
+                        CfTheme.text(
+                            activity, "可用占位符", 15f,
+                            color = p.onSurface,
+                        ),
+                    )
+                    addView(
+                        CfTheme.text(
+                            activity,
+                            if (placeholdersExpanded) {
+                                "点按一行复制 {{键名}}"
+                            } else {
+                                "共 ${TemplatePlaceholderCatalog.entries.size} 个" +
+                                    " · 点开查看"
+                            },
+                            13f, color = p.onSurfaceVariant,
+                        ).apply {
+                            setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+                        },
+                    )
+                },
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ),
+            )
+            addView(
+                CfWidgets.icon(
+                    activity, R.drawable.ic_expand_more,
+                    p.onSurfaceVariant, 20,
+                ).apply {
+                    rotation = if (placeholdersExpanded) 180f else 0f
+                },
+            )
+        })
+        if (placeholdersExpanded) {
+            block.addView(CfTheme.divider(activity, p))
+            block.addView(
+                noteBlock(
+                    p,
+                    "占位符只在文本中替换（不能写在属性或样式里），" +
+                        "数值缺失时显示为空。没有 Token、Cookie、" +
+                        "密码等占位符。点按一行复制。",
+                ),
+            )
+            for (doc in TemplatePlaceholderCatalog.entries) {
+                block.addView(CfTheme.divider(activity, p))
+                block.addView(LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(
+                        CfTheme.dp(activity, 16), CfTheme.dp(activity, 10),
+                        CfTheme.dp(activity, 16), CfTheme.dp(activity, 10),
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "复制占位符 ${doc.token}"
+                    setOnClickListener { copyPlaceholder(doc) }
+                    addView(
+                        CfTheme.text(
+                            activity, doc.token, 14f,
+                            semibold = true, color = p.onSurface,
+                        ),
+                    )
+                    addView(
+                        CfTheme.text(
+                            activity,
+                            doc.meaning +
+                                if (doc.isNumber) " · 数字" else " · 文本",
+                            13f, color = p.onSurfaceVariant,
+                        ).apply {
+                            setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+                        },
+                    )
+                })
+            }
         }
         return block
     }
@@ -586,10 +1247,20 @@ class TemplateSettingsPage(
             block.addView(
                 CfTheme.text(
                     activity,
-                    "预览渲染失败或超时，已保留当前模板；" +
-                        "此模板不能启用，请重新拉取或粘贴。",
+                    "预览渲染失败（${previewFailText(previewFailReason)}），" +
+                        "已保留当前模板；此模板不能启用。" +
+                        "可重新渲染预览，或重新拉取 / 导入。",
                     13f, color = p.error,
                 ),
+            )
+            block.addView(spacer(8))
+            block.addView(
+                CfWidgets.textButton(activity, p, "重新渲染预览") {
+                    retryPreview()
+                }.apply {
+                    contentDescription = "重新渲染预览"
+                    gravity = Gravity.START
+                },
             )
         } else {
             val webView = previewWebView
@@ -610,9 +1281,10 @@ class TemplateSettingsPage(
                 TemplateWebViewFactory.load(
                     webView, rendered,
                     onFinished = { /* preview visible; nothing to do */ },
-                    onFailure = {
+                    onFailure = { reason ->
                         if (!destroyed) {
                             previewFailed = true
+                            previewFailReason = reason
                             refresh()
                         }
                     },
@@ -702,17 +1374,32 @@ class TemplateSettingsPage(
                 topMargin = CfTheme.dp(activity, 12)
             }
         }
-        card.addView(
+        val inner = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+                CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
+            )
+        }
+        inner.addView(
             CfTheme.text(
                 activity, text, 13f,
                 color = if (isError) p.error else p.onSurfaceVariant,
-            ).apply {
-                setPadding(
-                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
-                    CfTheme.dp(activity, 16), CfTheme.dp(activity, 12),
-                )
-            },
+            ),
         )
+        val retry = if (isError) lastFailedAction else null
+        if (retry != null) {
+            inner.addView(spacer(6))
+            inner.addView(
+                CfWidgets.textButton(activity, p, "重试") { retry() }
+                    .apply {
+                        contentDescription = "重试"
+                        gravity = Gravity.START
+                        isEnabled = !busy
+                    },
+            )
+        }
+        card.addView(inner)
         return card
     }
 
@@ -756,6 +1443,23 @@ class TemplateSettingsPage(
         val block = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
+        // In-place fold (Slice C): notes built into contentHost
+        // on expand, removed on collapse; page/ScrollView is
+        // never rebuilt, so scroll cannot jump to the top.
+        var subtitleView: TextView? = null
+        var chevronView: View? = null
+        val contentHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fun renderNotes() {
+            contentHost.removeAllViews()
+            if (securityExpanded) {
+                contentHost.addView(CfTheme.divider(activity, p))
+                notes.forEach { note ->
+                    contentHost.addView(noteBlock(p, note))
+                }
+            }
+        }
         block.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -770,8 +1474,18 @@ class TemplateSettingsPage(
             contentDescription =
                 if (securityExpanded) "收起安全说明" else "展开安全说明"
             setOnClickListener {
-                securityExpanded = !securityExpanded
-                refresh()
+                ScrollPreserve.toggleInPlace(it) {
+                    securityExpanded = !securityExpanded
+                    it.contentDescription =
+                        if (securityExpanded) "收起安全说明"
+                        else "展开安全说明"
+                    subtitleView?.text =
+                        if (securityExpanded) "点按收起"
+                        else "共 ${notes.size} 条 · 点开查看"
+                    chevronView?.rotation =
+                        if (securityExpanded) 180f else 0f
+                    renderNotes()
+                }
             }
             addView(
                 CfWidgets.iconDisc(
@@ -803,6 +1517,7 @@ class TemplateSettingsPage(
                             },
                             13f, color = p.onSurfaceVariant,
                         ).apply {
+                            subtitleView = this
                             setPadding(0, CfTheme.dp(activity, 2), 0, 0)
                         },
                     )
@@ -816,16 +1531,13 @@ class TemplateSettingsPage(
                     activity, R.drawable.ic_expand_more,
                     p.onSurfaceVariant, 20,
                 ).apply {
+                    chevronView = this
                     rotation = if (securityExpanded) 180f else 0f
                 },
             )
         })
-        if (securityExpanded) {
-            block.addView(CfTheme.divider(activity, p))
-            notes.forEach { note ->
-                block.addView(noteBlock(p, note))
-            }
-        }
+        block.addView(contentHost)
+        renderNotes()
         return block
     }
 
@@ -845,6 +1557,11 @@ class TemplateSettingsPage(
     companion object {
         const val TAG_PREVIEW_WEBVIEW = "template-preview-webview"
         const val TAG_SECURITY_TOGGLE = "template-security-toggle"
+        const val TAG_PLACEHOLDER_TOGGLE = "template-placeholder-toggle"
+
+        /** SAF request codes; host forwards results to the page. */
+        const val REQUEST_TEMPLATE_IMPORT = 0xCF06
+        const val REQUEST_TEMPLATE_EXPORT = 0xCF07
         private const val PREVIEW_HEIGHT_DP = 240
         private val PIN_PATTERN = Regex("^[0-9a-fA-F]{64}$")
 
@@ -855,16 +1572,21 @@ class TemplateSettingsPage(
                 "与用量数字。脚本、表单、远程图片等会被净化剥离，" +
                 "预览报告会列明。渲染失败时自动回退内置仪表盘。"
 
+        /** Sample preview values for EVERY allowlisted key, so a
+         *  sample/full template previews with no blank numbers. */
         fun sampleData(): TemplateData = TemplateData.from(
-            mapOf(
-                "note" to "示例账号",
-                "email" to "name@example.com",
-                "cfId" to "0123456789abcdef0123456789abcdef",
-                "workersUsed" to "37214",
-                "workersLimit" to "100000",
-                "quotaPercent" to "37.2",
-            ),
+            TemplatePlaceholderCatalog.entries.associate {
+                it.key to it.example
+            },
         ).first
+
+        /** Watchdog reason constant -> user copy (never raw detail). */
+        fun previewFailText(reason: String?): String = when (reason) {
+            TemplateWebViewFactory.FAIL_TIMEOUT -> "渲染超时"
+            TemplateWebViewFactory.FAIL_RENDERER_GONE -> "渲染进程已退出"
+            TemplateWebViewFactory.FAIL_LOAD_ERROR -> "页面加载错误"
+            else -> "未知渲染错误"
+        }
 
         /** Host only — never path/query/userinfo of the source URL. */
         fun sourceHost(sourceUrl: String?): String {
@@ -877,11 +1599,16 @@ class TemplateSettingsPage(
             return host?.ifBlank { null } ?: "未知来源"
         }
 
-        /** One-line provenance: id · host · short hash · pin/sig. */
+        /** One-line provenance: id · origin · short hash · pin/sig. */
         fun candidateSummary(candidate: TemplateCandidate): String =
             buildString {
                 append(candidate.id)
-                append(" · 来源 ").append(sourceHost(candidate.sourceUrl))
+                val sample = sampleTemplateForSha(candidate.sha256)
+                if (sample != null) {
+                    append(" · 内置样例「").append(sample.label).append("」")
+                } else {
+                    append(" · 来源 ").append(sourceHost(candidate.sourceUrl))
+                }
                 append(" · SHA-256 ").append(candidate.sha256.take(12)).append("…")
                 append(
                     if (candidate.pinnedSha256 != null) {
@@ -926,6 +1653,9 @@ class TemplateSettingsPage(
                 lines += "未提供的数据项：" +
                     capped(report.droppedDataKeys)
             }
+            if (report.limits.isNotEmpty()) {
+                lines += "超出上限被截断：" + capped(report.limits)
+            }
             return lines.joinToString("\n")
         }
 
@@ -959,6 +1689,21 @@ class TemplateSettingsPage(
                 "模板内容为空"
             reason.contains("UTF-8", ignoreCase = true) ->
                 "模板不是有效的 UTF-8 文本，已拒绝"
+            reason.contains("local template hosts", ignoreCase = true) ||
+                reason.contains("non-public", ignoreCase = true) ->
+                "模板地址指向本地/内网主机，已拒绝"
+            reason.contains("control characters", ignoreCase = true) ||
+                reason.contains("without BOM", ignoreCase = true) ||
+                reason.contains("UTF-7", ignoreCase = true) ->
+                "模板包含不允许的控制字符或编码标记，已拒绝"
+            reason.contains("file type not allowed", ignoreCase = true) ->
+                "所选文件不是模板文本文件（需 .html / .htm / .txt），已拒绝"
+            reason.contains("file unreadable", ignoreCase = true) ->
+                "无法读取所选模板文件，请重新选择"
+            reason.contains("fetch failed", ignoreCase = true) ->
+                "拉取失败，请检查地址与网络后重试（地址已保留）"
+            reason.contains("update failed validation", ignoreCase = true) ->
+                "新版本模板校验未通过，已拒绝（当前模板未改变）"
             reason.startsWith("HTTP ") ->
                 "拉取失败（HTTP " +
                     reason.removePrefix("HTTP ").take(3)

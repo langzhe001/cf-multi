@@ -89,7 +89,11 @@ class ToolsPage(
      * its inputs/outputs are NOT carried over — a theme switch must
      * never resurrect a secret into a new view tree.
      */
-    fun refresh() {
+    fun refresh(preserveScroll: Boolean = true) {
+        // List<->detail is navigation (preserveScroll=false from
+        // openTool/clearSecrets); theme/external refresh keeps place.
+        val savedScrollY =
+            if (preserveScroll) ScrollPreserve.capture(this) else 0
         removeAllViews()
         val p = palette
         val backdrop = CfWidgets.backdrop(activity, p)
@@ -130,13 +134,14 @@ class ToolsPage(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         if (tool == null) renderList(body, p) else renderDetail(body, p, tool)
+        ScrollPreserve.restoreIn(this, savedScrollY)
     }
 
     /** Wipe every input/output and return to the tool list. */
     fun clearSecrets() {
         wipeTree(this)
         openToolId = null
-        refresh()
+        refresh(preserveScroll = false)
     }
 
     /** Detail -> list consumes the press; on the list, not handled. */
@@ -149,7 +154,7 @@ class ToolsPage(
     private fun openTool(id: String) {
         wipeTree(this)
         openToolId = id
-        refresh()
+        refresh(preserveScroll = false)
     }
 
     /**

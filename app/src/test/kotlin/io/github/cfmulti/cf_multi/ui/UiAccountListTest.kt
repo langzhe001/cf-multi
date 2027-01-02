@@ -125,7 +125,13 @@ class UiAccountListTest {
         assertTrue(switches[1].performClick())
         assertEquals(b.id, gateway.activeAccountId())
         assertNull(opened)
-        assertNotNull(UiTestSupport.findText(page, "当前"))
+        // Card final: no 当前 word on the card; selection is the
+        // blue border + glow (isSelected + elevation on the card).
+        assertNull(UiTestSupport.findText(page, "当前"))
+        val selectedCard = UiTestSupport.findByTag(page,
+            "account-card-${b.id}")!!
+        assertTrue(selectedCard.isSelected)
+        assertTrue(selectedCard.elevation > 0f)
         assertNotNull(UiTestSupport.findText(decor(), "已切换为当前账号：账号乙"))
         // Now-active button is disabled with the exact tooltip.
         assertNotNull(UiTestSupport.findByDescription(page, "已是当前账号"))
@@ -186,15 +192,29 @@ class UiAccountListTest {
 
     @Test
     fun loginBadgesRenderAllStates() {
+        // Card final: 已登录 / 未登录 chips stay; the 未检测 badge is
+        // deleted and an expired login shows exactly one 登录已过期
+        // badge (+ 重新登录), never the duplicate 失效需重登 chip.
         gateway.seed("甲", loginState = LoginState.LOGGED_IN)
-        gateway.seed("乙", loginState = LoginState.EXPIRED)
+        val expired = gateway.seed("乙", loginState = LoginState.EXPIRED)
         gateway.seed("丙", loginState = LoginState.LOGGED_OUT)
         gateway.seed("丁", loginState = LoginState.UNKNOWN)
+        gateway.seed("戊", loginState = LoginState.LOGIN_PENDING)
+        gateway.seed("己", loginState = LoginState.ERROR)
         page.refresh()
         UiTestSupport.layout(page)
-        listOf("已登录", "失效需重登", "未登录", "未检测").forEach {
+        listOf("已登录", "未登录", "登录已过期", "重新登录").forEach {
             assertNotNull(it, UiTestSupport.findText(page, it))
         }
+        listOf("未检测", "失效需重登").forEach {
+            assertNull(it, UiTestSupport.findText(page, it))
+        }
+        assertEquals(1, UiTestSupport.texts(page)
+            .count { it == "登录已过期" })
+        assertNotNull(UiTestSupport.findByTag(page,
+            "login-expired-badge-${expired.id}"))
+        assertNotNull(UiTestSupport.findByTag(page,
+            "relogin-${expired.id}"))
     }
 
     @Test

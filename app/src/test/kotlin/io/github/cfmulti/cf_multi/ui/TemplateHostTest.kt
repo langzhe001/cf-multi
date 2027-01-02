@@ -1,6 +1,10 @@
 package io.github.cfmulti.cf_multi.ui
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.view.View
 import android.widget.EditText
 import io.github.cfmulti.cf_multi.core.Account
@@ -25,7 +29,10 @@ import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.shadows.ShadowLooper
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 /**
  * Host-wiring coverage for the template system: settings overlay
@@ -133,7 +140,7 @@ class TemplateHostTest {
             )
             assertNotNull(manager.state().custom)
 
-            assertTrue(UiTestSupport.clickText(page, "使用内置模板"))
+            assertTrue(UiTestSupport.clickText(page, "使用内置模板（停用自定义）"))
             ShadowLooper.idleMainLooper()
             UiTestSupport.layout(page)
             assertTrue(texts(page).contains("内置模板使用中"))
@@ -383,5 +390,258 @@ class TemplateHostTest {
             "content-type text/html; x=secret not allowed",
         )
         assertFalse(ct.contains("secret"))
+    }
+
+    @Test
+    fun sampleOneTapPreviewEnableRollbackAndRepreview() {
+        val activity = UiTestSupport.activity()
+        val manager = manager()
+        val page = settingsPage(activity, manager)
+        try {
+            assertTrue(texts(page).contains("内置样例（一键预览）"))
+            val previewBtn = UiTestSupport.findByDescription(
+                page, "预览样例：简洁用量卡",
+            )
+            assertNotNull(previewBtn)
+            assertTrue(previewBtn!!.performClick())
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            val shown = texts(page)
+            assertTrue(shown.contains("预览（尚未启用）"))
+            assertTrue(shown.any { it.contains("内置样例「简洁用量卡」") })
+            assertTrue(shown.any { it.contains("未发现需剥离") })
+            assertEquals(BUILTIN_TEMPLATE_ID, manager.state().enabledId)
+
+            assertTrue(UiTestSupport.clickText(page, "启用此模板"))
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            assertTrue(texts(page).contains("自定义模板已启用"))
+            assertTrue(texts(page).any { it.contains("简洁用量卡 · 已启用") })
+
+            // Rollback keeps the sample saved; one tap re-previews it,
+            // still not enabled until the explicit enable tap.
+            assertTrue(UiTestSupport.clickText(page, "使用内置模板（停用自定义）"))
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            assertTrue(texts(page).contains("内置模板使用中"))
+            assertTrue(UiTestSupport.clickText(page, "重新预览并启用"))
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            assertTrue(texts(page).contains("预览（尚未启用）"))
+            assertEquals(BUILTIN_TEMPLATE_ID, manager.state().enabledId)
+            assertTrue(UiTestSupport.clickText(page, "启用此模板"))
+            ShadowLooper.idleMainLooper()
+            assertTrue(manager.state().enabledId != BUILTIN_TEMPLATE_ID)
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun placeholderReferenceListsAllKeysAndTapCopies() {
+        val activity = UiTestSupport.activity()
+        val page = settingsPage(activity, manager())
+        try {
+            val toggle = UiTestSupport.findByTag(
+                page, TemplateSettingsPage.TAG_PLACEHOLDER_TOGGLE,
+            )
+            assertNotNull(toggle)
+            assertTrue(toggle!!.performClick())
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            val shown = texts(page)
+            for (key in listOf(
+                "note", "email", "cfId", "workersUsed", "workersLimit",
+                "quotaPercent", "kvReadsUsed", "kvWritesLimit",
+                "d1RowsRead", "r2BytesUsed", "storageBytesUsed",
+            )) {
+                assertTrue("missing {{$key}}", shown.contains("{{$key}}"))
+            }
+            assertFalse(shown.contains("{{token}}"))
+            val row = UiTestSupport.findByDescription(
+                page, "复制占位符 {{workersUsed}}",
+            )
+            assertNotNull(row)
+            assertTrue(row!!.performClick())
+            val clipboard = activity.getSystemService(
+                Context.CLIPBOARD_SERVICE,
+            ) as ClipboardManager
+            assertEquals(
+                "{{workersUsed}}",
+                clipboard.primaryClip?.getItemAt(0)?.text?.toString(),
+            )
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun updateCheckStagesPreviewNeverAutoEnables() {
+        val activity = UiTestSupport.activity()
+        val manager = manager()
+        val url = "https://themes.example.com/t.html"
+        val v1 = (TemplateFetcher.fetch(
+            url,
+            TemplateTransport {
+                RawResponse(
+                    200, "text/html", null,
+                    "<div>V1</div>".toByteArray(Charsets.UTF_8),
+                )
+            },
+        ) as TemplateFetchResult.Ok).candidate
+        assertTrue(manager.stage(v1))
+        assertTrue(
+            manager.enableStaged(
+                manager.previewBound(
+                    TemplateSettingsPage.sampleData(),
+                )!!.sha256,
+            ),
+        )
+        val page = settingsPage(
+            activity, manager,
+            transport = TemplateTransport {
+                RawResponse(
+                    200, "text/html", null,
+                    "<div>V2</div>".toByteArray(Charsets.UTF_8),
+                )
+            },
+        )
+        try {
+            assertTrue(UiTestSupport.clickText(page, "检查模板更新"))
+            waitFor("update preview") {
+                texts(page).any { it.contains("发现新版本") }
+            }
+            UiTestSupport.layout(page)
+            assertTrue(texts(page).contains("预览（尚未启用）"))
+            // Enabled template is still V1 until explicit enable.
+            assertEquals(v1.sha256, manager.state().custom!!.sha256)
+            assertEquals(v1.id, manager.state().enabledId)
+            assertTrue(UiTestSupport.clickText(page, "启用此模板"))
+            ShadowLooper.idleMainLooper()
+            assertTrue(manager.state().custom!!.html.contains("V2"))
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun fetchFailureKeepsUrlAndRetrySucceeds() {
+        val activity = UiTestSupport.activity()
+        val manager = manager()
+        var calls = 0
+        val page = settingsPage(
+            activity, manager,
+            transport = TemplateTransport {
+                calls++
+                if (calls == 1) {
+                    RawResponse(404, "text/html", null, ByteArray(0))
+                } else {
+                    RawResponse(
+                        200, "text/html", null,
+                        "<div>RETRIED</div>".toByteArray(Charsets.UTF_8),
+                    )
+                }
+            },
+        )
+        try {
+            setInput(page, "模板地址", "https://themes.example.com/t.html")
+            assertTrue(UiTestSupport.clickText(page, "拉取并预览"))
+            waitFor("fetch error with retry") {
+                texts(page).any { it.contains("拉取失败（HTTP 404）") }
+            }
+            UiTestSupport.layout(page)
+            // URL draft is kept for editing/retry.
+            val input = UiTestSupport.findByDescription(page, "模板地址")
+                as EditText
+            assertEquals(
+                "https://themes.example.com/t.html",
+                input.text.toString(),
+            )
+            assertTrue(UiTestSupport.clickText(page, "重试"))
+            waitFor("retry preview") {
+                texts(page).contains("预览（尚未启用）")
+            }
+            assertEquals(2, calls)
+            assertEquals(BUILTIN_TEMPLATE_ID, manager.state().enabledId)
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun safImportPreviewsAndExportWritesCustomHtml() {
+        val activity = UiTestSupport.activity()
+        val manager = manager()
+        val page = settingsPage(activity, manager)
+        try {
+            assertTrue(UiTestSupport.clickText(page, "从文件导入并预览"))
+            val started = Shadows.shadowOf(activity)
+                .nextStartedActivityForResult
+            assertNotNull(started)
+            assertEquals(
+                Intent.ACTION_OPEN_DOCUMENT, started.intent.action,
+            )
+            assertEquals(
+                TemplateSettingsPage.REQUEST_TEMPLATE_IMPORT,
+                started.requestCode,
+            )
+            val uri = Uri.parse("content://docs/theme.html")
+            Shadows.shadowOf(activity.contentResolver)
+                .registerInputStream(
+                    uri,
+                    ByteArrayInputStream(
+                        "<div>FROM-FILE {{note}}</div>"
+                            .toByteArray(Charsets.UTF_8),
+                    ),
+                )
+            assertTrue(
+                page.onActivityResult(
+                    TemplateSettingsPage.REQUEST_TEMPLATE_IMPORT,
+                    Activity.RESULT_OK,
+                    Intent().setData(uri),
+                ),
+            )
+            waitFor("file import preview") {
+                texts(page).contains("预览（尚未启用）")
+            }
+            assertEquals(BUILTIN_TEMPLATE_ID, manager.state().enabledId)
+            assertTrue(UiTestSupport.clickText(page, "启用此模板"))
+            ShadowLooper.idleMainLooper()
+            UiTestSupport.layout(page)
+            assertTrue(
+                manager.state().custom!!.html.contains("FROM-FILE"),
+            )
+
+            assertTrue(UiTestSupport.clickText(page, "导出模板文件"))
+            val exportStarted = Shadows.shadowOf(activity)
+                .nextStartedActivityForResult
+            assertNotNull(exportStarted)
+            assertEquals(
+                Intent.ACTION_CREATE_DOCUMENT,
+                exportStarted.intent.action,
+            )
+            val outUri = Uri.parse("content://docs/export.html")
+            val out = ByteArrayOutputStream()
+            Shadows.shadowOf(activity.contentResolver)
+                .registerOutputStream(outUri, out)
+            assertTrue(
+                page.onActivityResult(
+                    TemplateSettingsPage.REQUEST_TEMPLATE_EXPORT,
+                    Activity.RESULT_OK,
+                    Intent().setData(outUri),
+                ),
+            )
+            waitFor("export done") {
+                texts(page).any { it.contains("模板文件已导出") }
+            }
+            assertEquals(
+                manager.state().custom!!.html,
+                out.toString(Charsets.UTF_8.name()),
+            )
+            // Foreign request codes are not consumed.
+            assertFalse(page.onActivityResult(0x1234, Activity.RESULT_OK, null))
+        } finally {
+            page.destroy()
+        }
     }
 }

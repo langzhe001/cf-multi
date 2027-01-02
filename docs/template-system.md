@@ -189,3 +189,58 @@ the allowlisted display values already visible on screen.
 - Compatibility notes: data:image base64 must be canonical (no folded
   whitespace); hrefs to credentialed/private-IP https are stripped;
   literal `+ADw`-like text may false-positive the UTF-7 guard.
+
+## Completion slice (samples / reference / update / files)
+
+Usability completion on top of the v0.7.2 host; **no security hard
+line changed** (zero-JS allowlist sanitizer, isolated WebView with
+JS/file off and no bridge, no secret placeholder keys,
+preview/enable same-bytes hash-bound, https + SSRF fetch guards all
+unchanged; stored format `templates.v1` unchanged).
+
+- **Built-in samples** (`SAMPLE_TEMPLATES`, 简洁用量卡 / 深色仪表盘）:
+  one tap stages + previews, explicit 启用此模板 still enables —
+  samples run the exact fetch/paste path (`validateBody` → stage →
+  preview → hash-bound enable) and must sanitize clean (test-pinned).
+  Per-sample state is shown （已启用 / 预览中）. Enabling a sample then
+  exporting it gives users a starting file for their own theme.
+- **Placeholder reference** in settings: generated from
+  `TemplatePlaceholderCatalog` (key + meaning + text/number), tap a
+  row to copy `{{key}}`. A test pins catalog keys == 
+  `TemplateData.ALLOWED_KEYS` exactly, so the list cannot drift or
+  advertise a secret key.
+- **Error states with retry**: fetch/paste/file/update failures keep
+  all drafts (URL included) and the error card offers 重试 re-running
+  the same action. Preview watchdog failures now surface the reason
+  （渲染超时 / 页面加载错误 / 渲染进程已退出）, block enable, and offer
+  重新渲染预览 in a fresh WebView. Rejection copy covers local/
+  non-public hosts, control/BOM/UTF-7, file type/unreadable, network
+  failure — still category-mapped, never echoing URL/body/exception.
+- **Update check**: for a stored template with an https source,
+  检查模板更新 re-fetches the same source through the same fetch
+  policy and compares SHA-256 (`TemplateUpdateChecker`). Same bytes
+  = 已是最新； different bytes are staged as a new preview and
+  **never auto-enabled** — the enabled template is untouched until
+  preview + explicit enable. The old pin/signature is not re-applied
+  (changed bytes would always fail it); when the stored template was
+  pinned/signed the UI warns the new bytes carry neither and shows
+  the new hash. Local templates state plainly they have no update
+  source.
+- **File import/export (SAF)**: 从文件导入 picks `.html/.htm/.txt`
+  (≤256KB; extension/MIME guards in `TemplateFileImport`, then the
+  same `validateBody` + sanitize + preview + explicit enable;
+  pin/signature drafts apply as with paste). 导出模板文件 writes the
+  stored custom HTML byte-exact (`cf-template-<sha12>.html`), so
+  re-import reproduces the identical SHA-256 (round-trip test).
+  **Host requirement:** the settings page launches SAF itself and
+  exposes `TemplateSettingsPage.onActivityResult(...)`; the host
+  Activity must forward `onActivityResult` to it (VaultPage pattern)
+  or picker results never arrive. Request codes `0xCF06/0xCF07`.
+- **Enable/disable/rollback states**: status block distinguishes
+  内置使用中 / 自定义已启用 / 已保存未启用； 使用内置模板（停用自定义）
+  keeps the custom template stored, and 重新预览并启用 re-stages it
+  through preview (no bypass of hash-bound enable).
+- **Resources card**: native chrome now reads 主题模板 · 自定义已启用
+  with `id · 来源host/内置样例「…」/本地导入 · SHA-256 … · 隔离渲染`
+  (`templateSourceLabel`, host only) and the 使用内置 escape hatch
+  unchanged.

@@ -233,7 +233,6 @@ class TemplateHostTest {
             )
         } finally {
             page.destroy()
-        }
     }
 
     @Test
@@ -510,7 +509,6 @@ class TemplateHostTest {
             assertTrue(UiTestSupport.clickText(page, "检查模板更新"))
             waitFor("update preview") {
                 texts(page).contains("发现新版本") }
-            }
             UiTestSupport.layout(page)
             assertTrue(texts(page).contains("预览（尚未启用）"))
             // Enabled template is still V1 until explicit enable.
@@ -548,7 +546,6 @@ class TemplateHostTest {
             assertTrue(UiTestSupport.clickText(page, "拉取并预览"))
             waitFor("fetch error with retry") {
                 texts(page).contains("拉取失败（HTTP 404）") }
-            }
             UiTestSupport.layout(page)
             // URL draft is kept for editing/retry.
             val input = UiTestSupport.findByDescription(page, "模板地址")
@@ -633,7 +630,6 @@ class TemplateHostTest {
             )
             waitFor("export done") {
                 texts(page).contains("模板文件已导出") }
-            }
             assertEquals(
                 manager.state().custom!!.html,
                 out.toString(Charsets.UTF_8.name()),

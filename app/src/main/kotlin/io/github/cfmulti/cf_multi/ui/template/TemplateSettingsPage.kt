@@ -135,9 +135,9 @@ class TemplateSettingsPage(
 
     // ---- actions -----------------------------------------------------
 
-    private fun fetchFromUrl() {
+    private fun fetchFromUrl(retryUrl: String? = null) {
         if (busy || destroyed) return
-        val url = urlDraft.trim()
+        val url = (retryUrl ?: urlDraft).trim()
         if (url.isEmpty()) {
             showError("请先填写模板的 https 地址")
             return
@@ -166,7 +166,7 @@ class TemplateSettingsPage(
                 urlDraft = runCatching { val u = java.net.URI(url); "${u.scheme}://${u.host}" }.getOrDefault("")
                 onCandidateResult(
                     result, "已拉取并生成预览，尚未启用",
-                    retry = { fetchFromUrl() },
+                    retry = { fetchFromUrl(url) },
                 )
             }
         }

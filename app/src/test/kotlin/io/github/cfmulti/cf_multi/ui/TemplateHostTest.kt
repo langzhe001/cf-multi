@@ -548,11 +548,12 @@ class TemplateHostTest {
             waitFor("fetch error with retry") {
                 texts(page).contains("拉取失败（HTTP 404）") }
             UiTestSupport.layout(page)
-            // URL draft is kept for editing/retry.
+            // Visible draft redacted to scheme+host (path may carry
+            // tokens); retry reuses the in-memory full URL.
             val input = UiTestSupport.findByDescription(page, "模板地址")
                 as EditText
             assertEquals(
-                "https://themes.example.com/t.html",
+                "https://themes.example.com",
                 input.text.toString(),
             )
             assertTrue(UiTestSupport.clickText(page, "重试"))

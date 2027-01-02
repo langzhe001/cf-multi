@@ -1117,6 +1117,7 @@ class ResourcesPage(
                     activity,
                     "已用 ${QuotaLimits.formatCountFull(used)} / " +
                         "${QuotaLimits.formatCountFull(limit)} 每日免费 · " +
+                        "${percentText(meter.percent)} · " +
                         statusText(meter.status),
                     13f, color = color,
                 ),

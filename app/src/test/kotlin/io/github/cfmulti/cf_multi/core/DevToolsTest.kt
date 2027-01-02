@@ -135,8 +135,8 @@ class DevToolsTest {
 
     @Test
     fun passwordValidationErrors() {
-        assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(length = 3)) }
-        assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(length = 257)) }
+        assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(length = -1)) }
+        assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(length = 513)) }
         assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(batch = 0)) }
         assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(batch = 101)) }
         assertIllegalArgument { DevTools.generatePasswords(DevTools.PasswordOptions(groupSize = 65)) }
@@ -149,6 +149,49 @@ class DevToolsTest {
                 DevTools.PasswordOptions(upper = false, lower = false, digits = false, symbols = false),
             )
         }
+    }
+
+    @Test
+    fun passwordLengthZeroTo512EntropyExact() {
+        // Pool of 2 -> entropy == length exactly, incl. 0 / 256 / 512.
+        fun at(length: Int) = DevTools.generatePasswords(
+            DevTools.PasswordOptions(
+                length = length, batch = 3,
+                customCharset = "ab", customOnly = true,
+            ),
+            seeded(),
+        )
+        val zero = at(0)
+        assertEquals(listOf("", "", ""), zero.passwords)
+        assertEquals(0.0, zero.entropyBits, 1e-9)
+        for (length in listOf(1, 256, 512)) {
+            val result = at(length)
+            assertEquals(length.toDouble(), result.entropyBits, 1e-9)
+            assertTrue(result.passwords.all { it.length == length })
+        }
+        // Default pool 94 at 512: 512 * log2(94), prefix/suffix/separator 0 bits.
+        val full = DevTools.generatePasswords(
+            DevTools.PasswordOptions(
+                length = 512, batch = 2,
+                prefix = "pre-", suffix = "-suf", separator = "-", groupSize = 8,
+            ),
+            seeded(),
+        )
+        assertEquals(94, full.poolSize)
+        assertEquals(512 * (kotlin.math.ln(94.0) / kotlin.math.ln(2.0)), full.entropyBits, 1e-9)
+        for (password in full.passwords) {
+            // '-' is also in the symbol pool, so count total length:
+            // 512 core + 63 inserted separators (64 groups of 8).
+            val grouped = password.removePrefix("pre-").removeSuffix("-suf")
+            assertEquals(512 + 63, grouped.length)
+            val core = grouped.replace("-", "")
+            assertTrue(core.length >= 512)
+            assertTrue(core.any { it in 'A'..'Z' } && core.any { it in 'a'..'z' } &&
+                core.any { it in '0'..'9' } && core.any { !it.isLetterOrDigit() })
+        }
+        // Length below class count: no guarantee, no crash.
+        assertEquals(2, DevTools.generatePasswords(
+            DevTools.PasswordOptions(length = 2), seeded()).passwords[0].length)
     }
 
     // ------------------------------------------------------------------

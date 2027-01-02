@@ -520,8 +520,8 @@ class ToolsPage(
 
         val lengthInput = numberInput(p, "16", "16")
         val seek = SeekBar(activity).apply {
-            max = 60 // 4..64; API 23 has no SeekBar.min
-            progress = 12
+            max = 256 // slider 0..256; input may go to 512 (slider pins at 256)
+            progress = 16
             progressTintList = ColorStateList.valueOf(p.primary)
             thumbTintList = ColorStateList.valueOf(p.primary)
             progressBackgroundTintList =
@@ -531,9 +531,11 @@ class ToolsPage(
         lengthInput.addTextChangedListener(watcher { text ->
             if (syncing) return@watcher
             val value = text.trim().toIntOrNull() ?: return@watcher
-            if (value in 4..64) {
+            if (value in 0..512) {
+                // Above the slider range the thumb pins at 256 while the
+                // input keeps showing the actual length.
                 syncing = true
-                seek.progress = value - 4
+                seek.progress = minOf(value, 256)
                 syncing = false
             }
         })
@@ -543,7 +545,7 @@ class ToolsPage(
                                                fromUser: Boolean) {
                     if (!fromUser || syncing) return
                     syncing = true
-                    val text = (progress + 4).toString()
+                    val text = progress.toString()
                     lengthInput.setText(text)
                     lengthInput.setSelection(text.length)
                     syncing = false
@@ -563,7 +565,7 @@ class ToolsPage(
         body.addView(card(p,
             pad(
                 CfWidgets.fieldLabel(activity, p,
-                    "长度（滑杆 4–64，输入框可到 256）"),
+                    "长度（滑杆 0–256，输入框可到 512）"),
                 LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -625,7 +627,7 @@ class ToolsPage(
                 iconRes = R.drawable.ic_refresh) {
                 guard(p, error) {
                     val options = DevTools.PasswordOptions(
-                        length = parseInt(lengthInput, "长度", 4, 256),
+                        length = parseInt(lengthInput, "长度", 0, 512),
                         upper = upper,
                         lower = lower,
                         digits = digits,
@@ -637,7 +639,7 @@ class ToolsPage(
                         suffix = suffixInput.text.toString(),
                         separator = separatorInput.text.toString(),
                         groupSize = parseInt(groupInput, "每组字符数",
-                            0, 256),
+                            0, 64),
                         batch = parseInt(batchInput, "批量数量", 1, 100),
                     )
                     val result = DevTools.generatePasswords(options)
@@ -651,7 +653,8 @@ class ToolsPage(
                         else -> "极强"
                     }
                     entropyText.text = "熵：${fmt(result.entropyBits)} bit" +
-                        " · 字符池：${result.poolSize} · 强度：$strength"
+                        " · 字符池：${result.poolSize} · 强度：$strength" +
+                        "（仅核心，前后缀/分隔符不计）"
                     fillRows(p, results,
                         result.passwords.map {
                             resultRow(p, "密码", it)

@@ -66,14 +66,16 @@ object DevTools {
      * every [PasswordOptions.groupSize] characters of the generated core
      * only — never inside prefix/suffix and never trailing; it is a no-op
      * unless both separator is non-empty and groupSize > 0.
-     * Entropy is `length * log2(poolSize)`; prefix/suffix/separator add
-     * 0 bits.
+     * Entropy is `length * log2(poolSize)` at the actual length
+     * (0..512); prefix/suffix/separator add 0 bits. Length 0 yields an
+     * empty core (entropy 0, class guarantee vacuous); prefix/suffix,
+     * if set, still wrap the empty core.
      */
     fun generatePasswords(
         o: PasswordOptions,
         random: SecureRandom = SecureRandom(),
     ): PasswordResult {
-        if (o.length !in 4..256) throw IllegalArgumentException("密码长度必须在 4..256 之间：${o.length}")
+        if (o.length !in 0..512) throw IllegalArgumentException("密码长度必须在 0..512 之间：${o.length}")
         if (o.batch !in 1..100) throw IllegalArgumentException("生成数量必须在 1..100 之间：${o.batch}")
         if (o.groupSize !in 0..64) throw IllegalArgumentException("分组大小必须在 0..64 之间：${o.groupSize}")
         if (o.customOnly && o.customCharset.isEmpty()) {

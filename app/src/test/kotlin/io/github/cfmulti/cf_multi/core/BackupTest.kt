@@ -363,7 +363,7 @@ class BackupTest {
         val fromString = PassphraseEnvelope.deriveKey(
             "pässwörd-12345", salt, 100)
         val fromChars = PassphraseEnvelope.deriveKey(
-            "pässwörd-12345".toCharArray(), salt, 100)
+            String("pässwörd-12345".toCharArray()), salt, 100)
         assertTrue(fromString.contentEquals(fromChars))
     }
 }

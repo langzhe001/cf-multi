@@ -20,6 +20,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.LoginExpiry
+import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.PrefetchPlanner
 import io.github.cfmulti.cf_multi.core.QuotaHealth
@@ -38,6 +40,13 @@ import kotlin.math.roundToLong
  * drag handle), avatar colour, login-state chip, tap to open, fast-switch
  * button that only marks the active account. Copy is verbatim Chinese
  * from the Dart page.
+ *
+ * Phase 2 slice A: a card whose account landed on the dashboard
+ * login page (persisted badge set via [loginExpiredIds], or a core
+ * EXPIRED record from before the set existed) shows a 登录已过期
+ * badge plus a one-tap 重新登录 button; the host opens that
+ * account's isolated dashboard at the login URL, where the vault
+ * fill is offered. Reorder mode hides both, like the quota area.
  *
  * Phase 1 additions: per-card quota summary (health dot, Workers bar +
  * remaining percent, metric dots; only when the gateway has a cached
@@ -61,6 +70,15 @@ class AccountListPage(
     /** Open the 资源与额度 page for an account (card icon / menu row).
      *  The host live-reads the core record by id before showing it. */
     private val onOpenResources: (AccountUi) -> Unit = {},
+    /** Persisted 登录已过期 badge ids (UiStateStore tail key),
+     *  re-read on every list refresh. Default: nothing badged. */
+    private val loginExpiredIds: () -> Set<String> = { emptySet() },
+    /** One-tap 重新登录 for a badged card; the host opens that
+     *  account's dashboard at LoginExpiry.LOGIN_URL. Null falls back
+     *  to [onOpenAccount] (the dashboard redirects to login anyway). */
+    private val onReloginAccount: ((AccountUi) -> Unit)? = null,
+    /** Global search over cached resources; null = entry hidden. */
+    private val onOpenGlobalSearch: (() -> Unit)? = null,
 ) : FrameLayout(activity) {
 
     private var query: String = ""
@@ -71,6 +89,9 @@ class AccountListPage(
         set(value) { query = value }
     private var reorderMode: Boolean = false
     private var opening: Boolean = false
+    // Badge ids snapshot for the current refreshList pass, so every
+    // card in one render judges the same set.
+    private var loginExpiredSnapshot: Set<String> = emptySet()
 
     private lateinit var headerActions: LinearLayout
     private lateinit var searchField: EditText
@@ -226,6 +247,10 @@ class AccountListPage(
             .getOrDefault(emptyMap())
         val sortUsage = runCatching { gateway.sortByUsage() }
             .getOrDefault(false)
+        // Badge read is decorative in the same way: a store hiccup
+        // degrades to core-state-only badges, never a crashed list.
+        loginExpiredSnapshot = runCatching { loginExpiredIds() }
+            .getOrDefault(emptySet())
         // Reorder only on the full unfiltered manual list with >= 2
         // accounts; gating here also covers deletions while reorder
         // mode is on. Sort-by-usage disables manual reorder (the
@@ -260,6 +285,12 @@ class AccountListPage(
                     refreshList()
                 })
             }
+        }
+        if (onOpenGlobalSearch != null) {
+            headerActions.addView(CfWidgets.iconButton(activity, p,
+                R.drawable.ic_search, "全局搜索") {
+                onOpenGlobalSearch.invoke()
+            }.apply { tag = "global-search-entry" })
         }
         headerActions.addView(CfWidgets.iconButton(activity, p,
             R.drawable.ic_add, "添加账号") { showEditDialog(null) })
@@ -571,7 +602,52 @@ class AccountListPage(
                 1, CfTheme.dp(activity, 6)))
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 addView(CfWidgets.loginChip(activity, p, account.loginState))
+                // 登录已过期 badge + one-tap 重新登录 (Phase 2 slice
+                // A). Hidden in reorder mode so dragging stays
+                // usable; the button is its own clickable child, so
+                // tapping it never triggers the card's open.
+                val loginExpired = dragIndex == null &&
+                    LoginExpiry.badgeVisible(
+                        loginExpiredSnapshot, account.id,
+                        account.loginState == LoginState.EXPIRED,
+                    )
+                if (loginExpired) {
+                    addView(View(activity), LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 6), 1))
+                    addView(CfTheme.text(activity, "登录已过期", 11f,
+                        semibold = true, color = p.onWarningContainer)
+                        .apply {
+                            tag = "login-expired-badge-${account.id}"
+                            background = CfTheme.rounded(
+                                p.warningContainer, CfTheme.RADIUS_XS,
+                                activity)
+                            setPadding(CfTheme.dp(activity, 6),
+                                CfTheme.dp(activity, 2),
+                                CfTheme.dp(activity, 6),
+                                CfTheme.dp(activity, 2))
+                        })
+                    addView(View(activity), LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 6), 1))
+                    addView(CfTheme.text(activity, "重新登录", 12f,
+                        semibold = true, color = p.onPrimaryContainer)
+                        .apply {
+                            tag = "relogin-${account.id}"
+                            contentDescription =
+                                "重新登录 ${account.displayName}"
+                            background = CfTheme.rounded(
+                                p.primaryContainer, CfTheme.RADIUS_XS,
+                                activity)
+                            setPadding(CfTheme.dp(activity, 8),
+                                CfTheme.dp(activity, 3),
+                                CfTheme.dp(activity, 8),
+                                CfTheme.dp(activity, 3))
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { relogin(account) }
+                        })
+                }
             })
             if (quota != null) {
                 addView(quotaBlock(account, quota))
@@ -900,6 +976,32 @@ class AccountListPage(
         }
         refreshList()
         onOpenAccount(current)
+    }
+
+    /**
+     * One-tap 重新登录: same fresh-record + setActive discipline as
+     * [open], then the host opens this account's isolated dashboard
+     * at the login URL (vault fill offered there, no auto-submit).
+     */
+    private fun relogin(account: AccountUi) {
+        if (opening) return
+        val current = gateway.byId(account.id)
+        if (current == null) {
+            CfSnack.show(activity, palette, "该账号已被删除")
+            refreshList()
+            return
+        }
+        opening = true
+        try {
+            gateway.setActive(current.id)
+        } catch (e: Exception) {
+            CfSnack.show(activity, palette, "打开失败：${msg(e)}")
+            return
+        } finally {
+            opening = false
+        }
+        refreshList()
+        (onReloginAccount ?: onOpenAccount)(current)
     }
 
     /** Pass the freshest record we have: the card/sheet snapshot may

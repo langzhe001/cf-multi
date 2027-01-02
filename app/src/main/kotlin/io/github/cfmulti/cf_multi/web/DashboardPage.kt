@@ -28,6 +28,7 @@ import android.widget.Toast
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.FingerprintConfig
+import io.github.cfmulti.cf_multi.core.LoginExpiry
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.VaultAutofill
@@ -95,6 +96,15 @@ interface DashboardAccountStore {
  * - [dark]: null = follow system night mode.
  * - [onLoginStateChanged]: optional probe-result observer (account list
  *   chip refresh); persistence already happens via the store.
+ * - [onLoginExpiredChanged]: 登录已过期 badge observer, reported only
+ *   from a finished navigation's final URL (see [LoginExpiry]):
+ *   login landing badges, non-login dashboard landing clears, SSO /
+ *   off-host intermediates report nothing. The host persists it
+ *   (UiStateStore tail key) and refreshes the account list.
+ * - [onFillLoginNoSubmit]: fill offered by the login-expired bar.
+ *   Same unlock-first exact-host path as [onFillLogin], but the host
+ *   must never auto-submit on this route, whatever the vault's
+ *   auto-submit opt-in says. Null falls back to [onFillLogin].
  * - [webViewFactory] / [webViewDestroyer]: test seams; production
  *   leaves them null and pages come from [ProfileWebView].
  *
@@ -145,6 +155,14 @@ class DashboardPage(
         { _, _, _ -> },
     private val onOpenResources: (Account) -> Unit = {},
     private val onOpenFingerprint: (Account) -> Unit = {},
+    /** Settled dashboard URL (debounced persist point); host records
+     *  recent visits through its whitelist policy. */
+    private val onPageFinished: (accountId: String, url: String) -> Unit =
+        { _, _ -> },
+    private val onLoginExpiredChanged:
+        ((accountId: String, expired: Boolean) -> Unit)? = null,
+    private val onFillLoginNoSubmit: ((Account, WebView?, String) -> Unit)? =
+        null,
 ) : LinearLayout(activity) {
 
     // Var, not val: a theme switch recolours this page in place
@@ -182,6 +200,13 @@ class DashboardPage(
     private lateinit var totpBar: LinearLayout
     private lateinit var totpBarText: TextView
     private lateinit var totpFillButton: TextView
+    private lateinit var loginFillBar: LinearLayout
+    private lateinit var loginFillBarText: TextView
+    private lateinit var loginFillButton: TextView
+    private lateinit var loginFillDismissButton: TextView
+    // Login-expired fill bar: dismissed per account+URL, like the
+    // TOTP bar; a fresh login landing (new URL) offers it again.
+    private var loginFillDismissedKey: String? = null
     private val host: FrameLayout = FrameLayout(activity)
 
     // TOTP code-step watch: armed after a password fill (and while on a
@@ -228,6 +253,7 @@ class DashboardPage(
         },
         destroyer = webViewDestroyer ?: { ProfileWebView.destroy(it) },
         onPersistLastUrl = { accountId, url ->
+            onPageFinished(accountId, url)
             accountStore.setLastUrl(accountId, url)
         },
         onCurrentChanged = { refreshFromEntry(it) },
@@ -416,6 +442,46 @@ class DashboardPage(
             bottomMargin = dp(8)
         })
 
+        // Login-expired fill bar: shown only on a whitelisted login
+        // landing (LoginExpiry) when the vault holds this account's
+        // credential. Fill goes through the existing unlock-first
+        // exact-host host path, forced no-auto-submit.
+        loginFillBarText = TextView(activity).apply {
+            tag = TAG_LOGIN_FILL_TEXT
+            text = "登录已过期，可填充密码库凭据（解锁后填充，不自动提交）"
+            textSize = 13f
+            setTextColor(palette.onPrimaryContainer)
+        }
+        loginFillButton = textButton("填充登录", "填充登录") {
+            fillLoginFromBar()
+        }.apply {
+            tag = TAG_LOGIN_FILL
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        loginFillBar = LinearLayout(activity).apply {
+            tag = TAG_LOGIN_FILL_BAR
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = CfTheme.rounded(
+                palette.primaryContainer, CfTheme.RADIUS_MD, activity)
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            addView(loginFillBarText,
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(loginFillButton)
+            loginFillDismissButton = textButton("关闭", "关闭填充提示") {
+                loginFillDismissedKey = loginFillBarKey()
+                loginFillBar.visibility = View.GONE
+            }.apply { tag = TAG_LOGIN_FILL_DISMISS }
+            addView(loginFillDismissButton)
+        }
+        addView(loginFillBar, LayoutParams(
+            LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(8)
+            marginEnd = dp(8)
+            bottomMargin = dp(8)
+        })
+
         addView(host, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         refreshHeader()
@@ -521,6 +587,12 @@ class DashboardPage(
         }
         refreshHeader()
         refreshNavButtons()
+        // Display only: the badge itself is reported from the
+        // page-finished probe (persistLoginState), never from here —
+        // entry.progress defaults to 1.0 before a load finishes, so
+        // judging a landing here could clear a badge on an
+        // intermediate redirect URL.
+        refreshLoginFillBar()
         // Page finished / URL moved: the code step may have appeared.
         if (entry.progress >= 1.0) probeTotpStep(manual = false)
         ensureTotpPolling()
@@ -654,12 +726,79 @@ class DashboardPage(
             return
         }
         onLoginStateChanged?.invoke(accountId, state)
+        // 登录已过期 badge: this callback is the page-finished probe,
+        // so the entry URL is the redirect chain's final URL. Login
+        // landing badges, non-login dashboard landing clears, SSO /
+        // off-host intermediates never reach here (probe emits
+        // nothing off-host) and auth-adjacent dash paths classify
+        // OTHER and change nothing. Per-account: the entry is the
+        // navigating account's own, background entries included.
+        val landedUrl = pool.entry(accountId)?.currentUrl
+            ?: currentUrl.takeIf { account.id == accountId }
+        reportLoginLanding(accountId, landedUrl)
         if (account.id == accountId) {
             accountStore.byId(accountId)?.let { refreshed ->
                 account = refreshed
                 refreshHeader()
             }
+            refreshLoginFillBar()
         }
+    }
+
+    /** Badge observer dispatch; a host failure must not escape into
+     *  the WebView callback (next landing re-reports). */
+    private fun reportLoginLanding(accountId: String, url: String?) {
+        val expired = when (LoginExpiry.classify(url)) {
+            LoginExpiry.DashboardLanding.LOGIN -> true
+            LoginExpiry.DashboardLanding.DASHBOARD -> false
+            LoginExpiry.DashboardLanding.OTHER -> return
+        }
+        try {
+            onLoginExpiredChanged?.invoke(accountId, expired)
+        } catch (e: Exception) {
+            // Host persistence failure: badge retries on next landing.
+        }
+    }
+
+    private fun loginFillBarKey(): String = "${account.id}\n$currentUrl"
+
+    /**
+     * Offer the vault fill only on a whitelisted login landing for
+     * an account with a stored credential, and only until dismissed
+     * for this account+URL. Display state only — no badge change.
+     */
+    private fun refreshLoginFillBar() {
+        if (!::loginFillBar.isInitialized) return
+        val offer = webView != null &&
+            LoginExpiry.classify(currentUrl) ==
+                LoginExpiry.DashboardLanding.LOGIN &&
+            loginFillDismissedKey != loginFillBarKey() &&
+            try {
+                hasVaultEntry(account.id)
+            } catch (e: Exception) {
+                false
+            }
+        loginFillBar.visibility = if (offer) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Bar fill tap: re-judge the landing at tap time (the page may
+     * have moved since the bar showed), then hand to the host's
+     * unlock-first exact-host fill, forced no-auto-submit. The host
+     * re-checks the exact host again before unlocking.
+     */
+    private fun fillLoginFromBar() {
+        if (LoginExpiry.classify(currentUrl) !=
+            LoginExpiry.DashboardLanding.LOGIN
+        ) {
+            loginFillBar.visibility = View.GONE
+            notice("当前页面不是 Cloudflare 登录页，已拒绝填充")
+            return
+        }
+        // After the password fill / login submit the code step may
+        // appear without a navigation: watch for the TOTP bar.
+        armTotpWatch()
+        (onFillLoginNoSubmit ?: onFillLogin)(account, webView, currentUrl)
     }
 
     /**
@@ -684,6 +823,9 @@ class DashboardPage(
             if (obtained.progress >= 1.0) View.INVISIBLE else View.VISIBLE
         refreshHeader()
         refreshNavButtons()
+        // A resident page already sitting on the login page offers
+        // the fill again on return.
+        refreshLoginFillBar()
         return true
     }
 
@@ -869,6 +1011,11 @@ class DashboardPage(
             totpBarText.setTextColor(palette.onPrimaryContainer)
             totpFillButton.setTextColor(palette.primary)
             totpDismissButton.setTextColor(palette.primary)
+            loginFillBar.background = CfTheme.rounded(
+                palette.primaryContainer, CfTheme.RADIUS_MD, activity)
+            loginFillBarText.setTextColor(palette.onPrimaryContainer)
+            loginFillButton.setTextColor(palette.primary)
+            loginFillDismissButton.setTextColor(palette.primary)
             // The unsupported panel captured the old palette in its
             // children; rebuild just that panel, never the pool.
             if (unsupportedPanel != null) {
@@ -1340,6 +1487,10 @@ class DashboardPage(
         const val TAG_TOTP_TEXT = "totp-fill-text"
         const val TAG_TOTP_FILL = "totp-fill-button"
         const val TAG_TOTP_DISMISS = "totp-fill-dismiss"
+        const val TAG_LOGIN_FILL_BAR = "login-fill-bar"
+        const val TAG_LOGIN_FILL_TEXT = "login-fill-text"
+        const val TAG_LOGIN_FILL = "login-fill-button"
+        const val TAG_LOGIN_FILL_DISMISS = "login-fill-dismiss"
 
         private const val TOTP_WATCH_MILLIS = 180_000L
         private const val TOTP_POLL_MILLIS = 1_500L

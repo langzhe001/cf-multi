@@ -42,6 +42,20 @@ class SettingsPage(
     private val onOpenTemplate: (() -> Unit)? = null,
     private val templateSummaryProvider: () -> String =
         { "内置模板 · 可拉取 HTML+CSS 主题" },
+    /**
+     * Recent-visits recording toggle (Phase 2 slice C), backed by
+     * core.RecentVisitsStore. Null provider = section hidden (not
+     * wired yet), same pattern as template/MCP rows. Disabling
+     * clears existing entries — the row copy states that.
+     */
+    private val recentVisitsEnabledProvider: (() -> Boolean)? = null,
+    private val onRecentVisitsEnabledChanged: ((Boolean) -> Unit)? = null,
+    /** Open the recent-visits list; null = row hidden. */
+    private val onOpenRecentVisits: (() -> Unit)? = null,
+    /** Clear all recent visits; null = row hidden. */
+    private val onClearRecentVisits: (() -> Unit)? = null,
+    /** Entry count for the open-row subtitle, live-read. */
+    private val recentVisitsCountProvider: () -> Int = { 0 },
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
@@ -219,6 +233,15 @@ class SettingsPage(
             },
         )))
 
+        // 最近访问：开关/入口/清除，任一未接线则整节隐藏。
+        if (recentVisitsEnabledProvider != null ||
+            onOpenRecentVisits != null || onClearRecentVisits != null
+        ) {
+            body.addView(CfTheme.sectionTitle(activity, p, "最近访问",
+                subtitle = "仅记录控制台页面路径，加密保存在本机"))
+            body.addView(group(recentVisitsRows(p)))
+        }
+
         // 安全说明：默认收起为一行，点开查看全部条目（原文保留）。
         body.addView(CfTheme.sectionTitle(activity, p, "安全说明"))
         body.addView(group(listOf(securityBlock(p))))
@@ -381,6 +404,95 @@ class SettingsPage(
             trailing = stepper)
     }
 
+    /**
+     * Recent-visits rows: record toggle (disabling clears existing
+     * entries, per RecentVisitsStore.setEnabled), list entry with
+     * live count, and clear-all with confirm. Each row renders only
+     * when its callback is wired.
+     */
+    private fun recentVisitsRows(p: CfTheme.Palette): List<View> {
+        val rows = mutableListOf<View>()
+        val enabledProvider = recentVisitsEnabledProvider
+        if (enabledProvider != null) {
+            val enabled = runCatching { enabledProvider() }
+                .getOrDefault(true)
+            rows.add(CfWidgets.row(activity, p, R.drawable.ic_schedule,
+                tint = 2,
+                title = "记录最近访问",
+                subtitle = if (enabled) {
+                    "关闭后立即清除已有记录且不再记录"
+                } else {
+                    "已关闭，不记录控制台页面"
+                },
+                trailing = CfSwitch(activity, p, enabled) { value ->
+                    val change = onRecentVisitsEnabledChanged
+                    if (change == null) {
+                        refresh()
+                        return@CfSwitch
+                    }
+                    try {
+                        change(value)
+                    } catch (e: Exception) {
+                        CfSnack.show(activity, palette,
+                            "保存失败：${msg(e)}")
+                    }
+                    refresh()
+                },
+            ).apply { tag = TAG_RECENT_VISITS_TOGGLE })
+        }
+        if (onOpenRecentVisits != null) {
+            val count = runCatching { recentVisitsCountProvider() }
+                .getOrDefault(0)
+            rows.add(CfWidgets.row(activity, p, R.drawable.ic_dashboard,
+                tint = 0,
+                title = "查看最近访问",
+                subtitle = if (count > 0) {
+                    "共 $count 条 · 点按用对应账号打开"
+                } else {
+                    "暂无记录"
+                },
+            ) {
+                onOpenRecentVisits.invoke()
+            }.apply { tag = TAG_RECENT_VISITS_OPEN })
+        }
+        if (onClearRecentVisits != null) {
+            rows.add(CfWidgets.row(activity, p, R.drawable.ic_delete,
+                tint = 3,
+                title = "清除最近访问记录",
+                subtitle = "只清最近访问，不影响账号与登录状态",
+                danger = true,
+            ) {
+                clearRecentVisits()
+            }.apply { tag = TAG_RECENT_VISITS_CLEAR })
+        }
+        return rows
+    }
+
+    private fun clearRecentVisits() {
+        val clear = onClearRecentVisits ?: return
+        val p = palette
+        CfDialogs.show(activity, p, "清除最近访问记录",
+            CfTheme.text(activity,
+                "将清除全部最近访问记录。账号、登录状态与网页缓存" +
+                    "不受影响。",
+                14f, color = p.onSurface),
+            listOf(
+                CfDialogs.Action("取消") { it.dismiss() },
+                CfDialogs.Action("清除", primary = true) { dialog ->
+                    dialog.dismiss()
+                    try {
+                        clear.invoke()
+                    } catch (e: Exception) {
+                        CfSnack.show(activity, palette,
+                            "清除失败：${msg(e)}")
+                        return@Action
+                    }
+                    refresh()
+                    CfSnack.show(activity, palette, "最近访问记录已清除")
+                },
+            ))
+    }
+
     /** Group card with hairline dividers inset 60dp between rows. */
     private fun group(rows: List<View>): FrameLayout {
         val p = palette
@@ -502,5 +614,8 @@ class SettingsPage(
     companion object {
         const val TAG_POOL_CAP_VALUE = "pool-cap-value"
         const val TAG_SECURITY_TOGGLE = "settings-security-toggle"
+        const val TAG_RECENT_VISITS_TOGGLE = "recent-visits-toggle"
+        const val TAG_RECENT_VISITS_OPEN = "recent-visits-open"
+        const val TAG_RECENT_VISITS_CLEAR = "recent-visits-clear"
     }
 }

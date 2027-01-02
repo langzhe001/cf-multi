@@ -252,6 +252,17 @@ class ResourcesPage(
         render()
     }
 
+    /** Global-search jump: expand [sectionKey] (workers/kv/d1/r2/
+     *  zones) and optionally one zone's DNS accordion, then render.
+     *  Unknown keys are ignored (account = page top, no-op). */
+    fun expandSection(sectionKey: String, zoneId: String? = null) {
+        if (sectionKey in setOf("workers", "kv", "d1", "r2", "zones")) {
+            state.collapsedSections.remove(sectionKey)
+        }
+        if (!zoneId.isNullOrBlank()) state.expandedZones.add(zoneId)
+        render()
+    }
+
     fun destroy() {
         executor.shutdownNow()
         templateWebView?.let { TemplateWebViewFactory.destroy(it) }

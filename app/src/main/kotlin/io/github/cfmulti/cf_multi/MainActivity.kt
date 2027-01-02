@@ -37,6 +37,11 @@ import io.github.cfmulti.cf_multi.core.VaultAutofill
 import io.github.cfmulti.cf_multi.core.VaultStore
 import io.github.cfmulti.cf_multi.core.VaultUnlockGate
 import io.github.cfmulti.cf_multi.core.IsoTime
+import io.github.cfmulti.cf_multi.core.LoginExpiry
+import io.github.cfmulti.cf_multi.core.GlobalSearchResult
+import io.github.cfmulti.cf_multi.core.GlobalSearchSection
+import io.github.cfmulti.cf_multi.core.RecentVisitPolicy
+import io.github.cfmulti.cf_multi.core.RecentVisitsStore
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.PassphraseEnvelope
@@ -70,6 +75,8 @@ import io.github.cfmulti.cf_multi.ui.CfWidgets
 import io.github.cfmulti.cf_multi.ui.SettingsGateway
 import io.github.cfmulti.cf_multi.ui.SettingsPage
 import io.github.cfmulti.cf_multi.ui.FingerprintPage
+import io.github.cfmulti.cf_multi.ui.GlobalSearchPage
+import io.github.cfmulti.cf_multi.ui.RecentVisitsPage
 import io.github.cfmulti.cf_multi.ui.ResourcesPage
 import io.github.cfmulti.cf_multi.ui.SettingsUi
 import io.github.cfmulti.cf_multi.ui.ToolsPage
@@ -159,6 +166,17 @@ class MainActivity : Activity() {
         val templateManager: io.github.cfmulti.cf_multi.ui.template.TemplateManager? = null,
         /** Background resources prefetch; null in tests. */
         val prefetchFactory: (() -> PrefetchEngine)? = null,
+        /** Persisted 登录已过期 badge ids (UiStateStore tail key);
+         *  empty in tests unless injected. */
+        val loginExpiredIds: () -> Set<String> = { emptySet() },
+        /** Global search overlay factory; null = entry hidden. */
+        val globalSearchFactory: (() -> View)? = null,
+        /** Recent-visits overlay factory; null = settings row hidden. */
+        val recentVisitsFactory: (() -> View)? = null,
+        val recentVisitsEnabledProvider: (() -> Boolean)? = null,
+        val onRecentVisitsEnabledChanged: ((Boolean) -> Unit)? = null,
+        val onClearRecentVisits: (() -> Unit)? = null,
+        val recentVisitsCountProvider: () -> Int = { 0 },
     )
 
     private var deps: Dependencies? = null
@@ -631,6 +649,16 @@ class MainActivity : Activity() {
                 showOverlay("resources",
                     d.coreAccountById(account.id) ?: account.toCore())
             },
+            loginExpiredIds = { d.loginExpiredIds() },
+            // One-tap 重新登录: that account's isolated dashboard at
+            // the whitelisted login URL; the vault fill bar is
+            // offered there (unlock-first, no auto-submit).
+            onReloginAccount = { account ->
+                openDashboard(account.id, LoginExpiry.LOGIN_URL)
+            },
+            onOpenGlobalSearch = d.globalSearchFactory?.let { f ->
+                { showGenericOverlay(f) }
+            },
         )
         settingsPage = SettingsPage(
             activity = this,
@@ -659,6 +687,13 @@ class MainActivity : Activity() {
                 val s = d.settingsGateway.settings()
                 d.settingsGateway.update(s.copy(webViewPoolCap = cap))
             },
+            recentVisitsEnabledProvider = d.recentVisitsEnabledProvider,
+            onRecentVisitsEnabledChanged = d.onRecentVisitsEnabledChanged,
+            onOpenRecentVisits = d.recentVisitsFactory?.let { f ->
+                { showGenericOverlay(f) }
+            },
+            onClearRecentVisits = d.onClearRecentVisits,
+            recentVisitsCountProvider = d.recentVisitsCountProvider,
         )
         pageHost?.addView(accountPage, matchParent())
         pageHost?.addView(settingsPage, matchParent())
@@ -1095,9 +1130,19 @@ class MainActivity : Activity() {
         refreshBottomBar()
     }
 
+    private fun showGenericOverlay(factory: (() -> View)?) {
+        val view = factory?.invoke() ?: return
+        closeOverlay()
+        overlayPage = view
+        pageHost?.addView(view, matchParent())
+        view.visibility = View.VISIBLE
+        refreshBottomBar()
+    }
+
     private fun closeOverlay() {
         val had = overlayPage != null
         (overlayPage as? ResourcesPage)?.destroy()
+        (overlayPage as? GlobalSearchPage)?.destroy()
         (overlayPage as? io.github.cfmulti.cf_multi.ui.template.TemplateSettingsPage)?.destroy()
         overlayPage?.let { pageHost?.removeView(it) }
         overlayPage = null
@@ -1292,6 +1337,7 @@ class MainActivity : Activity() {
         prefetchEngine = null
         destroyDashboard()
         (importPage as? ImportPage)?.clearSecrets()
+        (overlayPage as? GlobalSearchPage)?.destroy()
         super.onDestroy()
     }
 
@@ -1317,6 +1363,7 @@ class MainActivity : Activity() {
             io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv))
         val fingerprintStore = FingerprintStore(kv)
         val usageStore = UsageStore(kv)
+        val recentVisitsStore = RecentVisitsStore(kv)
         fingerprintStore.load()
         fingerprintStore.onChanged = { accountId ->
             (dashboardPage as? DashboardPage)?.markDirty(accountId)
@@ -1353,11 +1400,16 @@ class MainActivity : Activity() {
             }
             override fun delete(id: String) {
                 accountStore.remove(id)
+                // The 登录已过期 badge dies with the account too.
+                try { uiStateStore.setLoginExpired(id, false) }
+                catch (e: Exception) { }
                 // Secrets/resources/fingerprint die with the account.
                 try { vaultStore.remove(id) } catch (e: Exception) { }
                 try { resourcesStore.deleteAllForAccount(id) }
                 catch (e: Exception) { }
                 try { usageStore.delete(id) } catch (e: Exception) { }
+                try { recentVisitsStore.deleteForAccount(id) }
+                catch (e: Exception) { }
                 try { fingerprintStore.remove(id) } catch (e: Exception) { }
             }
             override fun reorder(orderedIds: List<String>) =
@@ -1556,6 +1608,17 @@ class MainActivity : Activity() {
                     poolCap = { settingsStore.settings.effectiveWebViewPoolCap },
                     dark = isDark(),
                     onLoginStateChanged = { _, _ -> accountPage?.refresh() },
+                    // 登录已过期 badge: persist the landing verdict
+                    // in the ui-state tail key; refresh the list only
+                    // when the set actually changed.
+                    onLoginExpiredChanged = { accountId, expired ->
+                        val changed = try {
+                            uiStateStore.setLoginExpired(accountId, expired)
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (changed) accountPage?.refresh()
+                    },
                     fingerprintProvider = { id ->
                         try { fingerprintStore.configFor(id) }
                         catch (e: Exception) { null }
@@ -1563,6 +1626,12 @@ class MainActivity : Activity() {
                     hasVaultEntry = { id -> vaultStore.hasEntry(id) },
                     onFillLogin = { account, webView, url ->
                         fillLogin(vaultStore, vaultGate, account, webView, url)
+                    },
+                    // Login-expired bar fill: same unlock-first
+                    // exact-host path, never auto-submit.
+                    onFillLoginNoSubmit = { account, webView, url ->
+                        fillLogin(vaultStore, vaultGate, account, webView,
+                            url, forceNoAutoSubmit = true)
                     },
                     hasVaultTotp = { id -> vaultStore.hasTotpEntry(id) },
                     onFillTotp = { account, webView, url ->
@@ -1576,6 +1645,11 @@ class MainActivity : Activity() {
                     },
                     onOpenFingerprint = { account ->
                         showOverlay("fingerprint", account)
+                    },
+                    onPageFinished = { accountId, url ->
+                        runCatching {
+                            recentVisitsStore.record(accountId, url)
+                        }
                     },
                 )
             },
@@ -1678,6 +1752,74 @@ class MainActivity : Activity() {
             fillLogin = { account, webView, url ->
                 fillLogin(vaultStore, vaultGate, account, webView, url)
             },
+            loginExpiredIds = { uiStateStore.loginExpiredAccountIds },
+            globalSearchFactory = {
+                GlobalSearchPage(
+                    activity = this,
+                    paletteProvider = { palette() },
+                    accountsProvider = { accountStore.accounts },
+                    snapshotProvider = { id: String ->
+                        try { resourcesStore.loadSnapshot(id) }
+                        catch (e: Exception) { null }
+                    },
+                    onBack = { closeOverlay() },
+                    onOpen = { accountId: String, section: GlobalSearchSection ->
+                        accountStore.byId(accountId)?.let { acct ->
+                            showOverlay("resources", acct)
+                            (overlayPage as? ResourcesPage)
+                                ?.expandSection(section.key)
+                        }
+                    },
+                    onOpenResult = { result: GlobalSearchResult ->
+                        accountStore.byId(result.accountId)?.let { acct ->
+                            showOverlay("resources", acct)
+                            (overlayPage as? ResourcesPage)?.expandSection(
+                                result.section.key, result.zoneId)
+                        }
+                    },
+                )
+            },
+            recentVisitsFactory = {
+                RecentVisitsPage(
+                    activity = this,
+                    paletteProvider = { palette() },
+                    entriesProvider = { recentVisitsStore.entries() },
+                    accountNameProvider = { id ->
+                        accountStore.byId(id)?.displayName
+                    },
+                    onOpen = { accountId: String, path: String ->
+                        val acct = accountStore.byId(accountId)
+                        val url = RecentVisitPolicy.openUrl(
+                            path, acct?.cloudflareAccountId)
+                        if (acct != null && url != null) {
+                            closeOverlay()
+                            openDashboard(accountId, url)
+                        }
+                    },
+                    onBack = { closeOverlay() },
+                    onClearAll = {
+                        runCatching { recentVisitsStore.clearAll() }
+                    },
+                    enabledProvider = {
+                        runCatching { recentVisitsStore.isEnabled() }
+                            .getOrDefault(false)
+                    },
+                )
+            },
+            recentVisitsEnabledProvider = {
+                runCatching { recentVisitsStore.isEnabled() }
+                    .getOrDefault(false)
+            },
+            onRecentVisitsEnabledChanged = { enabled ->
+                runCatching { recentVisitsStore.setEnabled(enabled) }
+            },
+            onClearRecentVisits = {
+                runCatching { recentVisitsStore.clearAll() }
+            },
+            recentVisitsCountProvider = {
+                runCatching { recentVisitsStore.entries().size }
+                    .getOrDefault(0)
+            },
             onActivityResultHook = { req, res ->
                 vaultGate.handleActivityResult(req, res)
             },
@@ -1763,12 +1905,15 @@ class MainActivity : Activity() {
     }
 
     /** Re-login autofill: unlock gate first, exact-host whitelist,
-     *  inject values only, no auto-submit unless user opted in. */
+     *  inject values only, no auto-submit unless user opted in.
+     *  [forceNoAutoSubmit] (login-expired bar route) overrides the
+     *  opt-in: that fill never submits, the user taps 登录. */
     private fun fillLogin(vault: VaultStore,
                           gate: AndroidVaultUnlockGate,
                           account: Account,
                           webView: android.webkit.WebView?,
-                          url: String) {
+                          url: String,
+                          forceNoAutoSubmit: Boolean = false) {
         val p = palette()
         fun toast(msg: String) {
             android.widget.Toast.makeText(this, msg,
@@ -1783,8 +1928,9 @@ class MainActivity : Activity() {
             val entry = try { vault.entryFor(account.id) }
                 catch (e: Exception) { null }
             if (entry == null) { toast("密码库暂无此账号凭据"); return }
-            val auto = try { vault.settings().autoSubmitAfterFill }
-                catch (e: Exception) { false }
+            val auto = if (forceNoAutoSubmit) false else try {
+                vault.settings().autoSubmitAfterFill
+            } catch (e: Exception) { false }
             webView.evaluateJavascript(
                 VaultAutofill.buildFillScript(
                     entry.email, entry.password, auto)) { result ->

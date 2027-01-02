@@ -5,7 +5,6 @@ import android.os.Looper
 import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.ListView
 import io.github.cfmulti.cf_multi.ui.UiTestSupport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -150,10 +149,9 @@ class ImportPrefillPickerTest {
         }
         // Nothing applied before the user chooses.
         assertTrue(prefills.isEmpty())
-        val list = UiTestSupport.walk(UiTestSupport.dialogRoot())
-            .filterIsInstance<ListView>().first()
-        assertEquals(2, list.adapter.count)
-        list.performItemClick(list.getChildAt(1), 1, 1L)
+        // CfDialogs picker rows (palette-following, no platform ListView).
+        assertTrue(UiTestSupport.clickText(
+            UiTestSupport.dialogRoot(), "Beta（…222222）"))
         idle()
         await("prefill applied") { prefills.isNotEmpty() }
         assertEquals("cf-account-222222", prefills.single().third)

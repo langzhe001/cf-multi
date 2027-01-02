@@ -135,13 +135,15 @@ class VaultImportPreview internal constructor(
 
 class VaultStore(
     private val kv: KvStore,
-    private val clock: () -> Long = System::currentTimeMillis,
     /** Non-secret hint/guard store (legacy master envelope). */
     private val hintKv: KvStore? = null,
     /** Bound-key migration seam; null in host tests / legacy wiring. */
     private val keyMigration: VaultKeyMigration? = null,
     /** Signature self-check; throws VaultIntegrityException to refuse. */
     private val integrityCheck: (() -> Unit)? = null,
+    // Clock last so trailing-lambda test wiring VaultStore(kv) { now }
+    // keeps binding to the clock, not integrityCheck.
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     constructor(context: Context) : this(EncryptedFileKvStore(context))
 

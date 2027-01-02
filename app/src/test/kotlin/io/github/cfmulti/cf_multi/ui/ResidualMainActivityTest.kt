@@ -144,6 +144,9 @@ class ResidualMainActivityTest {
         val scripts: MutableList<String>,
     ) : WebView(context) {
         override fun loadUrl(url: String) {}
+        // Live-url re-check at inject time reads webView.url.
+        override fun getUrl(): String =
+            "https://dash.cloudflare.com/login/two-factor"
         override fun evaluateJavascript(
             script: String,
             resultCallback: ValueCallback<String>?,

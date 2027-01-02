@@ -124,9 +124,13 @@ class VaultTest {
         vault.updateSettings(VaultSettings(autoLockMinutes = -1))
         now += 24 * 60 * 60_000L
         assertTrue(vault.isUnlocked)
+        // 0 = 60s hard window (hardening: never indefinite).
         vault.updateSettings(VaultSettings(autoLockMinutes = 0))
-        now += 24 * 60 * 60_000L
+        now += 30_000L
         assertTrue(vault.isUnlocked)
+        now += 31_000L
+        assertFalse(vault.isUnlocked)
+        vault.markUnlocked()
         vault.lock()
         assertFalse(vault.isUnlocked)
 

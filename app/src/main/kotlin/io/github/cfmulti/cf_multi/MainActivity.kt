@@ -33,6 +33,7 @@ import io.github.cfmulti.cf_multi.core.IsoTime
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.PassphraseEnvelope
+import io.github.cfmulti.cf_multi.core.PrefetchEngine
 import io.github.cfmulti.cf_multi.core.PersistentAccountStore
 import io.github.cfmulti.cf_multi.core.SettingsStore
 import io.github.cfmulti.cf_multi.importing.CookieEntry
@@ -43,6 +44,8 @@ import io.github.cfmulti.cf_multi.importing.ImportTokenStore
 import io.github.cfmulti.cf_multi.importing.MetadataAccount
 import io.github.cfmulti.cf_multi.importing.PassphraseCrypto
 import io.github.cfmulti.cf_multi.importing.ProfileCookieSink
+import io.github.cfmulti.cf_multi.importing.ResourcesApi
+import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.ui.AccountGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
 import io.github.cfmulti.cf_multi.ui.AccountUi
@@ -138,6 +141,8 @@ class MainActivity : Activity() {
          *  this before showing; null falls back to the passed item. */
         val coreAccountById: (String) -> Account? = { null },
         val templateManager: io.github.cfmulti.cf_multi.ui.template.TemplateManager? = null,
+        /** Background resources prefetch; null in tests. */
+        val prefetchFactory: (() -> PrefetchEngine)? = null,
     )
 
     private var deps: Dependencies? = null
@@ -160,6 +165,12 @@ class MainActivity : Activity() {
     // the result handler then asks the user to retry.
     private var pendingVaultExportEnvelope: String? = null
     private var pendingVaultImportCallback: ((String) -> Unit)? = null
+
+    // Background resources prefetch (slice A): created ~1.5s after the
+    // first frame, shut down in onDestroy. The pending runnable is
+    // removed on destroy so a fast exit never starts it.
+    private var prefetchEngine: PrefetchEngine? = null
+    private var prefetchStartRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -186,6 +197,27 @@ class MainActivity : Activity() {
         deps = built
         buildShell()
         show(Page.ACCOUNTS)
+        schedulePrefetch(built)
+    }
+
+    /** Non-blocking prefetch kick-off: ~1.5s after the first frame so
+     *  cold start / first paint never compete with it. Planning and
+     *  fetching all run on the engine's background pool. Idempotent
+     *  across fatal-page retries (one engine per activity). */
+    private fun schedulePrefetch(built: Dependencies) {
+        val factory = built.prefetchFactory ?: return
+        if (prefetchEngine != null || prefetchStartRunnable != null) return
+        val runnable = Runnable {
+            prefetchStartRunnable = null
+            if (isDestroyed || isFinishing) return@Runnable
+            prefetchEngine = try {
+                factory().also { it.start() }
+            } catch (e: Exception) {
+                null // background best-effort; never break startup
+            }
+        }
+        prefetchStartRunnable = runnable
+        window.decorView.postDelayed(runnable, 1_500L)
     }
 
     /** Sanitized fatal copy (main.dart _fatalMessage): raw exception
@@ -837,6 +869,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        prefetchStartRunnable?.let { window.decorView.removeCallbacks(it) }
+        prefetchStartRunnable = null
+        prefetchEngine?.shutdown()
+        prefetchEngine = null
         destroyDashboard()
         (importPage as? ImportPage)?.clearSecrets()
         super.onDestroy()
@@ -1238,6 +1274,17 @@ class MainActivity : Activity() {
             },
             coreAccountById = { id -> accountStore.byId(id) },
             templateManager = templateManager,
+            prefetchFactory = {
+                val api = ResourcesApi(ResourcesHttpClient)
+                PrefetchEngine.createDefault(
+                    accounts = { accountStore.accounts },
+                    hasSavedToken = { id -> try { resourcesStore.hasSavedToken(id) } catch (e: Exception) { false } },
+                    loadToken = { id -> try { resourcesStore.loadToken(id) } catch (e: Exception) { null } },
+                    snapshotFetchedAt = { id -> try { resourcesStore.loadSnapshot(id)?.fetchedAtMillis } catch (e: Exception) { null } },
+                    saveSnapshot = { snapshot -> resourcesStore.saveSnapshot(snapshot) },
+                    fetchSnapshot = { token, localId, cfId -> api.fetchAll(token, localId, cfId) },
+                )
+            },
         )
     }
 

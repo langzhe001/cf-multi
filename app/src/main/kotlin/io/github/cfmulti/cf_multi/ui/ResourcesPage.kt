@@ -84,6 +84,15 @@ import kotlin.math.roundToLong
  * saved, masked tail-4 status only, delete restores one-shot.
  * Pull success auto-collapses the Token section; failure keeps it
  * expanded with the error in the status line.
+ *
+ * Declutter + auto-refresh (v0.7.2 slice B): entering the page (or
+ * switching account) auto-refreshes with the saved Token when the
+ * snapshot is missing/>10min old or usage is missing/>10min old,
+ * keeping old data visible under a small 刷新中… + relative-age
+ * indicator, in-flight deduped; long explanatory copy lives in
+ * per-section collapsed 详情 expands, default surface is numbers +
+ * status + short labels (Token security copy unchanged, in its
+ * expanded area).
  */
 class ResourcesPage(
     private val activity: Activity,
@@ -143,6 +152,9 @@ class ResourcesPage(
          *  only, cleared on success; never persisted by itself. */
         var tokenDraft: String = ""
         val collapsedSections = mutableSetOf<String>()
+        /** Per-section 详情 expand state (declutter); collapsed by
+         *  default, remembered per account across renders/switches. */
+        val expandedDetails = mutableSetOf<String>()
         var window: UsageWindow = UsageWindow.TODAY
     }
 
@@ -276,8 +288,43 @@ class ResourcesPage(
                     st.tokenTail4 = tail
                     st.tokenStateLoaded = true
                 }
-                if (id == currentId) render()
+                if (id == currentId) {
+                    render()
+                    maybeAutoRefresh(id)
+                }
             }
+        }
+    }
+
+    /**
+     * Auto-refresh on enter (init load landing, or switching to an
+     * account): only with a saved Token + CF Account ID, only when
+     * the snapshot is missing / older than 10 min or usage is
+     * missing / older than 10 min. Old snapshot+usage stay on
+     * screen while it runs (small 刷新中… indicator, no empty
+     * flash); in-flight dedupe is [AccountState.loading], claimed
+     * before the token load so a manual tap cannot double-fire.
+     * No saved Token = silent no-op (never nag-expand the Token
+     * card on enter); manual refresh behaviour is unchanged.
+     */
+    private fun maybeAutoRefresh(id: String) {
+        if (id != currentId) return
+        val st = stateFor(id)
+        if (st.loading || !st.tokenStateLoaded || st.tokenTail4 == null) {
+            return
+        }
+        if (currentAccount().cloudflareAccountId
+                ?.trim()?.ifEmpty { null } == null
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val snapshotStale = st.snapshot == null ||
+            now - st.snapshot!!.fetchedAtMillis > AUTO_REFRESH_STALE_MS
+        val usageStale = st.usage == null ||
+            now - st.usage!!.fetchedAtMillis > AUTO_REFRESH_STALE_MS
+        if (snapshotStale || usageStale) {
+            refreshWithSavedToken(auto = true)
         }
     }
 
@@ -288,6 +335,9 @@ class ResourcesPage(
         currentId = id
         loadAccountData(id)
         render(scrollToTop = true)
+        // Re-entering an already-loaded account re-checks staleness;
+        // a first load defers to loadAccountData's completion.
+        maybeAutoRefresh(id)
     }
 
     private fun showSwitchSheet() {
@@ -370,23 +420,35 @@ class ResourcesPage(
         token: String,
         saveOptIn: Boolean,
         fromTokenCard: Boolean,
+        /** [AccountState.loading] already claimed by the caller
+         *  (saved-token path claims before its async token load). */
+        claimed: Boolean = false,
+        /** Enter auto-refresh: failures surface in the status line
+         *  only, never expand the Token card unprompted. */
+        auto: Boolean = false,
     ) {
         val st = state
-        if (st.loading) return
+        if (st.loading && !claimed) return
         val acct = currentAccount()
         val cfAccountId = acct.cloudflareAccountId?.trim()?.ifEmpty { null }
         if (cfAccountId == null) {
-            st.statusLine = "此账号尚未填写 Cloudflare account id，" +
-                "账号级资源（Workers/KV/D1/R2）无法拉取；" +
-                "请先点账号卡填写，或用 Token 导入自动填充。"
-            if (fromTokenCard) st.tokenExpanded = true
+            st.loading = false
+            if (!auto) {
+                st.statusLine = "此账号尚未填写 Cloudflare account id，" +
+                    "账号级资源（Workers/KV/D1/R2）无法拉取；" +
+                    "请先点账号卡填写，或用 Token 导入自动填充。"
+                if (fromTokenCard) st.tokenExpanded = true
+            }
             render()
             return
         }
         val id = currentId
         st.loading = true
         st.tokenDraft = token
-        st.statusLine = "正在拉取（只读 GET + GraphQL 用量）…"
+        // No status-line churn: the 刷新中… chip on the account card
+        // (plus dashboard title) is the indicator, and the previous
+        // snapshot/usage stay rendered underneath it.
+        st.statusLine = null
         render()
         executor.execute {
             var error: String? = null
@@ -428,7 +490,9 @@ class ResourcesPage(
                         "已更新 ${formatTime(System.currentTimeMillis())}"
                 } else {
                     // Failure keeps the Token section expanded (when
-                    // the pull started there) with the draft intact.
+                    // the pull started there) with the draft intact;
+                    // auto-refresh (fromTokenCard=false) only sets
+                    // the status line, old data stays visible.
                     if (fromTokenCard) st.tokenExpanded = true
                     st.statusLine = error
                 }
@@ -437,9 +501,18 @@ class ResourcesPage(
         }
     }
 
-    private fun refreshWithSavedToken(fromTokenCard: Boolean = false) {
+    private fun refreshWithSavedToken(
+        fromTokenCard: Boolean = false,
+        auto: Boolean = false,
+    ) {
         val id = currentId
         val st = state
+        // Claim in-flight before the async token load: manual taps
+        // and auto-refresh dedupe against each other from here on.
+        if (st.loading) return
+        st.loading = true
+        st.statusLine = null
+        if (id == currentId) render()
         executor.execute {
             val token = try {
                 store.loadToken(id)
@@ -447,18 +520,26 @@ class ResourcesPage(
                 null
             }
             activity.runOnUiThread {
-                if (id != currentId) return@runOnUiThread
                 if (token == null) {
+                    st.loading = false
                     st.tokenTail4 = null
                     st.tokenStateLoaded = true
-                    st.tokenExpanded = true
-                    st.statusLine = "没有已保存的 Token，请粘贴只读 Token 拉取。"
-                    render()
-                } else {
+                    if (!auto) {
+                        st.tokenExpanded = true
+                        st.statusLine =
+                            "没有已保存的 Token，请粘贴只读 Token 拉取。"
+                    }
+                    if (id == currentId) render()
+                } else if (id == currentId) {
                     refreshWithToken(
                         token, saveOptIn = false,
                         fromTokenCard = fromTokenCard,
+                        claimed = true, auto = auto,
                     )
+                } else {
+                    // Switched away mid-load: release the claim; the
+                    // account re-checks staleness when re-entered.
+                    st.loading = false
                 }
             }
         }
@@ -525,11 +606,7 @@ class ResourcesPage(
                 group(
                     p,
                     listOf(
-                        infoRow(
-                            p,
-                            "尚无资源数据。展开上方 API Token，" +
-                                "粘贴只读 Token 后点「拉取资源」。",
-                        ),
+                        infoRow(p, "尚无资源数据 · 展开 Token 拉取"),
                     ),
                     title = "域名与资源",
                 ),
@@ -733,19 +810,29 @@ class ResourcesPage(
         chips.addView(spacerH(8))
         chips.addView(
             when {
+                // Refreshing (auto or manual): old data stays below,
+                // this small chip + relative age is the only signal.
+                st.loading -> CfTheme.chip(
+                    activity, p,
+                    "刷新中…" + (snap?.let {
+                        " · ${relativeTimeText(it.fetchedAtMillis)}"
+                    } ?: ""),
+                    p.surfaceContainer, p.onSurfaceVariant,
+                    iconRes = R.drawable.ic_refresh,
+                )
                 snap == null -> CfTheme.chip(
                     activity, p, "未拉取资源", p.surfaceContainer,
                     p.onSurfaceVariant, iconRes = R.drawable.ic_schedule,
                 )
                 stale -> CfTheme.chip(
                     activity, p,
-                    "数据已过期 · 拉取于 ${formatTime(snap.fetchedAtMillis)}",
+                    "数据已过期 · ${relativeTimeText(snap.fetchedAtMillis)}",
                     p.warningContainer, p.onWarningContainer,
                     iconRes = R.drawable.ic_warning,
                 )
                 else -> CfTheme.chip(
                     activity, p,
-                    "拉取于 ${formatTime(snap.fetchedAtMillis)}",
+                    relativeTimeText(snap.fetchedAtMillis) + "拉取",
                     p.successContainer, p.onSuccessContainer,
                     iconRes = R.drawable.ic_check_circle,
                 )
@@ -1246,6 +1333,73 @@ class ResourcesPage(
         return TemplateData.from(raw).first
     }
 
+    // ---- declutter: per-section 详情 expand ---------------------------
+    // Long explanatory copy (no-interface / period / source /
+    // dataset / limit-reference notes) lives behind a collapsed-by-
+    // default 详情 toggle per section; the default surface shows
+    // numbers + status + short labels only. Everything stays
+    // reachable in one tap, toggles flip visibility in place (no
+    // rebuild, scroll kept), and state is per account. Token
+    // security copy is NOT decluttered: it stays in the Token
+    // expanded area exactly as before.
+
+    private fun detailToggle(
+        p: CfTheme.Palette,
+        st: AccountState,
+        key: String,
+        lines: List<String>,
+    ): View {
+        val expanded = key in st.expandedDetails
+        val chevron = CfWidgets.icon(
+            activity, R.drawable.ic_expand_more, p.faint, 16,
+        ).apply { rotation = if (expanded) 180f else 0f }
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (expanded) View.VISIBLE else View.GONE
+            setPadding(0, CfTheme.dp(activity, 2), 0, 0)
+            lines.forEach { line ->
+                addView(
+                    CfTheme.text(activity, line, 12f, color = p.faint),
+                )
+            }
+        }
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            contentDescription = "详情 $key"
+            foreground = CfWidgets.ripple(activity, p, 8f)
+            setPadding(0, CfTheme.dp(activity, 4), 0, CfTheme.dp(activity, 4))
+            addView(
+                CfTheme.text(activity, "详情", 12f, color = p.faint),
+            )
+            addView(chevron)
+            setOnClickListener {
+                val nowExpanded = key !in st.expandedDetails
+                if (nowExpanded) st.expandedDetails.add(key)
+                else st.expandedDetails.remove(key)
+                content.visibility =
+                    if (nowExpanded) View.VISIBLE else View.GONE
+                chevron.rotation = if (nowExpanded) 180f else 0f
+            }
+        }
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header)
+            addView(content)
+        }
+    }
+
+    /** Period/source/truncation lines for a usage section's 详情. */
+    private fun periodDetailLines(section: UsageSection?): List<String> {
+        if (section == null) return emptyList()
+        return listOfNotNull(
+            "周期：${section.periodLabel}｜来源：${section.source}",
+            if (section.truncated) "行数达上限，可能少计" else null,
+        )
+    }
+
     // ---- quota dashboard ---------------------------------------------
     // Period honesty: TODAY compares against daily free limits as a
     // labelled 参考对照 (rolling 24h / UTC-date windows vs the daily
@@ -1260,10 +1414,12 @@ class ResourcesPage(
         }
         dashboardHolder = holder
         fillDashboard(holder, p, st)
-        val title = if (st.usage != null) {
-            "额度与用量 · GraphQL 拉取于 ${formatTime(st.usage!!.fetchedAtMillis)}"
-        } else {
-            "额度与用量"
+        val title = buildString {
+            append("额度与用量")
+            if (st.loading) append(" · 刷新中…")
+            st.usage?.let {
+                append(" · ${relativeTimeText(it.fetchedAtMillis)}")
+            }
         }
         return wrapWithTitle(p, title, cardWithRows(p, listOf(holder)))
     }
@@ -1306,31 +1462,42 @@ class ResourcesPage(
             holder.addView(
                 CfTheme.text(
                     activity,
-                    "尚无官方用量。拉取资源后显示官方用量" +
-                        "（Workers/KV/D1/R2，需 Token 含 " +
-                        "Account > Account Analytics > Read）。",
+                    if (st.loading) "尚无官方用量 · 刷新中…" else
+                        "尚无官方用量 · 拉取后显示",
                     13f, color = p.onSurfaceVariant,
+                ),
+            )
+            holder.addView(
+                detailToggle(
+                    p, st, "usage-empty",
+                    listOf(
+                        "拉取资源后显示官方用量（Workers/KV/D1/R2），" +
+                            "需 Token 含 Account > " +
+                            "Account Analytics > Read。",
+                    ),
                 ),
             )
             st.snapshot?.let { snap ->
                 holder.addView(spacer(12))
-                holder.addView(localAggregateChips(p, snap))
+                holder.addView(localAggregateChips(p, st, snap))
             }
             holder.addView(spacer(10))
-            holder.addView(noInterfaceLines(p, null))
+            holder.addView(noInterfaceLines(p, st, null))
             return
         }
 
+        // Hierarchy: remaining hero > mini-rings > storage bars >
+        // resource sections below; spacing steps down with weight.
         val window = st.window
-        holder.addView(workersHero(p, usage, window))
+        holder.addView(workersHero(p, st, usage, window))
+        holder.addView(spacer(18))
+        holder.addView(trendBlock(p, st, usage))
+        holder.addView(spacer(18))
+        holder.addView(miniRingGrid(p, st, usage, window))
+        holder.addView(spacer(18))
+        holder.addView(storageBars(p, st, usage, st.snapshot))
         holder.addView(spacer(14))
-        holder.addView(trendBlock(p, usage))
-        holder.addView(spacer(16))
-        holder.addView(miniRingGrid(p, usage, window))
-        holder.addView(spacer(16))
-        holder.addView(storageBars(p, usage, st.snapshot))
-        holder.addView(spacer(14))
-        holder.addView(r2OpsLine(p, usage, window))
+        holder.addView(r2OpsLine(p, st, usage, window))
         // Any other section error for this window stays visible as
         // its own red row instead of being silently dropped.
         usage.sections
@@ -1338,23 +1505,24 @@ class ResourcesPage(
             .filter { it.key !in KNOWN_USAGE_KEYS }
             .forEach { section ->
                 holder.addView(spacer(8))
-                holder.addView(usageErrorRow(p, section))
+                holder.addView(usageErrorRow(p, st, section))
             }
         st.snapshot?.let { snap ->
             holder.addView(spacer(14))
-            holder.addView(localAggregateChips(p, snap))
+            holder.addView(localAggregateChips(p, st, snap))
         }
         holder.addView(spacer(10))
-        holder.addView(noInterfaceLines(p, usage))
+        holder.addView(noInterfaceLines(p, st, usage))
     }
 
     private fun workersHero(
         p: CfTheme.Palette,
+        st: AccountState,
         usage: AccountUsage,
         window: UsageWindow,
     ): View {
         val section = usageSection(usage, "workers", window, "Workers")
-        if (section?.error != null) return usageErrorRow(p, section)
+        if (section?.error != null) return usageErrorRow(p, st, section)
         val used = section?.let { lineValue(it, "请求", "requests") }
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1372,8 +1540,7 @@ class ResourcesPage(
             )
             texts.addView(
                 CfTheme.text(
-                    activity, "无数据（本次拉取未返回该区用量）", 13f,
-                    color = p.onSurfaceVariant,
+                    activity, "无数据", 13f, color = p.onSurfaceVariant,
                 ),
             )
             row.addView(
@@ -1382,7 +1549,11 @@ class ResourcesPage(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
                 ),
             )
-            return row
+            return heroWithDetail(
+                p, st, row,
+                listOf("本次拉取未返回该区用量。") +
+                    periodDetailLines(section),
+            )
         }
         val limit = QuotaLimits.WORKERS_DAILY_REQUESTS
         if (window == UsageWindow.TODAY) {
@@ -1398,7 +1569,7 @@ class ResourcesPage(
             texts.addView(
                 CfTheme.text(
                     activity, QuotaLimits.formatCountFull(meter.remaining),
-                    36f, semibold = true, color = p.onSurface,
+                    40f, semibold = true, color = p.onSurface,
                 ),
             )
             texts.addView(
@@ -1407,17 +1578,8 @@ class ResourcesPage(
                     "已用 ${QuotaLimits.formatCountFull(used)} / " +
                         "${QuotaLimits.formatCountFull(limit)} 每日免费 · " +
                         "${percentText(meter.percent)} · " +
-                        statusText(meter.status),
+                        statusText(meter.status) + " · 参考对照",
                     13f, color = color,
-                ),
-            )
-            texts.addView(
-                CfTheme.text(
-                    activity,
-                    "参考对照：近24小时滚动用量 vs 每日限额" +
-                        "（00:00 UTC 重置），剩余与百分比为参考值。" +
-                        periodSuffix(section),
-                    12f, color = p.faint,
                 ),
             )
             row.addView(
@@ -1462,16 +1624,8 @@ class ResourcesPage(
                 CfTheme.text(
                     activity,
                     "日均 ${QuotaLimits.formatCountFull(dailyAverage(used, window))}" +
-                        " · 每日免费限额 ${QuotaLimits.formatCountFull(limit)} 仅作参照",
+                        " · 无剩余/百分比",
                     13f, color = p.onSurfaceVariant,
-                ),
-            )
-            texts.addView(
-                CfTheme.text(
-                    activity,
-                    "周期与每日限额不一致，不计算剩余与百分比。" +
-                        periodSuffix(section),
-                    12f, color = p.faint,
                 ),
             )
             row.addView(
@@ -1491,10 +1645,38 @@ class ResourcesPage(
                 },
             )
         }
-        return row
+        val detailLines = if (window == UsageWindow.TODAY) {
+            listOf(
+                "参考对照：近24小时滚动用量 vs 每日限额" +
+                    "（00:00 UTC 重置），剩余与百分比为参考值。",
+            )
+        } else {
+            listOf(
+                "周期与每日限额不一致，不计算剩余与百分比；" +
+                    "每日免费限额 " +
+                    "${QuotaLimits.formatCountFull(limit)} 仅作参照。",
+            )
+        } + periodDetailLines(section)
+        return heroWithDetail(p, st, row, detailLines)
     }
 
-    private fun trendBlock(p: CfTheme.Palette, usage: AccountUsage): View {
+    /** Hero row + its collapsed 详情 (limit-reference/period/source). */
+    private fun heroWithDetail(
+        p: CfTheme.Palette,
+        st: AccountState,
+        row: View,
+        lines: List<String>,
+    ): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(row)
+        addView(detailToggle(p, st, "workers-hero", lines))
+    }
+
+    private fun trendBlock(
+        p: CfTheme.Palette,
+        st: AccountState,
+        usage: AccountUsage,
+    ): View {
         val block = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1507,20 +1689,35 @@ class ResourcesPage(
         block.addView(spacer(6))
         val hourlyError = usage.hourlyError
         when {
-            hourlyError != null -> block.addView(
-                CfTheme.text(
-                    activity,
-                    "趋势数据拉取失败：${hourlyError.message}（不做推测）",
-                    13f, color = p.error,
-                ),
-            )
-            usage.hourlyWorkers.isEmpty() -> block.addView(
-                CfTheme.text(
-                    activity,
-                    "暂无24小时趋势数据（本次拉取未返回小时用量，不做推测）。",
-                    13f, color = p.onSurfaceVariant,
-                ),
-            )
+            hourlyError != null -> {
+                block.addView(
+                    CfTheme.text(
+                        activity,
+                        "趋势数据拉取失败：${hourlyError.message}",
+                        13f, color = p.error,
+                    ),
+                )
+                block.addView(
+                    detailToggle(
+                        p, st, "trend",
+                        listOf("小时用量拉取失败，不做推测、不补零。"),
+                    ),
+                )
+            }
+            usage.hourlyWorkers.isEmpty() -> {
+                block.addView(
+                    CfTheme.text(
+                        activity, "暂无24小时趋势数据", 13f,
+                        color = p.onSurfaceVariant,
+                    ),
+                )
+                block.addView(
+                    detailToggle(
+                        p, st, "trend",
+                        listOf("本次拉取未返回小时用量，不做推测。"),
+                    ),
+                )
+            }
             else -> {
                 val fractions = QuotaLimits.trendFractions(
                     usage.hourlyWorkers.map { it.requests },
@@ -1545,15 +1742,18 @@ class ResourcesPage(
                     CfTheme.text(
                         activity,
                         "峰值 ${QuotaLimits.formatCountFull(peak)}/小时 · " +
-                            "共 ${usage.hourlyWorkers.size} 个小时点" +
-                            if (usage.hourlyTruncated) {
-                                " · 行数达上限，可能少计"
-                            } else {
-                                ""
-                            },
+                            "${usage.hourlyWorkers.size} 个小时点",
                         12f, color = p.faint,
                     ),
                 )
+                if (usage.hourlyTruncated) {
+                    block.addView(
+                        detailToggle(
+                            p, st, "trend",
+                            listOf("行数达上限，可能少计。"),
+                        ),
+                    )
+                }
             }
         }
         return block
@@ -1561,6 +1761,7 @@ class ResourcesPage(
 
     private fun miniRingGrid(
         p: CfTheme.Palette,
+        st: AccountState,
         usage: AccountUsage,
         window: UsageWindow,
     ): View {
@@ -1607,19 +1808,20 @@ class ResourcesPage(
             }
             grid.addView(rowView)
         }
-        grid.addView(spacer(8))
+        grid.addView(spacer(4))
         grid.addView(
-            CfTheme.text(
-                activity,
-                if (window == UsageWindow.TODAY) {
-                    "参考对照：KV/D1 为 UTC 日期粒度用量" +
-                        "（${kv?.periodLabel ?: "日期粒度"}），" +
-                        "与每日限额周期不完全一致。"
-                } else {
-                    "KV/D1 ${window.label}只显已用与日均，" +
-                        "周期与每日限额不一致，不计算百分比。"
-                },
-                12f, color = p.faint,
+            detailToggle(
+                p, st, "kv-d1-rings",
+                listOf(
+                    if (window == UsageWindow.TODAY) {
+                        "参考对照：KV/D1 为 UTC 日期粒度用量" +
+                            "（${kv?.periodLabel ?: "日期粒度"}），" +
+                            "与每日限额周期不完全一致。"
+                    } else {
+                        "KV/D1 ${window.label}只显已用与日均，" +
+                            "周期与每日限额不一致，不计算百分比。"
+                    },
+                ) + periodDetailLines(kv) + periodDetailLines(d1),
             ),
         )
         return grid
@@ -1768,6 +1970,7 @@ class ResourcesPage(
 
     private fun storageBars(
         p: CfTheme.Palette,
+        st: AccountState,
         usage: AccountUsage,
         snap: ResourcesSnapshot?,
     ): View {
@@ -1776,8 +1979,8 @@ class ResourcesPage(
         }
         block.addView(
             CfTheme.text(
-                activity, "存储（当前存量 vs 免费存量）", 13f,
-                semibold = true, color = p.onSurfaceVariant,
+                activity, "存储", 13f, semibold = true,
+                color = p.onSurfaceVariant,
             ),
         )
         val kvStorage = usageSection(usage, "kv_storage", null, "KV 存储")
@@ -1787,7 +1990,6 @@ class ResourcesPage(
                 p, "KV 存储", kvStorage,
                 lineValue(kvStorage, "字节", "byteCount"),
                 QuotaLimits.KV_STORAGE_BYTES,
-                note = "GraphQL 最新快照",
             ),
         )
         val d1Sizes = snap?.d1Databases?.items
@@ -1798,8 +2000,7 @@ class ResourcesPage(
                 p, "D1 存储", section = null,
                 usedBytes = if (d1Sizes.isEmpty()) null else d1Sizes.sum(),
                 limitBytes = QuotaLimits.D1_STORAGE_BYTES,
-                note = "本地聚合 file_size 合计（接口原值，非 GraphQL 用量）",
-                missingText = "无本地 file_size 数据（拉取资源后显示）",
+                missingText = "无本地数据",
             ),
         )
         val r2Storage = usageSection(usage, "r2_storage", null, "R2 存储")
@@ -1811,7 +2012,22 @@ class ResourcesPage(
                 p, "R2 存储", r2Storage,
                 usedBytes = r2Payload?.plus(r2Metadata),
                 limitBytes = QuotaLimits.R2_STORAGE_BYTES,
-                note = "payloadSize + metadataSize，GraphQL 最新快照",
+            ),
+        )
+        block.addView(spacer(4))
+        block.addView(
+            detailToggle(
+                p, st, "storage",
+                listOf(
+                    "当前存量 vs 免费存量，存量对存量直接对照。",
+                    "KV 存储：GraphQL 最新快照。",
+                    "D1 存储：本地聚合 file_size 合计" +
+                        "（接口原值，非 GraphQL 用量）；" +
+                        "无本地 file_size 数据时拉取资源后显示。",
+                    "R2 存储：payloadSize + metadataSize，" +
+                        "GraphQL 最新快照。",
+                ) + periodDetailLines(kvStorage) +
+                    periodDetailLines(r2Storage),
             ),
         )
         return block
@@ -1823,8 +2039,7 @@ class ResourcesPage(
         section: UsageSection?,
         usedBytes: Long?,
         limitBytes: Long,
-        note: String,
-        missingText: String = "无数据（本次拉取未返回该区用量）",
+        missingText: String = "无数据",
     ): View {
         val block = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -1896,7 +2111,7 @@ class ResourcesPage(
                         "${QuotaLimits.formatBytes(usedBytes)} / " +
                             "${QuotaLimits.formatBytes(limitBytes)} · " +
                             "剩余 ${QuotaLimits.formatBytes(meter.remaining)} · " +
-                            statusText(meter.status) + " · " + note,
+                            statusText(meter.status),
                         12f, color = p.onSurfaceVariant,
                     ),
                 )
@@ -1907,24 +2122,47 @@ class ResourcesPage(
 
     private fun r2OpsLine(
         p: CfTheme.Palette,
+        st: AccountState,
         usage: AccountUsage,
         window: UsageWindow,
     ): View {
         val section = usageSection(usage, "r2_ops", window, "R2 操作")
-        if (section?.error != null) return usageErrorRow(p, section)
+        if (section?.error != null) return usageErrorRow(p, st, section)
         val total = lineValue(section, "总操作数", "总计", "total")
         val text = if (total == null) {
-            "R2 操作（${window.label}）：无数据（本次拉取未返回该区用量）"
+            "R2 操作（${window.label}）：无数据"
         } else {
-            "R2 操作总计（${window.label}）${QuotaLimits.formatCountFull(total)}" +
-                " · Class A/B 映射未核实，无官方限额对照，不计算百分比。" +
-                periodSuffix(section)
+            "R2 操作（${window.label}）" +
+                "${QuotaLimits.formatCountFull(total)} · 无限额对照"
         }
-        return CfTheme.text(activity, text, 13f, color = p.onSurfaceVariant)
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                CfTheme.text(activity, text, 13f, color = p.onSurfaceVariant),
+            )
+            addView(
+                detailToggle(
+                    p, st, "r2-ops",
+                    listOf(
+                        if (total == null) {
+                            "本次拉取未返回该区用量。"
+                        } else {
+                            "Class A/B 映射未核实，无官方限额对照，" +
+                                "不计算百分比。"
+                        },
+                    ) + periodDetailLines(section),
+                ),
+            )
+        }
     }
 
+    /**
+     * Local aggregate, trimmed to one essential-counts line
+     * (was a title + two chip rows); provenance in 详情.
+     */
     private fun localAggregateChips(
         p: CfTheme.Palette,
+        st: AccountState,
         snap: ResourcesSnapshot,
     ): View {
         val block = LinearLayout(activity).apply {
@@ -1933,40 +2171,30 @@ class ResourcesPage(
         block.addView(
             CfTheme.text(
                 activity,
-                "本地聚合（GET 列表计数，非官方用量）· " +
-                    formatTime(snap.fetchedAtMillis),
-                12f, semibold = true, color = p.onSurfaceVariant,
+                "本地计数 · Zone ${snap.zones.items.size} · " +
+                    "Workers ${snap.workers.items.size} · " +
+                    "KV ${snap.kvNamespaces.items.size} · " +
+                    "D1 ${snap.d1Databases.items.size} · " +
+                    "R2 ${snap.r2Buckets.items.size}",
+                12f, color = p.onSurfaceVariant,
             ),
         )
-        block.addView(spacer(6))
-        val chips = listOf(
-            "Zone ${snap.zones.items.size}",
-            "Workers ${snap.workers.items.size}",
-            "KV ${snap.kvNamespaces.items.size}",
-            "D1 ${snap.d1Databases.items.size}",
-            "R2 ${snap.r2Buckets.items.size}",
+        block.addView(
+            detailToggle(
+                p, st, "local-counts",
+                listOf(
+                    "本地聚合为 GET 列表计数，非官方用量；" +
+                        "拉取于 ${formatTime(snap.fetchedAtMillis)}" +
+                        "（${relativeTimeText(snap.fetchedAtMillis)}）。",
+                ),
+            ),
         )
-        chips.chunked(3).forEachIndexed { rowIndex, group ->
-            if (rowIndex > 0) block.addView(spacer(6))
-            val rowView = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            group.forEachIndexed { index, label ->
-                if (index > 0) rowView.addView(spacerH(8))
-                rowView.addView(
-                    CfTheme.chip(
-                        activity, p, label, p.surfaceContainer,
-                        p.onSurfaceVariant,
-                    ),
-                )
-            }
-            block.addView(rowView)
-        }
         return block
     }
 
     private fun noInterfaceLines(
         p: CfTheme.Palette,
+        st: AccountState,
         usage: AccountUsage?,
     ): View {
         val block = LinearLayout(activity).apply {
@@ -1978,17 +2206,28 @@ class ResourcesPage(
         val d1Storage = usage?.let {
             usageSection(it, "d1_storage", null, "D1 存储")
         }
+        // Short labels by default; why there is no number is 详情.
         listOf(
-            "Pages Functions 请求量：无接口" +
-                "（字段形状未核实，不猜查询、不编造数字）。" +
-                (pages?.lines?.firstOrNull()?.note?.let { "" } ?: ""),
-            "D1 存储 GraphQL 聚合：无接口" +
-                "（聚合方式未核实；上方 D1 存储条为本地 file_size 聚合）。",
+            "Pages 请求量：无接口",
+            "D1 存储聚合：无接口",
         ).forEach { line ->
             block.addView(
                 CfTheme.text(activity, line, 12f, color = p.faint),
             )
         }
+        block.addView(
+            detailToggle(
+                p, st, "no-interface",
+                listOf(
+                    "Pages Functions 请求量：无接口" +
+                        "（字段形状未核实，不猜查询、不编造数字）。",
+                    "D1 存储 GraphQL 聚合：无接口" +
+                        "（聚合方式未核实；上方 D1 存储条为" +
+                        "本地 file_size 聚合）。",
+                ) + periodDetailLines(pages) +
+                    periodDetailLines(d1Storage),
+            ),
+        )
         // Keep the section references honest if slice A renames the
         // no-interface entries: their presence never changes copy.
         if (d1Storage?.error != null) {
@@ -2001,20 +2240,26 @@ class ResourcesPage(
         return block
     }
 
+    /** Error stays visible red; period/source move to 详情. */
     private fun usageErrorRow(
         p: CfTheme.Palette,
+        st: AccountState,
         section: UsageSection,
-    ): View = CfTheme.text(
-        activity,
-        "${section.label}：${section.error?.message ?: "拉取失败"}" +
-            periodSuffix(section),
-        13f, color = p.error,
-    )
-
-    private fun periodSuffix(section: UsageSection?): String {
-        if (section == null) return ""
-        return "｜${section.periodLabel}｜来源 ${section.source}" +
-            if (section.truncated) "｜行数达上限，可能少计" else ""
+    ): View = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(
+            CfTheme.text(
+                activity,
+                "${section.label}：${section.error?.message ?: "拉取失败"}",
+                13f, color = p.error,
+            ),
+        )
+        addView(
+            detailToggle(
+                p, st, "error-${section.key}",
+                periodDetailLines(section),
+            ),
+        )
     }
 
     /**
@@ -2153,10 +2398,7 @@ class ResourcesPage(
         if (snap.zones.truncated) {
             rows += infoRow(p, "域名过多，仅显示前一部分")
         }
-        return wrapWithTitle(
-            p, "域名与 DNS · ${sectionTimeText(snap)}",
-            cardWithRows(p, rows),
-        )
+        return wrapWithTitle(p, "域名与 DNS", cardWithRows(p, rows))
     }
 
     private fun dnsRow(
@@ -2251,8 +2493,7 @@ class ResourcesPage(
             chevron.rotation = if (nowCollapsed) 0f else 180f
         }
         return wrapWithTitle(
-            p, "$title · ${sectionTimeText(snap)}",
-            cardWithRows(p, listOf(header, content)),
+            p, title, cardWithRows(p, listOf(header, content)),
         )
     }
 
@@ -2316,7 +2557,7 @@ class ResourcesPage(
 
     private fun sourceFooter(p: CfTheme.Palette, st: AccountState): View {
         val usage = st.usage
-        val text = buildString {
+        val detail = buildString {
             append("来源：资源列表为只读 GET，官方用量为只读 GraphQL Analytics")
             if (usage != null) {
                 append("（拉取于 ${formatTime(usage.fetchedAtMillis)}）")
@@ -2326,13 +2567,21 @@ class ResourcesPage(
             append("周期不对齐处只作参考对照或不计算百分比。")
             append("Token 默认不保存；用量需 Account Analytics Read 权限。")
         }
-        return CfTheme.text(activity, text, 12f, color = p.faint).apply {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(
                 CfTheme.dp(activity, CfTheme.GUTTER + 4),
                 CfTheme.dp(activity, 20),
                 CfTheme.dp(activity, CfTheme.GUTTER + 4),
                 CfTheme.dp(activity, 8),
             )
+            addView(
+                CfTheme.text(
+                    activity, "来源：只读 GET + GraphQL", 12f,
+                    color = p.faint,
+                ),
+            )
+            addView(detailToggle(p, st, "source", listOf(detail)))
         }
     }
 
@@ -2340,8 +2589,27 @@ class ResourcesPage(
 
     private fun sectionTimeText(snap: ResourcesSnapshot): String {
         val stale = snap.isStale(System.currentTimeMillis())
-        return formatTime(snap.fetchedAtMillis) +
+        return relativeTimeText(snap.fetchedAtMillis) +
             if (stale) " · 已过期" else ""
+    }
+
+    /**
+     * Local relative-time text （刚刚 / x分钟前 / x小时前 / x天前）.
+     * Slice A owns a core equivalent; duplicated tiny here on
+     * purpose so this slice does not couple to core (merge later
+     * if the core helper lands with the same wording).
+     */
+    private fun relativeTimeText(
+        millis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): String {
+        val diff = nowMillis - millis
+        return when {
+            diff < 60_000L -> "刚刚"
+            diff < 60 * 60_000L -> "${diff / 60_000L}分钟前"
+            diff < 24 * 60 * 60_000L -> "${diff / (60 * 60_000L)}小时前"
+            else -> "${diff / (24 * 60 * 60_000L)}天前"
+        }
     }
 
     private fun sectionErrorRow(
@@ -2506,6 +2774,10 @@ class ResourcesPage(
         const val TAG_SCROLL = "resources-scroll"
         const val TAG_TEMPLATE_WEBVIEW = "resources-template-webview"
         private const val TEMPLATE_HEIGHT_DP = 220
+
+        /** Enter auto-refresh threshold: snapshot/usage older than
+         *  this (or missing) refreshes silently with a saved Token. */
+        private const val AUTO_REFRESH_STALE_MS: Long = 10 * 60 * 1000L
 
         /** Usage section keys rendered explicitly in the dashboard. */
         private val KNOWN_USAGE_KEYS: Set<String> = setOf(

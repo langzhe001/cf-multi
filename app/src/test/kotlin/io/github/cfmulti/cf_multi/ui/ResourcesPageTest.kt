@@ -17,6 +17,11 @@ import io.github.cfmulti.cf_multi.core.ResourcesSnapshot
 import io.github.cfmulti.cf_multi.core.ResourcesStore
 import io.github.cfmulti.cf_multi.core.StoredCredentialKind
 import io.github.cfmulti.cf_multi.importing.AccountUsage
+import io.github.cfmulti.cf_multi.importing.GraphqlHttpPost
+import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
+import io.github.cfmulti.cf_multi.importing.ResourcesApi
+import io.github.cfmulti.cf_multi.importing.ResourcesHttpGet
+import io.github.cfmulti.cf_multi.importing.ResourcesSleeper
 import io.github.cfmulti.cf_multi.importing.UsageLine
 import io.github.cfmulti.cf_multi.importing.UsageSection
 import io.github.cfmulti.cf_multi.importing.UsageWindow
@@ -29,6 +34,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.shadows.ShadowLooper
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Robolectric coverage for the v0.7.0 resources page rewrite:
@@ -65,10 +74,15 @@ class ResourcesPageTest {
             accounts.firstOrNull { it.id == id }
         },
         onSaveCfAccountId: (String, String?) -> Unit = { _, _ -> },
+        // Failing-fast fakes by default: enter auto-refresh (saved
+        // Token + stale/missing data) must never hit real network.
+        api: ResourcesApi = failingApi(),
+        usageApi: GraphqlUsageApi = failingUsageApi(),
     ): ResourcesPage {
         val page = ResourcesPage(
             activity = activity, account = acct, store = store,
             paletteProvider = { CfTheme.palette(false) },
+            api = api, usageApi = usageApi,
             accountsProvider = { accounts },
             accountProvider = provider,
             onSaveCfAccountId = onSaveCfAccountId,
@@ -77,6 +91,18 @@ class ResourcesPageTest {
         UiTestSupport.layout(page)
         return page
     }
+
+    private fun failingApi(): ResourcesApi = ResourcesApi(
+        http = ResourcesHttpGet { throw IOException("offline-test") },
+        sleeper = ResourcesSleeper { },
+        maxRetries = 0,
+    )
+
+    private fun failingUsageApi(): GraphqlUsageApi = GraphqlUsageApi(
+        http = GraphqlHttpPost { throw IOException("offline-test") },
+        sleeper = ResourcesSleeper { },
+        maxRetries = 0,
+    )
 
     /** Pump the main looper until [condition] holds (async loads). */
     private fun waitFor(what: String, condition: () -> Boolean) {
@@ -145,6 +171,13 @@ class ResourcesPageTest {
         try {
             waitFor("saved token status") {
                 joinedTexts(page).contains("已保存 ····a1b2")
+            }
+            // Enter auto-refresh (saved Token, no snapshot yet) runs
+            // against the failing fake and settles; Token stays
+            // collapsed through it.
+            waitFor("auto-refresh settled") {
+                joinedTexts(page).contains("已更新") &&
+                    !joinedTexts(page).contains("刷新中")
             }
             // Collapsed by default: content exists but is not shown,
             // and the full token is never rendered.
@@ -400,6 +433,266 @@ class ResourcesPageTest {
             assertTrue(week.contains("日均 30000"))
             assertTrue(week.contains("不计算剩余与百分比"))
             assertFalse(week.contains("Workers 今日剩余"))
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun autoRefreshOnEnterStaleKeepsOldDataAndDedupes() {
+        val activity = UiTestSupport.activity()
+        val store = ResourcesStore(InMemoryKvStore())
+        store.saveToken(
+            "a", StoredCredentialKind.API_TOKEN,
+            "scoped-read-only-token-a1b2", optIn = true,
+        )
+        store.saveSnapshot(
+            ResourcesSnapshot(
+                localAccountId = "a",
+                cloudflareAccountId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                fetchedAtMillis = System.currentTimeMillis() - 11 * 60_000L,
+                zones = ResourceSection(
+                    items = listOf(
+                        ResourceZone("z1", "example.com", "active"),
+                    ),
+                ),
+            ),
+        )
+        val calls = AtomicInteger(0)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockingApi = ResourcesApi(
+            http = ResourcesHttpGet {
+                if (calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                throw IOException("offline-test")
+            },
+            sleeper = ResourcesSleeper { },
+            maxRetries = 0,
+        )
+        val page = page(
+            activity,
+            account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            store = store, api = blockingApi,
+        )
+        try {
+            // Stale (>10min) + saved Token: auto-refresh starts on
+            // enter, old snapshot stays visible, small indicator
+            // carries the relative age. No empty flash.
+            waitFor("auto-refresh in flight") {
+                entered.count == 0L &&
+                    joinedTexts(page).contains("刷新中… · 11分钟前")
+            }
+            UiTestSupport.layout(page)
+            assertTrue(joinedTexts(page).contains("example.com"))
+            // Manual refresh during the flight dedupes: no 2nd pull.
+            val refresh = UiTestSupport.findByDescription(page, "刷新")
+            assertNotNull(refresh)
+            refresh!!.performClick()
+            ShadowLooper.idleMainLooper()
+            assertEquals(1, calls.get())
+
+            release.countDown()
+            waitFor("auto-refresh settled") {
+                !joinedTexts(page).contains("刷新中") &&
+                    joinedTexts(page).contains("已更新")
+            }
+        } finally {
+            release.countDown()
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun autoRefreshOnEnterMissingUsageEvenWhenSnapshotFresh() {
+        val activity = UiTestSupport.activity()
+        val store = ResourcesStore(InMemoryKvStore())
+        store.saveToken(
+            "a", StoredCredentialKind.API_TOKEN,
+            "scoped-read-only-token-a1b2", optIn = true,
+        )
+        store.saveSnapshot(
+            ResourcesSnapshot(
+                localAccountId = "a",
+                cloudflareAccountId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                fetchedAtMillis = System.currentTimeMillis() - 60_000L,
+                zones = ResourceSection(
+                    items = listOf(
+                        ResourceZone("z1", "example.com", "active"),
+                    ),
+                ),
+            ),
+        )
+        val calls = AtomicInteger(0)
+        val countingApi = ResourcesApi(
+            http = ResourcesHttpGet {
+                calls.incrementAndGet()
+                throw IOException("offline-test")
+            },
+            sleeper = ResourcesSleeper { },
+            maxRetries = 0,
+        )
+        val page = page(
+            activity,
+            account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            store = store, api = countingApi,
+        )
+        try {
+            // Usage is memory-only, so it is missing on enter: that
+            // alone triggers auto-refresh despite a fresh snapshot.
+            waitFor("auto-refresh ran for missing usage") {
+                calls.get() > 0 &&
+                    joinedTexts(page).contains("已更新")
+            }
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun noAutoRefreshWithoutSavedTokenShowsRelativeAge() {
+        val activity = UiTestSupport.activity()
+        val store = ResourcesStore(InMemoryKvStore())
+        store.saveSnapshot(
+            ResourcesSnapshot(
+                localAccountId = "a",
+                cloudflareAccountId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                fetchedAtMillis = System.currentTimeMillis() - 11 * 60_000L,
+                zones = ResourceSection(
+                    items = listOf(
+                        ResourceZone("z1", "example.com", "active"),
+                    ),
+                ),
+            ),
+        )
+        val calls = AtomicInteger(0)
+        val countingApi = ResourcesApi(
+            http = ResourcesHttpGet {
+                calls.incrementAndGet()
+                throw IOException("offline-test")
+            },
+            sleeper = ResourcesSleeper { },
+            maxRetries = 0,
+        )
+        val page = page(
+            activity,
+            account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            store = store, api = countingApi,
+        )
+        try {
+            waitFor("snapshot loaded") {
+                joinedTexts(page).contains("example.com")
+            }
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(150)
+            ShadowLooper.idleMainLooper()
+            // No saved Token: silent no-op, old data + relative age.
+            assertEquals(0, calls.get())
+            assertFalse(joinedTexts(page).contains("刷新中"))
+            assertTrue(joinedTexts(page).contains("11分钟前拉取"))
+        } finally {
+            page.destroy()
+        }
+    }
+
+    @Test
+    fun declutterDetailsCollapsedByDefaultAndToggleInPlace() {
+        val activity = UiTestSupport.activity()
+        val store = ResourcesStore(InMemoryKvStore())
+        store.saveSnapshot(
+            ResourcesSnapshot(
+                localAccountId = "a",
+                cloudflareAccountId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                fetchedAtMillis = System.currentTimeMillis(),
+                zones = ResourceSection(
+                    items = listOf(
+                        ResourceZone("z1", "example.com", "active"),
+                    ),
+                ),
+                workers = ResourceSection(
+                    items = listOf(ResourceWorkerScript("worker-1")),
+                ),
+            ),
+        )
+        val page = page(
+            activity,
+            account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            store = store,
+        )
+        try {
+            waitFor("snapshot loaded") {
+                joinedTexts(page).contains("本地计数")
+            }
+            page.setUsageForTest(
+                "a",
+                AccountUsage(
+                    cloudflareAccountId =
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    fetchedAtMillis = System.currentTimeMillis(),
+                    sections = listOf(
+                        workersSection(UsageWindow.TODAY, 37_214),
+                    ),
+                    hourlyWorkers = emptyList(),
+                    hourlyError = null,
+                    hourlyTruncated = false,
+                ),
+            )
+            UiTestSupport.layout(page)
+
+            // Default surface: numbers + short labels only.
+            val counts = UiTestSupport.findTextContaining(page, "本地计数")
+            assertNotNull(counts)
+            assertTrue(counts!!.isShown)
+            assertTrue(counts.text.toString().contains("Zone 1"))
+            assertTrue(counts.text.toString().contains("Workers 1"))
+            val noInterface =
+                UiTestSupport.findText(page, "Pages 请求量：无接口")
+            assertNotNull(noInterface)
+            assertTrue(noInterface!!.isShown)
+            val source =
+                UiTestSupport.findText(page, "来源：只读 GET + GraphQL")
+            assertNotNull(source)
+            assertTrue(source!!.isShown)
+
+            // Long copy exists but is collapsed (not shown).
+            val heroDetail = UiTestSupport.findTextContaining(
+                page, "近24小时滚动用量",
+            )
+            assertNotNull(heroDetail)
+            assertFalse("hero detail collapsed", heroDetail!!.isShown)
+            val pagesDetail = UiTestSupport.findTextContaining(
+                page, "字段形状未核实",
+            )
+            assertNotNull(pagesDetail)
+            assertFalse("no-interface detail collapsed", pagesDetail!!.isShown)
+            val countsDetail = UiTestSupport.findTextContaining(
+                page, "本地聚合为 GET 列表计数",
+            )
+            assertNotNull(countsDetail)
+            assertFalse("counts detail collapsed", countsDetail!!.isShown)
+
+            // Tap 详情 toggles in place, both ways.
+            val toggle = UiTestSupport.findByDescription(
+                page, "详情 no-interface",
+            )
+            assertNotNull(toggle)
+            assertTrue(toggle!!.performClick())
+            UiTestSupport.layout(page)
+            assertTrue("detail expanded", pagesDetail.isShown)
+            assertFalse("other details stay collapsed", heroDetail.isShown)
+            assertTrue(toggle.performClick())
+            UiTestSupport.layout(page)
+            assertFalse("detail re-collapsed", pagesDetail.isShown)
+
+            val heroToggle = UiTestSupport.findByDescription(
+                page, "详情 workers-hero",
+            )
+            assertNotNull(heroToggle)
+            assertTrue(heroToggle!!.performClick())
+            UiTestSupport.layout(page)
+            assertTrue("hero detail expanded", heroDetail.isShown)
         } finally {
             page.destroy()
         }

@@ -134,6 +134,9 @@ class TemplateSettingsPage(
             activity.runOnUiThread {
                 if (destroyed) return@runOnUiThread
                 busy = false
+                // Query/fragment may carry tokens: never keep them
+                // in the visible draft after a fetch attempt.
+                urlDraft = url.substringBefore('?').substringBefore('#')
                 onCandidateResult(result, "已拉取并生成预览，尚未启用")
             }
         }

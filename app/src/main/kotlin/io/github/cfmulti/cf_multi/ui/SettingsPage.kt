@@ -243,10 +243,9 @@ class SettingsPage(
         }
 
         if (onOpenTemplate != null) {
-            body.addView(CfTheme.sectionTitle(activity, p, "界面模板"))
             body.addView(group(listOf(
                 CfWidgets.row(activity, p, R.drawable.ic_bar_chart, tint = 2,
-                    title = "HTML+CSS 模板",
+                    title = "界面模板",
                     subtitle = runCatching { templateSummaryProvider() }.getOrDefault("内置模板 · 可拉取 HTML+CSS 主题")) {
                     onOpenTemplate.invoke()
                 },

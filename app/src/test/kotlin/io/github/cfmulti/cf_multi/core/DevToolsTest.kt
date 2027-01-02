@@ -169,7 +169,7 @@ class DevToolsTest {
             assertEquals(length.toDouble(), result.entropyBits, 1e-9)
             assertTrue(result.passwords.all { it.length == length })
         }
-        // Default pool 94 at 512: 512 * log2(94), prefix/suffix/separator 0 bits.
+        // Default pool 94 minus separator '-' excluded when grouping = 93 at 512.
         val full = DevTools.generatePasswords(
             DevTools.PasswordOptions(
                 length = 512, batch = 2,
@@ -177,15 +177,15 @@ class DevToolsTest {
             ),
             seeded(),
         )
-        assertEquals(94, full.poolSize)
-        assertEquals(512 * (kotlin.math.ln(94.0) / kotlin.math.ln(2.0)), full.entropyBits, 1e-9)
+        assertEquals(93, full.poolSize)
+        assertEquals(512 * (kotlin.math.ln(93.0) / kotlin.math.ln(2.0)), full.entropyBits, 1e-9)
         for (password in full.passwords) {
             // '-' is also in the symbol pool, so count total length:
             // 512 core + 63 inserted separators (64 groups of 8).
             val grouped = password.removePrefix("pre-").removeSuffix("-suf")
             assertEquals(512 + 63, grouped.length)
             val core = grouped.replace("-", "")
-            assertTrue(core.length >= 512)
+            assertEquals(512, core.length)
             assertTrue(core.any { it in 'A'..'Z' } && core.any { it in 'a'..'z' } &&
                 core.any { it in '0'..'9' } && core.any { !it.isLetterOrDigit() })
         }

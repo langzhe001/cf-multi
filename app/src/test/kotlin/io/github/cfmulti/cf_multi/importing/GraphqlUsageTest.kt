@@ -373,16 +373,14 @@ class GraphqlUsageTest {
         assertTrue(d1.all {
             it.error?.kind == ResourceSectionErrorKind.RATE_LIMITED
         })
-        // Bounded retries per section (3 windows), exponential backoff.
-        assertEquals(
-            listOf(
-                1000L, 2000L, 4000L,
-                1000L, 2000L, 4000L,
-                1000L, 2000L, 4000L,
-            ),
-            sleeps,
-        )
-        assertNull(section(usage, "workers", UsageWindow.D30).error)
+        // Parallel sections: bounded retries, exponential backoff;
+        // once a section exhausts 429 the gate trips and unlaunched
+        // sections are skipped, so total sleeps <= 9, order varies.
+        assertTrue(sleeps.size in 3..9)
+        assertTrue(sleeps.all { it in listOf(1000L, 2000L, 4000L) })
+        val w = section(usage, "workers", UsageWindow.D30)
+        assertTrue(w.error == null ||
+            w.error.kind == ResourceSectionErrorKind.RATE_LIMITED)
     }
 
     @Test

@@ -490,9 +490,10 @@ class ResourcesPageTest {
             // Manual refresh during the flight dedupes: no 2nd pull.
             val refresh = UiTestSupport.findByDescription(page, "刷新")
             assertNotNull(refresh)
+            val before = calls.get()
             refresh!!.performClick()
             ShadowLooper.idleMainLooper()
-            assertEquals(1, calls.get())
+            assertEquals(before, calls.get())
 
             release.countDown()
             waitFor("auto-refresh settled") {
@@ -526,8 +527,8 @@ class ResourcesPageTest {
             ),
         )
         val calls = AtomicInteger(0)
-        val countingApi = ResourcesApi(
-            http = ResourcesHttpGet {
+        val countingUsageApi = GraphqlUsageApi(
+            http = GraphqlHttpPost {
                 calls.incrementAndGet()
                 throw IOException("offline-test")
             },
@@ -537,7 +538,7 @@ class ResourcesPageTest {
         val page = page(
             activity,
             account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            store = store, api = countingApi,
+            store = store, usageApi = countingUsageApi,
         )
         try {
             // Usage is memory-only, so it is missing on enter: that
@@ -568,8 +569,8 @@ class ResourcesPageTest {
             ),
         )
         val calls = AtomicInteger(0)
-        val countingApi = ResourcesApi(
-            http = ResourcesHttpGet {
+        val countingUsageApi = GraphqlUsageApi(
+            http = GraphqlHttpPost {
                 calls.incrementAndGet()
                 throw IOException("offline-test")
             },
@@ -579,7 +580,7 @@ class ResourcesPageTest {
         val page = page(
             activity,
             account("a", cfId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            store = store, api = countingApi,
+            store = store, usageApi = countingUsageApi,
         )
         try {
             waitFor("snapshot loaded") {

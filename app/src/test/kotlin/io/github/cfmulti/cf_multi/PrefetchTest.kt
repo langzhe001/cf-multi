@@ -530,6 +530,170 @@ class PrefetchTest {
         assertTrue(saved.isEmpty())
     }
 
+    // ---- force refresh (group refresh, slice C) ----------------------
+
+    @Test
+    fun planForceBypassesFreshOnly() {
+        val plan = PrefetchPlanner.plan(
+            listOf(
+                // Both halves fresh (usageTracked): FRESH without force.
+                PrefetchCandidate(
+                    "fresh", "cf-fresh", true, now - minute,
+                    usageFetchedAtMillis = now - minute,
+                ),
+                candidate("fresh-notoken", token = false, fetchedAt = now),
+                candidate("fresh-nocf", cfId = null, fetchedAt = now),
+                candidate("fresh-flying", fetchedAt = now),
+                candidate("fresh-backed", fetchedAt = now),
+                candidate("fresh"), // duplicate of the forced id
+                PrefetchCandidate(
+                    "other-fresh", "cf-other-fresh", true, now - minute,
+                    usageFetchedAtMillis = now - minute,
+                ),
+            ),
+            nowMillis = now,
+            inFlight = setOf("fresh-flying"),
+            backoffUntilByAccount = mapOf("fresh-backed" to now + minute),
+            usageTracked = true,
+            forceIds = setOf(
+                "fresh", "fresh-notoken", "fresh-nocf",
+                "fresh-flying", "fresh-backed",
+            ),
+        )
+        // Only the forced fresh account is planned, marked force;
+        // every other rule still skips, and unforced fresh stays FRESH.
+        assertEquals(listOf("fresh"), plan.jobs.map { it.accountId })
+        assertTrue(plan.jobs.single().force)
+        assertEquals(
+            listOf(
+                "fresh-notoken" to PrefetchSkipReason.NO_SAVED_TOKEN,
+                "fresh-nocf" to PrefetchSkipReason.NO_CF_ACCOUNT_ID,
+                "fresh-flying" to PrefetchSkipReason.IN_FLIGHT,
+                "fresh-backed" to PrefetchSkipReason.RATE_LIMIT_BACKOFF,
+                "fresh" to PrefetchSkipReason.DUPLICATE,
+                "other-fresh" to PrefetchSkipReason.FRESH,
+            ),
+            plan.skipped.map { it.accountId to it.reason },
+        )
+        // Unforced jobs are never marked force.
+        val plain = PrefetchPlanner.plan(
+            listOf(candidate("stale", fetchedAt = now - 11 * minute)), now,
+        )
+        assertFalse(plain.jobs.single().force)
+    }
+
+    @Test
+    fun engineRefreshAccountsForcesFreshAndOnlyNamedIds() {
+        val scheduler = FakeScheduler()
+        val fetched = mutableListOf<String>()
+        var usageFetches = 0
+        val finished = mutableListOf<String>()
+        val engine = PrefetchEngine(
+            accounts = {
+                listOf(account("a"), account("b"), account("c"))
+            },
+            hasSavedToken = { true },
+            loadToken = { "tok" },
+            // All caches fresh: plain start() would plan nothing.
+            snapshotFetchedAt = { now - minute },
+            saveSnapshot = {},
+            fetchSnapshot = { _, localId, _, _ ->
+                fetched += localId
+                snapshot(localId)
+            },
+            usageFetchedAt = { now - minute },
+            prefetchUsage = { _, _, _, _ -> usageFetches++; false },
+            onJobFinished = { finished += it },
+            clock = { now },
+            schedule = scheduler.schedule,
+        )
+        engine.refreshAccounts(setOf("b", "a", "missing"))
+        scheduler.drain()
+        // Account-list order, only named ids, both halves forced.
+        assertEquals(listOf("a", "b"), fetched)
+        assertEquals(2, usageFetches)
+        assertEquals(listOf("a", "b"), finished)
+        assertTrue(engine.state.inFlightSnapshot().isEmpty())
+
+        // Empty set / after shutdown: no-op.
+        engine.refreshAccounts(emptySet())
+        assertEquals(0, scheduler.pending)
+        engine.shutdown()
+        engine.refreshAccounts(setOf("a"))
+        assertEquals(0, scheduler.pending)
+    }
+
+    @Test
+    fun engineRefreshAccountsStillSkipsBackoffInflightAndNoToken() {
+        val scheduler = FakeScheduler()
+        var fetchCount = 0
+        val engine = PrefetchEngine(
+            accounts = {
+                listOf(account("backed"), account("flying"), account("notoken"))
+            },
+            hasSavedToken = { it != "notoken" },
+            loadToken = { "tok" },
+            snapshotFetchedAt = { now - minute },
+            saveSnapshot = {},
+            fetchSnapshot = { _, localId, _, _ ->
+                fetchCount++
+                snapshot(localId)
+            },
+            clock = { now },
+            schedule = scheduler.schedule,
+        )
+        engine.state.markRateLimited("backed", now)
+        assertTrue(engine.state.tryAcquire("flying"))
+        engine.refreshAccounts(setOf("backed", "flying", "notoken"))
+        scheduler.drain()
+        assertEquals(0, fetchCount)
+        assertEquals(
+            listOf(
+                "backed" to PrefetchSkipReason.RATE_LIMIT_BACKOFF,
+                "flying" to PrefetchSkipReason.IN_FLIGHT,
+                "notoken" to PrefetchSkipReason.NO_SAVED_TOKEN,
+            ),
+            engine.lastPlan?.skipped?.map { it.accountId to it.reason },
+        )
+        engine.state.release("flying")
+    }
+
+    @Test
+    fun engineOnJobFinishedFiresOnFailureAndIsOptional() {
+        val scheduler = FakeScheduler()
+        val finished = mutableListOf<String>()
+        val engine = PrefetchEngine(
+            accounts = { listOf(account("bad")) },
+            hasSavedToken = { true },
+            loadToken = { "tok" },
+            snapshotFetchedAt = { null },
+            saveSnapshot = {},
+            fetchSnapshot = { _, _, _, _ -> throw RuntimeException("boom") },
+            onJobFinished = { finished += it },
+            clock = { now },
+            schedule = scheduler.schedule,
+        )
+        engine.start()
+        scheduler.drain()
+        assertEquals(listOf("bad"), finished)
+        // A throwing callback cannot break the engine.
+        val scheduler2 = FakeScheduler()
+        val engine2 = PrefetchEngine(
+            accounts = { listOf(account("a")) },
+            hasSavedToken = { true },
+            loadToken = { "tok" },
+            snapshotFetchedAt = { null },
+            saveSnapshot = {},
+            fetchSnapshot = { _, localId, _, _ -> snapshot(localId) },
+            onJobFinished = { throw RuntimeException("ui boom") },
+            clock = { now },
+            schedule = scheduler2.schedule,
+        )
+        engine2.start()
+        scheduler2.drain()
+        assertTrue(engine2.state.inFlightSnapshot().isEmpty())
+    }
+
     @Test
     fun engineUsageRateLimitMarksBackoff() {
         val scheduler = FakeScheduler()

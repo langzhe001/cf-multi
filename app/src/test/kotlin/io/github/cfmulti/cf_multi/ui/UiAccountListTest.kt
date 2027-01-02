@@ -69,7 +69,7 @@ class UiAccountListTest {
         assertTrue(gateway.accounts().isEmpty())
 
         val fields = dialogFields()
-        assertEquals(5, fields.size) // name/email/cfId/note/customUrl
+        assertEquals(6, fields.size) // name/email/cfId/note/group/customUrl
         fields[0].setText("主账号")
         fields[1].setText("a@example.com")
         fields[2].setText("0123456789abcdef0123456789abcdef")

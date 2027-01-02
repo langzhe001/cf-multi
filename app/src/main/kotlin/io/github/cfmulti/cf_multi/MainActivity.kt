@@ -4,6 +4,10 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,7 +21,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import io.github.cfmulti.cf_multi.core.Account
+import io.github.cfmulti.cf_multi.core.AccountStore
 import io.github.cfmulti.cf_multi.core.CfSettings
+import io.github.cfmulti.cf_multi.core.ConnectivityLogic
 import io.github.cfmulti.cf_multi.core.CredentialKind
 import io.github.cfmulti.cf_multi.core.CryptoOperationException
 import io.github.cfmulti.cf_multi.core.CryptoUnavailableException
@@ -36,7 +42,9 @@ import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.PassphraseEnvelope
 import io.github.cfmulti.cf_multi.core.PrefetchEngine
 import io.github.cfmulti.cf_multi.core.PersistentAccountStore
+import io.github.cfmulti.cf_multi.core.QuotaSummary
 import io.github.cfmulti.cf_multi.core.SettingsStore
+import io.github.cfmulti.cf_multi.core.UiStateStore
 import io.github.cfmulti.cf_multi.importing.CookieEntry
 import io.github.cfmulti.cf_multi.importing.ImportAccountRef
 import io.github.cfmulti.cf_multi.importing.ImportAccountStore
@@ -50,6 +58,7 @@ import io.github.cfmulti.cf_multi.importing.GraphqlUsageApi
 import io.github.cfmulti.cf_multi.importing.ResourcesApi
 import io.github.cfmulti.cf_multi.importing.UsageCachePolicy
 import io.github.cfmulti.cf_multi.importing.UsageStore
+import io.github.cfmulti.cf_multi.importing.buildQuotaSummary
 import io.github.cfmulti.cf_multi.importing.ResourcesHttpClient
 import io.github.cfmulti.cf_multi.ui.AccountGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
@@ -166,6 +175,18 @@ class MainActivity : Activity() {
     private var toolsPage: ToolsPage? = null
     private var overlayPage: View? = null
     private var navBarInset: Int = 0
+    private var statusInsetTop: Int = 0
+
+    // Offline banner (slice C): connectivity state survives shell /
+    // theme rebuilds (fields, not view state); the banner view is
+    // recreated per buildShell with the current palette.
+    private var online: Boolean = true
+    private var offlineDismissed: Boolean = false
+    private var offlineBanner: LinearLayout? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    /** Coalesces prefetch-completion list refreshes (UI thread). */
+    private var accountRefreshPending: Boolean = false
 
     // Vault SAF round-trip state. The export envelope is ciphertext
     // (passphrase envelope); it is held only until the picker returns
@@ -203,6 +224,9 @@ class MainActivity : Activity() {
             return
         }
         deps = built
+        // Probe + register before first shell so an offline cold
+        // start shows the banner immediately (and skips prefetch).
+        registerConnectivity()
         buildShell()
         show(Page.ACCOUNTS)
         schedulePrefetch(built)
@@ -215,9 +239,16 @@ class MainActivity : Activity() {
     private fun schedulePrefetch(built: Dependencies) {
         val factory = built.prefetchFactory ?: return
         if (prefetchEngine != null || prefetchStartRunnable != null) return
+        // Offline: do not even create the engine. The reconnect
+        // transition re-calls schedulePrefetch (see
+        // onConnectivityObserved), so nothing is lost.
+        if (!online) return
         val runnable = Runnable {
             prefetchStartRunnable = null
             if (isDestroyed || isFinishing) return@Runnable
+            // Went offline (or a group refresh created the engine)
+            // during the delay: skip; reconnect reschedules.
+            if (!online || prefetchEngine != null) return@Runnable
             prefetchEngine = try {
                 factory().also { it.start() }
             } catch (e: Exception) {
@@ -226,6 +257,268 @@ class MainActivity : Activity() {
         }
         prefetchStartRunnable = runnable
         window.decorView.postDelayed(runnable, 1_500L)
+    }
+
+    /** The prefetch engine, creating it on demand via the same
+     *  factory (group refresh before the scheduled kick-off, or
+     *  after an offline start). Cancels the pending kick-off so
+     *  it cannot create a second engine over this one. Null when
+     *  no factory is wired (tests) or creation fails. */
+    private fun ensurePrefetchEngine(): PrefetchEngine? {
+        prefetchEngine?.let { return it }
+        val factory = deps?.prefetchFactory ?: return null
+        prefetchStartRunnable?.let { window.decorView.removeCallbacks(it) }
+        prefetchStartRunnable = null
+        val engine = try {
+            factory()
+        } catch (e: Exception) {
+            return null
+        }
+        prefetchEngine = engine
+        return engine
+    }
+
+    /** AccountGateway.refreshGroup: user-intent forced refresh of
+     *  one group's accounts through the prefetch engine (token /
+     *  CF-id / in-flight / 429-backoff rules still apply inside).
+     *  Offline is a snack, not a silent no-op. */
+    private fun refreshGroupAccounts(ids: List<String>) {
+        if (ids.isEmpty()) return
+        if (!online) {
+            runOnUiThread {
+                if (!isDestroyed) {
+                    CfSnack.show(this, palette(), "已离线，未刷新")
+                }
+            }
+            return
+        }
+        ensurePrefetchEngine()?.refreshAccounts(ids.toSet())
+    }
+
+    /** Prefetch job finished (pool thread): refresh the account
+     *  list from the updated caches, coalesced so a burst of
+     *  completions rebuilds the list once. */
+    private fun onPrefetchJobFinished() {
+        window.decorView.post {
+            if (isDestroyed || accountRefreshPending) return@post
+            accountRefreshPending = true
+            window.decorView.postDelayed({
+                accountRefreshPending = false
+                if (!isDestroyed) accountPage?.refresh()
+            }, 250L)
+        }
+    }
+
+    // ---- connectivity / offline banner (slice C) --------------------
+
+    /**
+     * Initial probe + callback registration. Online = a network
+     * with NET_CAPABILITY_INTERNET; VALIDATED is not required
+     * (captive portal counts as online-ish — see
+     * core/Connectivity.kt). minSdk is 23, so
+     * registerDefaultNetworkCallback (API 24+) is guarded; API 23
+     * falls back to registerNetworkCallback for INTERNET networks
+     * (API 21+), same callback, probe-based state either way.
+     * Fail-open: any platform/shadow error leaves [online] true
+     * and no callback, i.e. pre-slice behaviour.
+     */
+    private fun registerConnectivity() {
+        if (networkCallback != null) return
+        val cm = try {
+            getSystemService(ConnectivityManager::class.java)
+        } catch (e: Exception) {
+            null
+        } ?: return
+        connectivityManager = cm
+        online = probeOnline(cm)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                onConnectivityObserved(probeOnline(cm))
+            }
+
+            override fun onLost(network: Network) {
+                // Probe, don't assume offline: a new default may
+                // already be active (wifi -> cellular handover).
+                onConnectivityObserved(probeOnline(cm))
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                capabilities: NetworkCapabilities,
+            ) {
+                // Default-network callback (API 24+): this network
+                // IS the default, its capabilities decide. The
+                // API 23 fallback watches every INTERNET network,
+                // so one network losing the capability must not
+                // read as offline while another remains: probe.
+                onConnectivityObserved(
+                    if (Build.VERSION.SDK_INT >= 24) {
+                        ConnectivityLogic.isOnline(
+                            listOf(
+                                capabilities.hasCapability(
+                                    NetworkCapabilities
+                                        .NET_CAPABILITY_INTERNET,
+                                ),
+                            ),
+                        )
+                    } else {
+                        probeOnline(cm)
+                    },
+                )
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                cm.registerNetworkCallback(
+                    NetworkRequest.Builder()
+                        .addCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                        )
+                        .build(),
+                    callback,
+                )
+            }
+            networkCallback = callback
+        } catch (e: Exception) {
+            // No live updates; initial probe state stands.
+            networkCallback = null
+        }
+    }
+
+    private fun unregisterConnectivity() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        try {
+            connectivityManager?.unregisterNetworkCallback(callback)
+        } catch (e: Exception) {
+            // Already unregistered / shadow gap: nothing to leak
+            // beyond this activity, which is being destroyed.
+        }
+        connectivityManager = null
+    }
+
+    /** Current online state from the active network. Fail-open
+     *  (true) on platform error; a genuinely absent network is
+     *  offline. */
+    private fun probeOnline(cm: ConnectivityManager): Boolean = try {
+        val network = cm.activeNetwork
+        val capabilities = network?.let { cm.getNetworkCapabilities(it) }
+        ConnectivityLogic.isOnline(
+            listOf(
+                capabilities?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                ) ?: false,
+            ),
+        )
+    } catch (e: Exception) {
+        true
+    }
+
+    /** Apply an observed state on the UI thread (callbacks arrive
+     *  on a binder thread). Reconnect auto-hides the banner,
+     *  re-arms the dismiss, and resumes prefetch. */
+    private fun onConnectivityObserved(observedOnline: Boolean) {
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            val previousOnline = online
+            offlineDismissed = ConnectivityLogic.nextDismissed(
+                previousOnline, observedOnline, offlineDismissed,
+            )
+            online = observedOnline
+            applyOfflineBanner()
+            if (observedOnline && !previousOnline) {
+                val engine = prefetchEngine
+                if (engine != null) {
+                    engine.start() // replan; in-flight deduped
+                } else {
+                    deps?.let { schedulePrefetch(it) }
+                }
+            }
+        }
+    }
+
+    /** Fixed-height top strip below the status inset, above
+     *  pageHost; pageHost top padding reserves its height while
+     *  visible (see [applyOfflineBanner]) so it never permanently
+     *  covers page content or the bottom bar. */
+    private fun buildOfflineBanner(p: CfTheme.Palette): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = TAG_OFFLINE_BANNER
+            // Opaque warning surface (alpha FF in both palettes).
+            setBackgroundColor(p.warningContainer)
+            setPadding(
+                CfTheme.dp(this@MainActivity, CfTheme.GUTTER), 0,
+                CfTheme.dp(this@MainActivity, 8), 0,
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                CfTheme.dp(this@MainActivity, OFFLINE_BANNER_HEIGHT_DP),
+                Gravity.TOP,
+            ).apply { topMargin = statusInsetTop }
+            elevation = CfTheme.dp(this@MainActivity, 4).toFloat()
+            addView(
+                CfWidgets.icon(
+                    this@MainActivity, R.drawable.ic_warning,
+                    p.onWarningContainer, 18,
+                ),
+            )
+            addView(
+                View(this@MainActivity),
+                LinearLayout.LayoutParams(
+                    CfTheme.dp(this@MainActivity, 8), 1,
+                ),
+            )
+            addView(
+                CfTheme.text(
+                    this@MainActivity, "当前离线，数据可能不是最新", 13f,
+                    semibold = true, color = p.onWarningContainer,
+                ).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ),
+            )
+            addView(
+                CfWidgets.iconButton(
+                    this@MainActivity, p, R.drawable.ic_clear,
+                    "关闭离线提示", tint = p.onWarningContainer,
+                ) {
+                    // Hides until the next offline transition.
+                    offlineDismissed = true
+                    applyOfflineBanner()
+                },
+            )
+        }
+
+    /** Sync banner visibility/position and the pageHost top
+     *  padding (status inset + banner height while visible).
+     *  Safe before the shell exists (no-op on null views). */
+    private fun applyOfflineBanner() {
+        val visible = ConnectivityLogic.bannerVisible(
+            online, offlineDismissed,
+        )
+        offlineBanner?.let { banner ->
+            banner.visibility = if (visible) View.VISIBLE else View.GONE
+            (banner.layoutParams as? FrameLayout.LayoutParams)?.let {
+                it.topMargin = statusInsetTop
+                banner.layoutParams = it
+            }
+        }
+        pageHost?.setPadding(
+            0,
+            statusInsetTop + if (visible) {
+                CfTheme.dp(this, OFFLINE_BANNER_HEIGHT_DP)
+            } else {
+                0
+            },
+            0, 0,
+        )
     }
 
     /** Sanitized fatal copy (main.dart _fatalMessage): raw exception
@@ -317,6 +610,13 @@ class MainActivity : Activity() {
         backdrop.addView(pageHost, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT))
+        // Offline banner: top overlay strip over pageHost, under
+        // the bottom bar (added later). State (online/dismissed)
+        // lives in fields, so a theme rebuild preserves it and
+        // only re-palettes the strip.
+        offlineBanner = buildOfflineBanner(p)
+        backdrop.addView(offlineBanner)
+        applyOfflineBanner()
 
         accountPage = AccountListPage(
             activity = this,
@@ -394,7 +694,10 @@ class MainActivity : Activity() {
                 @Suppress("DEPRECATION")
                 bottom = insets.systemWindowInsetBottom
             }
-            pageHost?.setPadding(0, top, 0, 0)
+            statusInsetTop = top
+            // Banner sits below the status inset; pageHost padding
+            // reserves inset + banner height while it is visible.
+            applyOfflineBanner()
             if (bottom != navBarInset) {
                 navBarInset = bottom
                 bottomBar?.let { bar ->
@@ -982,6 +1285,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        unregisterConnectivity()
         prefetchStartRunnable?.let { window.decorView.removeCallbacks(it) }
         prefetchStartRunnable = null
         prefetchEngine?.shutdown()
@@ -995,7 +1299,15 @@ class MainActivity : Activity() {
 
     private fun buildProductionDependencies(): Dependencies {
         val kv = EncryptedFileKvStore(applicationContext)
-        val accountStore = PersistentAccountStore(kv)
+        // One UiStateStore instance shared with PersistentAccountStore
+        // (its primary constructor): the gateway delegates
+        // sortByUsage/collapsedGroups to this same store, so a
+        // second instance can never clobber activeAccountId (or
+        // vice versa) by persisting a stale ui-state payload.
+        val uiStateStore = UiStateStore(kv)
+        val accountStore = PersistentAccountStore(
+            AccountStore(kv), uiStateStore,
+        )
         val settingsStore = SettingsStore(kv)
         accountStore.load()
         settingsStore.load()
@@ -1036,6 +1348,7 @@ class MainActivity : Activity() {
                     note = account.note,
                     openMode = account.openMode,
                     customOpenUrl = account.customOpenUrl,
+                    group = account.group,
                 ))
             }
             override fun delete(id: String) {
@@ -1052,6 +1365,29 @@ class MainActivity : Activity() {
             override fun setActive(id: String?) = accountStore.setActive(id)
             override fun search(query: String): List<AccountUi> =
                 accountStore.search(query).map { it.toUi() }
+
+            /** Cache-only quota summaries: persisted usage.v1 via
+             *  [UsageStore.load], ZERO network. A per-account read
+             *  failure degrades to a null entry, never the list. */
+            override fun quotaSummaries(): Map<String, QuotaSummary?> =
+                accountStore.accounts.associate { account ->
+                    account.id to try {
+                        buildQuotaSummary(usageStore.load(account.id))
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+
+            override fun sortByUsage(): Boolean = uiStateStore.sortByUsage
+            override fun setSortByUsage(v: Boolean) =
+                uiStateStore.setSortByUsage(v)
+            override fun collapsedGroups(): Set<String> =
+                uiStateStore.collapsedGroups
+            override fun setCollapsedGroups(groups: Set<String>) =
+                uiStateStore.setCollapsedGroups(groups)
+
+            override fun refreshGroup(accountIds: List<String>) =
+                refreshGroupAccounts(accountIds)
         }
 
         val settingsGateway = object : SettingsGateway {
@@ -1126,7 +1462,7 @@ class MainActivity : Activity() {
                         },
                         note = a.note ?: "", openMode = a.openMode.wireName,
                         customOpenUrl = a.customOpenUrl ?: "",
-                        lastUrl = a.lastUrl ?: "",
+                        lastUrl = a.lastUrl ?: "", group = a.group ?: "",
                     )
                 }
             override fun replaceAllFromImport(
@@ -1151,6 +1487,7 @@ class MainActivity : Activity() {
                         openMode = OpenMode.fromWireName(m.openMode),
                         customOpenUrl = m.customOpenUrl.ifBlank { null },
                         lastUrl = m.lastUrl.ifBlank { null },
+                        group = m.group.ifBlank { null },
                     )
                 })
             }
@@ -1417,6 +1754,9 @@ class MainActivity : Activity() {
                         }
                         UsageCachePolicy.isRateLimited(usage)
                     },
+                    // List reflects refreshed caches (quota
+                    // summaries / stamps) without a manual revisit.
+                    onJobFinished = { onPrefetchJobFinished() },
                 )
             },
         )
@@ -1541,6 +1881,7 @@ class MainActivity : Activity() {
         updatedAtMillis = 0L,
         note = note, openMode = openMode,
         customOpenUrl = customOpenUrl, lastUrl = lastUrl,
+        group = group,
     )
 
     private fun Account.toUi(): AccountUi = AccountUi(
@@ -1553,10 +1894,13 @@ class MainActivity : Activity() {
         cfAccountId = cloudflareAccountId,
         note = note, openMode = openMode,
         customOpenUrl = customOpenUrl, lastUrl = lastUrl,
+        group = group,
     )
 
     companion object {
         const val TAG_BOTTOM_BAR = "bottom-bar"
+        const val TAG_OFFLINE_BANNER = "offline-banner"
+        const val OFFLINE_BANNER_HEIGHT_DP = 40
 
         // Vault SAF request codes (0xCF01 is the unlock gate's).
         const val REQUEST_VAULT_EXPORT = 0xCF02

@@ -102,6 +102,11 @@ data class PrefetchJob(
     val index: Int,
     /** Delay before this job starts, spreading the burst. */
     val delayMillis: Long,
+    /** User-intent refresh (group refresh): bypasses the FRESH
+     *  staleness skip at plan time and the run-time stale re-check,
+     *  for both the snapshot and usage halves. Token / CF-id /
+     *  in-flight / 429-backoff rules still apply unchanged. */
+    val force: Boolean = false,
 )
 
 data class PrefetchSkipped(
@@ -167,6 +172,10 @@ object PrefetchPlanner {
      * backoff, snapshot stale. Input order is preserved for jobs
      * (account-list order), and each job's stagger follows its job
      * index, not its candidate index.
+     *
+     * [forceIds] (user-intent group refresh) bypasses ONLY the
+     * FRESH check: duplicate / no-token / no-CF-id / in-flight /
+     * backoff skips still win, in the same order.
      */
     fun plan(
         candidates: List<PrefetchCandidate>,
@@ -177,6 +186,7 @@ object PrefetchPlanner {
          *  eligible when EITHER cache is stale, fresh only when
          *  both are fresh. */
         usageTracked: Boolean = false,
+        forceIds: Set<String> = emptySet(),
     ): PrefetchPlan {
         val jobs = mutableListOf<PrefetchJob>()
         val skipped = mutableListOf<PrefetchSkipped>()
@@ -191,7 +201,8 @@ object PrefetchPlanner {
                 id in inFlight -> PrefetchSkipReason.IN_FLIGHT
                 isBackedOff(backoffUntilByAccount[id], nowMillis) ->
                     PrefetchSkipReason.RATE_LIMIT_BACKOFF
-                !isStale(candidate.snapshotFetchedAtMillis, nowMillis) &&
+                id !in forceIds &&
+                    !isStale(candidate.snapshotFetchedAtMillis, nowMillis) &&
                     (!usageTracked ||
                         !isStale(candidate.usageFetchedAtMillis, nowMillis)) ->
                     PrefetchSkipReason.FRESH
@@ -203,7 +214,10 @@ object PrefetchPlanner {
                 )
             } else {
                 val index = jobs.size
-                jobs += PrefetchJob(id, cfId, index, staggerDelayMillis(index))
+                jobs += PrefetchJob(
+                    id, cfId, index, staggerDelayMillis(index),
+                    force = id in forceIds,
+                )
             }
         }
         return PrefetchPlan(jobs, skipped)
@@ -351,6 +365,13 @@ class PrefetchEngine(
         token: String, localAccountId: String,
         cloudflareAccountId: String, gate: SectionGate,
     ) -> Boolean)? = null,
+    /** Invoked (on a pool thread, any outcome) after a job
+     *  finishes and its in-flight claim is released, so the host
+     *  can refresh list UI from the updated caches. Suppressed
+     *  after [shutdown]. Exceptions from the callback are
+     *  swallowed — it must never break the engine. Default null:
+     *  existing wiring/tests unchanged. */
+    private val onJobFinished: ((String) -> Unit)? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     /** Schedule [task] after [delayMillis]; returns a cancel handle.
      *  Default: the shared 2-thread scheduled pool below. */
@@ -391,6 +412,28 @@ class PrefetchEngine(
         }
     }
 
+    /**
+     * User-intent refresh of exactly [ids] (group refresh): same
+     * planning/queue/backoff/dedupe path as [start], but only
+     * those accounts are candidates and their FRESH skip is
+     * bypassed ([PrefetchJob.force]). No-token / no-CF-id /
+     * in-flight / 429-backoff accounts are still skipped by the
+     * planner. Unknown ids simply plan nothing. No-op after
+     * [shutdown] or for an empty set. Returns immediately;
+     * completion is observable via `onJobFinished`.
+     */
+    fun refreshAccounts(ids: Set<String>) {
+        if (shutDown || ids.isEmpty()) return
+        val only = ids.toSet()
+        synchronized(cancelHandles) {
+            if (shutDown) return
+            started = true
+            cancelHandles += schedule(0L) {
+                planAndQueue(onlyIds = only, forceIds = only)
+            }
+        }
+    }
+
     /** Cancel queued jobs, interrupt the pool, and suppress saves
      *  from fetches still in flight. Idempotent. */
     fun shutdown() {
@@ -405,25 +448,30 @@ class PrefetchEngine(
         runCatching { onShutdown() }
     }
 
-    private fun planAndQueue() {
+    private fun planAndQueue(
+        onlyIds: Set<String>? = null,
+        forceIds: Set<String> = emptySet(),
+    ) {
         if (shutDown) return
         val now = clock()
         val candidates = try {
-            accounts().map { account ->
-                PrefetchCandidate(
-                    accountId = account.id,
-                    cloudflareAccountId = account.cloudflareAccountId,
-                    hasSavedToken = runCatching {
-                        hasSavedToken(account.id)
-                    }.getOrDefault(false),
-                    snapshotFetchedAtMillis = runCatching {
-                        snapshotFetchedAt(account.id)
-                    }.getOrNull(),
-                    usageFetchedAtMillis = runCatching {
-                        usageFetchedAt(account.id)
-                    }.getOrNull(),
-                )
-            }
+            accounts()
+                .filter { onlyIds == null || it.id in onlyIds }
+                .map { account ->
+                    PrefetchCandidate(
+                        accountId = account.id,
+                        cloudflareAccountId = account.cloudflareAccountId,
+                        hasSavedToken = runCatching {
+                            hasSavedToken(account.id)
+                        }.getOrDefault(false),
+                        snapshotFetchedAtMillis = runCatching {
+                            snapshotFetchedAt(account.id)
+                        }.getOrNull(),
+                        usageFetchedAtMillis = runCatching {
+                            usageFetchedAt(account.id)
+                        }.getOrNull(),
+                    )
+                }
         } catch (_: Exception) {
             return // background best-effort; never surface to the UI
         }
@@ -432,6 +480,7 @@ class PrefetchEngine(
             inFlight = state.inFlightSnapshot(),
             backoffUntilByAccount = state.backoffSnapshot(),
             usageTracked = prefetchUsage != null,
+            forceIds = forceIds,
         )
         lastPlan = plan
         for (job in plan.jobs) {
@@ -469,15 +518,18 @@ class PrefetchEngine(
             val existingFetchedAt = runCatching {
                 snapshotFetchedAt(job.accountId)
             }.getOrNull()
-            val needSnapshot =
+            // Forced (user-intent) jobs fetch both halves even when
+            // fresh; the backoff re-check above and the token load
+            // below still gate them.
+            val needSnapshot = job.force ||
                 PrefetchPlanner.isStale(existingFetchedAt, clock())
             val usage = prefetchUsage
-            val needUsage = usage != null &&
+            val needUsage = usage != null && (job.force ||
                 PrefetchPlanner.isStale(
                     runCatching { usageFetchedAt(job.accountId) }
                         .getOrNull(),
                     clock(),
-                )
+                ))
             if (!needSnapshot && !needUsage) return
             // Stored-token path only (see header): same ungated
             // loadToken manual refresh uses; never the vault.
@@ -533,6 +585,9 @@ class PrefetchEngine(
             // accounts' jobs are unaffected.
         } finally {
             state.release(job.accountId)
+            if (!shutDown) {
+                runCatching { onJobFinished?.invoke(job.accountId) }
+            }
         }
     }
 
@@ -572,6 +627,7 @@ class PrefetchEngine(
                 token: String, localAccountId: String,
                 cloudflareAccountId: String, gate: SectionGate,
             ) -> Boolean)? = null,
+            onJobFinished: ((String) -> Unit)? = null,
         ): PrefetchEngine {
             val pool = newPool()
             return PrefetchEngine(
@@ -583,6 +639,7 @@ class PrefetchEngine(
                 fetchSnapshot = fetchSnapshot,
                 usageFetchedAt = usageFetchedAt,
                 prefetchUsage = prefetchUsage,
+                onJobFinished = onJobFinished,
                 schedule = defaultScheduler(pool),
                 onShutdown = { pool.shutdownNow() },
             )

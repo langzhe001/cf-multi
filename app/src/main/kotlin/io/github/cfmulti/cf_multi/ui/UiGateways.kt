@@ -2,6 +2,7 @@ package io.github.cfmulti.cf_multi.ui
 
 import io.github.cfmulti.cf_multi.core.LoginState
 import io.github.cfmulti.cf_multi.core.OpenMode
+import io.github.cfmulti.cf_multi.core.QuotaSummary
 
 /**
  * UI-side view models + gateways.
@@ -28,6 +29,9 @@ data class AccountUi(
     val openMode: OpenMode = OpenMode.HOME,
     val customOpenUrl: String? = null,
     val lastUrl: String? = null,
+    /** User group （分组） for sectioned list display; null = ungrouped.
+     *  Stored normalized (core Account.normalizeGroup, max 40 chars). */
+    val group: String? = null,
 ) {
     val displayName: String get() = note?.trim()?.ifBlank { name } ?: name
     val avatarInitial: String get() {
@@ -79,8 +83,30 @@ interface AccountGateway {
     fun reorder(orderedIds: List<String>)
     fun setActive(id: String?)
 
-    /** Name / email hint / CF account id substring match, case-insensitive. */
+    /** Name / email hint / CF account id / group substring match,
+     *  case-insensitive. */
     fun search(query: String): List<AccountUi>
+
+    // ---- Phase 1: quota summaries / usage sort / groups -------------
+    // Default implementations keep existing fakes and adapters
+    // compiling; the host overrides them with the real stores.
+
+    /** Cached quota summary per account id; missing/null = no data,
+     *  the card renders no quota area at all. */
+    fun quotaSummaries(): Map<String, QuotaSummary?> = emptyMap()
+
+    /** Persisted "sort by usage" toggle for the account list. */
+    fun sortByUsage(): Boolean = false
+    fun setSortByUsage(v: Boolean) {}
+
+    /** Persisted collapsed group names. The ungrouped section uses
+     *  AccountListPage.UNGROUPED_KEY (a private-use sentinel), since
+     *  core normalization drops blank names. */
+    fun collapsedGroups(): Set<String> = emptySet()
+    fun setCollapsedGroups(groups: Set<String>) {}
+
+    /** Refresh quota/resources data for one group's accounts. */
+    fun refreshGroup(accountIds: List<String>) {}
 }
 
 interface SettingsGateway {

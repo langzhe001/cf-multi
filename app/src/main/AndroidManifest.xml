@@ -1,5 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Normal (install-time) permission: read-only network state so
+         the shell can show the offline banner and skip background
+         prefetch / group refresh while offline. No network identity,
+         location, or traffic access is granted by this. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <application
         android:label="CF 多账号"

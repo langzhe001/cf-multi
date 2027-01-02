@@ -115,6 +115,8 @@ class MetadataAccount(
     val openMode: String = "home",
     val customOpenUrl: String = "",
     val lastUrl: String = "",
+    /** Group tag (Phase1); empty = ungrouped. */
+    val group: String = "",
 ) {
     fun toJson(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -135,6 +137,7 @@ class MetadataAccount(
         "openMode" to normalizeOpenMode(openMode),
         "customOpenUrl" to customOpenUrl.trim(),
         "lastUrl" to lastUrl.trim(),
+        "group" to io.github.cfmulti.cf_multi.core.Account.normalizeGroup(group),
     )
 
     // No account label: toString ends up in logs/error text.
@@ -217,6 +220,8 @@ class MetadataAccount(
                 openMode = normalizeOpenMode(json["openMode"] as? String),
                 customOpenUrl = (json["customOpenUrl"] as? String)?.trim() ?: "",
                 lastUrl = (json["lastUrl"] as? String)?.trim() ?: "",
+                group = io.github.cfmulti.cf_multi.core.Account.normalizeGroup(
+                    json["group"] as? String ?: ""),
             )
         }
     }

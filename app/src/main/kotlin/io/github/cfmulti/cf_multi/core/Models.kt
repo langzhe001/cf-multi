@@ -221,6 +221,11 @@ data class Account(
     val customOpenUrl: String? = null,
     /** Last visited dashboard URL; raw stored, validated at resolve time. */
     val lastUrl: String? = null,
+    /**
+     * User group name (分组) for list grouping; null = ungrouped.
+     * Stored normalized via [normalizeGroup]; blank means null.
+     */
+    val group: String? = null,
 ) {
     /** Note-first display name; every UI surface must use this, not label. */
     val displayName: String get() = note?.trim()?.ifBlank { label } ?: label
@@ -261,6 +266,8 @@ data class Account(
         openMode: OpenMode? = null,
         customOpenUrl: String? = null,
         lastUrl: String? = null,
+        group: String? = null,
+        clearGroup: Boolean = false,
     ): Account = copy(
         label = name ?: label,
         colorValue = colorValue ?: this.colorValue,
@@ -273,6 +280,13 @@ data class Account(
         openMode = openMode ?: this.openMode,
         customOpenUrl = customOpenUrl?.trim()?.ifBlank { null } ?: this.customOpenUrl,
         lastUrl = lastUrl?.trim()?.ifBlank { null } ?: this.lastUrl,
+        // Explicit when: a non-null blank group clears, it must not
+        // fall through to the stored value like the fields above.
+        group = when {
+            clearGroup -> null
+            group != null -> normalizeGroup(group).ifBlank { null }
+            else -> this.group
+        },
     )
 
     /**
@@ -297,6 +311,8 @@ data class Account(
         "openMode" to openMode.wireName,
         "customOpenUrl" to (customOpenUrl?.trim() ?: ""),
         "lastUrl" to (lastUrl?.trim() ?: ""),
+        // Appended group key; "" = ungrouped (like note above).
+        "group" to normalizeGroup(group ?: ""),
     )
 
     // No label/email: toString ends up in logs/error text.
@@ -347,6 +363,9 @@ data class Account(
                 openMode = OpenMode.fromWireName(json["openMode"] as? String),
                 customOpenUrl = (json["customOpenUrl"] as? String)?.trim()?.ifBlank { null },
                 lastUrl = (json["lastUrl"] as? String)?.trim()?.ifBlank { null },
+                // Missing/wrong-typed group (old payloads) -> ungrouped.
+                group = normalizeGroup(json["group"] as? String ?: "")
+                    .ifBlank { null },
             )
         }
 
@@ -356,6 +375,7 @@ data class Account(
         val OPEN_MODES: Set<String> =
             setOf(OPEN_MODE_HOME, OPEN_MODE_LAST, OPEN_MODE_CUSTOM)
         const val MAX_NOTE_LENGTH = 200
+        const val MAX_GROUP_LENGTH = 40
 
         /** Trim + cap at [MAX_NOTE_LENGTH] chars (never splits a surrogate pair). */
         fun normalizeNote(raw: String): String {
@@ -364,6 +384,54 @@ data class Account(
             var end = MAX_NOTE_LENGTH
             if (Character.isHighSurrogate(trimmed[end - 1])) end--
             return trimmed.substring(0, end)
+        }
+
+        /**
+         * Normalize a group name: strip ISO control chars and all
+         * Unicode format chars (category Cf — bidi controls, ZWJ/ZWNJ,
+         * ZWSP, BOM, soft hyphen; a group header must not be able to
+         * spoof another group or reorder surrounding text), collapse
+         * every whitespace run (incl. tab/newline/NBSP) to one space,
+         * trim, and cap at [MAX_GROUP_LENGTH] chars without splitting
+         * a surrogate pair. Returns "" for blank/all-stripped input;
+         * callers store that as null (ungrouped).
+         */
+        fun normalizeGroup(raw: String): String {
+            val out = StringBuilder(raw.length)
+            var pendingSpace = false
+            var i = 0
+            while (i < raw.length) {
+                val cp = Character.codePointAt(raw, i)
+                i += Character.charCount(cp)
+                when {
+                    // Real whitespace (incl. tab/newline/VT/FF/CR and
+                    // Unicode space chars) collapses to one space.
+                    // Other ISO controls Java calls whitespace
+                    // (U+001C..U+001F separators) are stripped below.
+                    cp in 0x09..0x0D ||
+                        (!Character.isISOControl(cp) &&
+                            (Character.isWhitespace(cp) ||
+                                Character.isSpaceChar(cp))) ->
+                        if (out.isNotEmpty()) pendingSpace = true
+                    Character.isISOControl(cp) ||
+                        Character.getType(cp) == Character.FORMAT.toInt() ->
+                        Unit // stripped, not even a space
+                    else -> {
+                        if (pendingSpace) {
+                            out.append(' ')
+                            pendingSpace = false
+                        }
+                        out.appendCodePoint(cp)
+                    }
+                }
+            }
+            var result = out.toString()
+            if (result.length > MAX_GROUP_LENGTH) {
+                var end = MAX_GROUP_LENGTH
+                if (Character.isHighSurrogate(result[end - 1])) end--
+                result = result.substring(0, end).trimEnd()
+            }
+            return result
         }
 
         /** Whitelist open mode; anything else (incl. null) -> home. */
@@ -454,19 +522,53 @@ typealias Settings = CfSettings
 
 /**
  * Persisted UI state (`ui-state.v1`, native_bridge.dart:256-408):
- * `{"version":1,"activeAccountId":<id|null>}`.
+ * `{"version":1,"activeAccountId":<id|null>}` plus appended keys
+ * `sortByUsage` (account list sorted by quota usage) and
+ * `collapsedGroups` (group names collapsed in the list). Old
+ * payloads without the appended keys default; old builds ignore
+ * them.
  */
 data class UiState(
     val activeAccountId: String? = null,
+    val sortByUsage: Boolean = false,
+    val collapsedGroups: Set<String> = emptySet(),
 ) {
     fun toJson(): Map<String, Any?> = linkedMapOf(
         "version" to 1L,
         "activeAccountId" to activeAccountId,
+        // Appended keys; never reorder the keys above. Collapsed
+        // groups are written normalized + sorted for a stable payload.
+        "sortByUsage" to sortByUsage,
+        "collapsedGroups" to normalizeCollapsedGroups(collapsedGroups)
+            .sorted(),
     )
 
     companion object {
-        fun fromJson(json: Map<String, Any?>): UiState =
-            UiState(activeAccountId = json["activeAccountId"] as? String)
+        /** Cap on persisted collapsed-group names. */
+        const val MAX_COLLAPSED_GROUPS = 200
+
+        /**
+         * Group names normalized like [Account.normalizeGroup],
+         * blanks dropped, duplicates removed, capped at
+         * [MAX_COLLAPSED_GROUPS] (first entries win).
+         */
+        fun normalizeCollapsedGroups(groups: Collection<String>): Set<String> =
+            groups.asSequence()
+                .map { Account.normalizeGroup(it) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(MAX_COLLAPSED_GROUPS)
+                .toSet()
+
+        /** Tolerant reader: wrong-typed fields degrade to defaults. */
+        fun fromJson(json: Map<String, Any?>): UiState = UiState(
+            activeAccountId = json["activeAccountId"] as? String,
+            sortByUsage = json["sortByUsage"] as? Boolean ?: false,
+            collapsedGroups = (json["collapsedGroups"] as? List<*>)
+                ?.filterIsInstance<String>()
+                ?.let { normalizeCollapsedGroups(it) }
+                ?: emptySet(),
+        )
     }
 }
 

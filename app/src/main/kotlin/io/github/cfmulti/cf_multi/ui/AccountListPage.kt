@@ -2,6 +2,8 @@ package io.github.cfmulti.cf_multi.ui
 
 import android.app.Activity
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -17,8 +19,18 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
+import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.OpenMode
+import io.github.cfmulti.cf_multi.core.PrefetchPlanner
+import io.github.cfmulti.cf_multi.core.QuotaHealth
+import io.github.cfmulti.cf_multi.core.QuotaLimits
+import io.github.cfmulti.cf_multi.core.QuotaMetric
+import io.github.cfmulti.cf_multi.core.QuotaSummary
+import io.github.cfmulti.cf_multi.core.QuotaSummaryLogic
 import io.github.cfmulti.cf_multi.web.WebNavPolicy
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.roundToLong
 
 /**
  * Account list (lib/pages/account_list_page.dart): search, add / rename /
@@ -26,6 +38,17 @@ import io.github.cfmulti.cf_multi.web.WebNavPolicy
  * drag handle), avatar colour, login-state chip, tap to open, fast-switch
  * button that only marks the active account. Copy is verbatim Chinese
  * from the Dart page.
+ *
+ * Phase 1 additions: per-card quota summary (health dot, Workers bar +
+ * remaining percent, metric dots; only when the gateway has a cached
+ * summary — no summary, no quota layout at all), a persisted
+ * sort-by-usage toggle (manual reorder is disabled while it is on), and
+ * group sections with persisted collapse + per-group refresh (flat list
+ * exactly as before when no account has a group). Reorder mode always
+ * shows the flat manual list, ignoring sections, and hides the quota
+ * area so dragging stays usable. Searching keeps the gateway's scored
+ * order (usage sort does not re-order search results) and forces group
+ * sections expanded.
  */
 class AccountListPage(
     private val activity: Activity,
@@ -90,7 +113,7 @@ class AccountListPage(
         // Search field with prefix icon + clear button.
         val searchWrap = FrameLayout(activity)
         searchField = CfWidgets.input(activity, p,
-            "搜索备注、账号名称、邮箱或 Account ID", initial = query,
+            "搜索备注、账号名称、邮箱、分组或 Account ID", initial = query,
             inputType = InputType.TYPE_CLASS_TEXT).apply {
             tag = TAG_SEARCH
             setPadding(CfTheme.dp(activity, 44), CfTheme.dp(activity, 14),
@@ -188,24 +211,55 @@ class AccountListPage(
         return gateway.search(q)
     }
 
+    /** Normalized group of an account; blank stored values count as
+     *  ungrouped so a stray "" never forms its own section. */
+    private fun groupOf(account: AccountUi): String? =
+        account.group?.trim()?.ifEmpty { null }
+
     private fun refreshList() {
         val p = palette
         val all = gateway.accounts()
-        val visible = visibleAccounts(all)
         val searching = query.trim().isNotEmpty()
-        // Reorder only on the full unfiltered list with >= 2 accounts;
-        // gating here also covers deletions while reorder mode is on.
-        val effectiveReorder = reorderMode && all.size > 1 && !searching
+        // Quota / prefs reads are decorative: a store hiccup degrades
+        // to no quota area / manual order, never a crashed list.
+        val summaries = runCatching { gateway.quotaSummaries() }
+            .getOrDefault(emptyMap())
+        val sortUsage = runCatching { gateway.sortByUsage() }
+            .getOrDefault(false)
+        // Reorder only on the full unfiltered manual list with >= 2
+        // accounts; gating here also covers deletions while reorder
+        // mode is on. Sort-by-usage disables manual reorder (the
+        // stored manual order is left untouched).
+        val effectiveReorder = reorderMode && all.size > 1 &&
+            !searching && !sortUsage
+        var visible = visibleAccounts(all)
+        if (sortUsage && !searching) {
+            visible = orderByUsage(visible, summaries)
+        }
 
         headerActions.removeAllViews()
         if (all.size > 1 && !searching) {
             headerActions.addView(CfWidgets.iconButton(activity, p,
-                if (effectiveReorder) R.drawable.ic_check
-                else R.drawable.ic_swap_vert,
-                if (effectiveReorder) "完成排序" else "调整顺序") {
-                reorderMode = !reorderMode
+                R.drawable.ic_bar_chart, "按用量排序",
+                tint = if (sortUsage) p.primary else null) {
+                try {
+                    gateway.setSortByUsage(!sortUsage)
+                } catch (e: Exception) {
+                    CfSnack.show(activity, palette, "保存失败：${msg(e)}")
+                    return@iconButton
+                }
+                if (!sortUsage) reorderMode = false
                 refreshList()
-            })
+            }.apply { tag = TAG_SORT_USAGE })
+            if (!sortUsage) {
+                headerActions.addView(CfWidgets.iconButton(activity, p,
+                    if (effectiveReorder) R.drawable.ic_check
+                    else R.drawable.ic_swap_vert,
+                    if (effectiveReorder) "完成排序" else "调整顺序") {
+                    reorderMode = !reorderMode
+                    refreshList()
+                })
+            }
         }
         headerActions.addView(CfWidgets.iconButton(activity, p,
             R.drawable.ic_add, "添加账号") { showEditDialog(null) })
@@ -236,17 +290,156 @@ class AccountListPage(
             listColumn.addView(emptyView(searching))
             return
         }
-        visible.forEachIndexed { index, account ->
-            if (index > 0) {
-                listColumn.addView(View(activity),
-                    LinearLayout.LayoutParams(1, CfTheme.dp(activity, 10)))
+        // Sections only when some visible account has a group.
+        // Reorder mode shows the flat manual list, ignoring sections,
+        // so drag indices always match the stored order.
+        val grouped = !effectiveReorder &&
+            visible.any { groupOf(it) != null }
+        if (!grouped) {
+            visible.forEachIndexed { index, account ->
+                if (index > 0) {
+                    listColumn.addView(View(activity),
+                        LinearLayout.LayoutParams(1,
+                            CfTheme.dp(activity, 10)))
+                }
+                listColumn.addView(accountCard(account,
+                    summary = summaries[account.id],
+                    dragIndex = if (effectiveReorder) index else null,
+                    dragCount = visible.size,
+                    onMove = { delta ->
+                        applyReorder(visible, index, index + delta)
+                    }))
             }
-            listColumn.addView(accountCard(account,
-                dragIndex = if (effectiveReorder) index else null,
-                dragCount = visible.size,
-                onMove = { delta ->
-                    applyReorder(visible, index, index + delta)
-                }))
+            return
+        }
+        val collapsed = runCatching { gateway.collapsedGroups() }
+            .getOrDefault(emptySet())
+        groupSections(visible).forEachIndexed { sectionIndex, section ->
+            val (key, accounts) = section
+            if (sectionIndex > 0) {
+                listColumn.addView(View(activity),
+                    LinearLayout.LayoutParams(1,
+                        CfTheme.dp(activity, 14)))
+            }
+            listColumn.addView(groupHeader(key, accounts.size, all,
+                searching, collapsed))
+            // Searching forces every section expanded so matches are
+            // never hidden behind a persisted collapse.
+            if (searching || key !in collapsed) {
+                accounts.forEachIndexed { index, account ->
+                    if (index > 0) {
+                        listColumn.addView(View(activity),
+                            LinearLayout.LayoutParams(1,
+                                CfTheme.dp(activity, 10)))
+                    }
+                    listColumn.addView(accountCard(account,
+                        summary = summaries[account.id],
+                        dragIndex = null,
+                        dragCount = accounts.size,
+                        onMove = {}))
+                }
+            }
+        }
+    }
+
+    /** Usage order via core logic; accounts core omits (should not
+     *  happen) keep their relative order at the end, never dropped. */
+    private fun orderByUsage(visible: List<AccountUi>,
+                             summaries: Map<String, QuotaSummary?>):
+            List<AccountUi> {
+        val byId = visible.associateBy { it.id }
+        val orderedIds = QuotaSummaryLogic.sortByUsage(
+            visible.map { it.id }, summaries)
+        val seen = orderedIds.toSet()
+        return orderedIds.mapNotNull { byId[it] } +
+            visible.filter { it.id !in seen }
+    }
+
+    /** Named groups in first-appearance order in [visible] (manual or
+     *  usage order), ungrouped ([UNGROUPED_KEY]) always last. */
+    private fun groupSections(visible: List<AccountUi>):
+            List<Pair<String, List<AccountUi>>> {
+        val named = linkedMapOf<String, MutableList<AccountUi>>()
+        val ungrouped = mutableListOf<AccountUi>()
+        visible.forEach { account ->
+            val group = groupOf(account)
+            if (group == null) ungrouped.add(account)
+            else named.getOrPut(group) { mutableListOf() }.add(account)
+        }
+        val sections = named.entries
+            .map { it.key to it.value.toList() }.toMutableList()
+        if (ungrouped.isNotEmpty()) sections.add(UNGROUPED_KEY to ungrouped.toList())
+        return sections
+    }
+
+    /**
+     * Section header: name + count + collapse chevron (persisted via
+     * the gateway) and a refresh-this-group
+     * button. Tapping the header toggles collapse, except while
+     * searching when sections are forced expanded.
+     */
+    private fun groupHeader(key: String, count: Int,
+                            all: List<AccountUi>, searching: Boolean,
+                            collapsed: Set<String>): LinearLayout {
+        val p = palette
+        val name = if (key == UNGROUPED_KEY) "未分组" else key
+        val isCollapsed = !searching && key in collapsed
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "group-header-$name"
+            contentDescription =
+                if (isCollapsed) "展开分组 $name" else "折叠分组 $name"
+            isClickable = true
+            isFocusable = true
+            foreground = CfWidgets.ripple(activity, p, CfTheme.RADIUS_SM)
+            setPadding(CfTheme.dp(activity, 4), CfTheme.dp(activity, 6),
+                0, CfTheme.dp(activity, 8))
+            addView(CfWidgets.icon(activity,
+                if (isCollapsed) R.drawable.ic_chevron_right
+                else R.drawable.ic_expand_more,
+                p.onSurfaceVariant, 18))
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, 4), 1))
+            addView(CfTheme.text(activity, name, 13f, semibold = true,
+                color = p.onSurfaceVariant).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, 6), 1))
+            addView(CfTheme.text(activity, count.toString(), 12f,
+                color = p.faint))
+            addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(CfWidgets.iconButton(activity, p,
+                R.drawable.ic_refresh, "刷新分组 $name") {
+                // Refresh the whole group, not just search-visible
+                // members.
+                val ids = all.filter { (groupOf(it) ?: UNGROUPED_KEY) == key }
+                    .map { it.id }
+                try {
+                    gateway.refreshGroup(ids)
+                    CfSnack.show(activity, palette,
+                        if (key == UNGROUPED_KEY) "正在刷新未分组账号"
+                        else "正在刷新「$name」分组")
+                } catch (e: Exception) {
+                    CfSnack.show(activity, palette,
+                        "刷新失败：${msg(e)}")
+                }
+            }.apply { tag = "group-refresh-$name" })
+            setOnClickListener {
+                if (searching) return@setOnClickListener
+                val next = collapsed.toMutableSet()
+                if (!next.remove(key)) next.add(key)
+                try {
+                    gateway.setCollapsedGroups(next)
+                } catch (e: Exception) {
+                    CfSnack.show(activity, palette,
+                        "保存失败：${msg(e)}")
+                    return@setOnClickListener
+                }
+                refreshList()
+            }
         }
     }
 
@@ -283,11 +476,16 @@ class AccountListPage(
         }
     }
 
-    private fun accountCard(account: AccountUi, dragIndex: Int?,
+    private fun accountCard(account: AccountUi,
+                            summary: QuotaSummary?,
+                            dragIndex: Int?,
                             dragCount: Int,
                             onMove: (Int) -> Unit): LinearLayout {
         val p = palette
         val isActive = gateway.activeAccountId() == account.id
+        // No cached summary = no quota layout at all. Reorder mode
+        // also hides it so the drag affordances stay uncluttered.
+        val quota = if (dragIndex == null) summary else null
         // Title is the note when one is set (displayName), so the label
         // moves into the subtitle to stay identifiable; without a note
         // the label is the title and is not repeated below.
@@ -344,6 +542,22 @@ class AccountListPage(
                                 CfTheme.dp(activity, 1))
                         })
                 }
+                // Overall health dot at the title row's end
+                // (top-right of the card's text column). Health is
+                // null only for a metric-less summary, which the
+                // builder never returns; guard anyway.
+                quota?.health?.let { health ->
+                    addView(View(activity), LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 8), 1))
+                    addView(View(activity).apply {
+                        tag = "quota-dot-${account.id}"
+                        contentDescription = healthLabel(health)
+                        background = CfTheme.oval(healthColor(p, health))
+                        layoutParams = LinearLayout.LayoutParams(
+                            CfTheme.dp(activity, 10),
+                            CfTheme.dp(activity, 10))
+                    })
+                }
             })
             if (subtitle.isNotEmpty()) {
                 addView(CfTheme.text(activity, subtitle, 13f,
@@ -359,6 +573,9 @@ class AccountListPage(
                 orientation = LinearLayout.HORIZONTAL
                 addView(CfWidgets.loginChip(activity, p, account.loginState))
             })
+            if (quota != null) {
+                addView(quotaBlock(account, quota))
+            }
         }, LinearLayout.LayoutParams(0,
             ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -390,6 +607,159 @@ class AccountListPage(
         }
         return card
     }
+
+    // ---- Phase 1: card quota area -----------------------------------
+    // Rendered only with a cached summary. The percent is the bare
+    // remaining number ("82%", no 剩余 wording); tapping the Workers
+    // row swaps it to remaining count + relative update time for ~3s.
+    // Metric dots carry no visible labels; tapping one snacks its
+    // detail. Both rows are clickable so taps never open the account.
+
+    private fun quotaBlock(account: AccountUi,
+                           summary: QuotaSummary): LinearLayout {
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, CfTheme.dp(activity, 8), 0, 0)
+            summary.workers?.let { workers ->
+                addView(workersQuotaRow(account, summary, workers))
+            }
+            val dots = summary.dots.orEmpty()
+            if (dots.isNotEmpty()) {
+                addView(quotaDotsRow(account, dots))
+            }
+        }
+    }
+
+    private fun workersQuotaRow(account: AccountUi,
+                                summary: QuotaSummary,
+                                workers: QuotaMetric): LinearLayout {
+        val p = palette
+        val percentText = percentLabel(workers.remainingPercent)
+        val percentView = CfTheme.text(activity, percentText, 12f,
+            semibold = true, color = healthColor(p, workers.health))
+            .apply {
+                tag = "quota-percent-${account.id}"
+                maxLines = 1
+            }
+        val handler = Handler(Looper.getMainLooper())
+        var revert: Runnable? = null
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "quota-area-${account.id}"
+            contentDescription = "Workers 额度"
+            isClickable = true
+            isFocusable = true
+            foreground = CfWidgets.ripple(activity, p, CfTheme.RADIUS_SM)
+            setPadding(0, CfTheme.dp(activity, 4),
+                CfTheme.dp(activity, 4), CfTheme.dp(activity, 4))
+            addView(QuotaMeterBarView(activity, usedFraction(workers),
+                healthColor(p, workers.health), p.surfaceHighest,
+                defaultHeightDp = 6).apply {
+                tag = "quota-bar-${account.id}"
+                contentDescription =
+                    "Workers 已用 ${percentLabel(workers.percent)}"
+            }, LinearLayout.LayoutParams(0, CfTheme.dp(activity, 6), 1f))
+            addView(View(activity), LinearLayout.LayoutParams(
+                CfTheme.dp(activity, 8), 1))
+            addView(percentView)
+            setOnClickListener {
+                revert?.let { handler.removeCallbacks(it) }
+                percentView.text =
+                    "${metricAmount(workers, workers.remaining)} · " +
+                        PrefetchPlanner.relativeTimeText(
+                            summary.fetchedAtMillis,
+                            System.currentTimeMillis())
+                val task = Runnable { percentView.text = percentText }
+                revert = task
+                handler.postDelayed(task, QUOTA_DETAIL_MS)
+            }
+        }
+    }
+
+    private fun quotaDotsRow(account: AccountUi,
+                             dots: List<QuotaMetric>): LinearLayout {
+        val p = palette
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "quota-dots-${account.id}"
+            // Consume taps between dots so they never open the account.
+            isClickable = true
+            setOnClickListener {}
+            dots.forEachIndexed { index, metric ->
+                addView(FrameLayout(activity).apply {
+                    tag = "quota-dotitem-${account.id}-$index"
+                    contentDescription = metric.name
+                    isClickable = true
+                    isFocusable = true
+                    foreground = CfWidgets.ripple(activity, p, 10f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        CfTheme.dp(activity, 20), CfTheme.dp(activity, 20))
+                    addView(View(activity).apply {
+                        background = CfTheme.oval(
+                            healthColor(p, metric.health))
+                        layoutParams = LayoutParams(
+                            CfTheme.dp(activity, 8),
+                            CfTheme.dp(activity, 8), Gravity.CENTER)
+                    })
+                    setOnClickListener {
+                        CfSnack.show(activity, palette,
+                            "${metric.name} 已用 " +
+                                "${metricAmount(metric, metric.used)} / " +
+                                "${metricAmount(metric, metric.limit)}" +
+                                "（${percentLabel(metric.percent)}）")
+                    }
+                })
+            }
+        }
+    }
+
+    /** Theme-appropriate health colour (same lifts the resources
+     *  page uses for its threshold colours). */
+    private fun healthColor(p: CfTheme.Palette,
+                            health: QuotaHealth): Int = when (health) {
+        QuotaHealth.GREEN ->
+            if (p.dark) CfTheme.SUCCESS_LIFT else CfTheme.SUCCESS
+        QuotaHealth.YELLOW ->
+            if (p.dark) CfTheme.WARNING_LIFT else CfTheme.WARNING
+        QuotaHealth.RED -> p.error
+    }
+
+    private fun healthLabel(health: QuotaHealth): String = when (health) {
+        QuotaHealth.GREEN -> "额度正常"
+        QuotaHealth.YELLOW -> "额度接近限额"
+        QuotaHealth.RED -> "额度已超限额"
+    }
+
+    /** Core numeric fields read through [Number] so the page does not
+     *  hard-depend on Long vs Double in the summary model. */
+    private fun quotaNumber(value: Any?): Double? =
+        (value as? Number)?.toDouble()
+
+    private fun quotaLong(value: Any?): Long =
+        (value as? Number)?.toLong() ?: 0L
+
+    private fun percentLabel(value: Any?): String =
+        quotaNumber(value)?.let { "${it.roundToLong()}%" } ?: "—"
+
+    /** Used ratio clamped 0..1 for the bar fill. */
+    private fun usedFraction(metric: QuotaMetric): Float {
+        quotaNumber(metric.percent)?.let {
+            return (it / 100.0).coerceIn(0.0, 1.0).toFloat()
+        }
+        val used = quotaNumber(metric.used) ?: return 0f
+        val limit = quotaNumber(metric.limit) ?: return 0f
+        if (limit <= 0.0) return 0f
+        return (used / limit).coerceIn(0.0, 1.0).toFloat()
+    }
+
+    /** Count with thousands separators, or a byte size for byte
+     *  metrics (core formatter: 1.5 MB / 2.5 GB). */
+    private fun metricAmount(metric: QuotaMetric, value: Any?): String =
+        if (metric.bytes) QuotaLimits.formatBytes(quotaLong(value))
+        else NumberFormat.getIntegerInstance(Locale.US)
+            .format(quotaLong(value))
 
     /**
      * Avatar disc showing [AccountUi.avatarInitial] (first character of
@@ -598,7 +968,10 @@ class AccountListPage(
             item(R.drawable.ic_dashboard, "打开页面") {
                 showOpenPageDialog(account)
             }
-            if (gateway.accounts().size > 1 && query.trim().isEmpty()) {
+            // Manual reorder is disabled while sort-by-usage is on.
+            if (gateway.accounts().size > 1 && query.trim().isEmpty() &&
+                !runCatching { gateway.sortByUsage() }
+                    .getOrDefault(false)) {
                 item(R.drawable.ic_swap_vert, "调整顺序") {
                     reorderMode = true
                     refreshList()
@@ -681,6 +1054,55 @@ class AccountListPage(
                 noteCounter.text = "${s?.length ?: 0}/$NOTE_MAX_LENGTH"
             }
         })
+        // Group （分组）: free text capped by core, with quick-pick chips
+        // for groups already in use. Empty saves as ungrouped (null).
+        val groupField = CfWidgets.input(activity, p,
+            "例如：客户 / 个人",
+            initial = existing?.group ?: "").apply {
+            tag = TAG_GROUP
+            filters = arrayOf(
+                InputFilter.LengthFilter(Account.MAX_GROUP_LENGTH))
+        }
+        val existingGroups = gateway.accounts()
+            .mapNotNull { groupOf(it) }.distinct()
+        val groupChips = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            if (existingGroups.isNotEmpty()) {
+                setPadding(0, CfTheme.dp(activity, 8), 0, 0)
+                existingGroups.chunked(4).forEach { chunk ->
+                    addView(LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        chunk.forEach { group ->
+                            addView(CfTheme.chip(activity, p, group,
+                                p.surfaceContainer, p.onSurfaceVariant)
+                                .apply {
+                                    tag = "group-chip-$group"
+                                    isClickable = true
+                                    isFocusable = true
+                                    foreground = CfWidgets.ripple(
+                                        activity, p, CfTheme.RADIUS_SM)
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(
+                                            ViewGroup.LayoutParams
+                                                .WRAP_CONTENT,
+                                            ViewGroup.LayoutParams
+                                                .WRAP_CONTENT).apply {
+                                            marginEnd =
+                                                CfTheme.dp(activity, 8)
+                                            bottomMargin =
+                                                CfTheme.dp(activity, 8)
+                                        }
+                                    setOnClickListener {
+                                        groupField.setText(group)
+                                        groupField.setSelection(
+                                            group.length)
+                                    }
+                                })
+                        }
+                    })
+                }
+            }
+        }
         val openPage = buildOpenPageSection(
             existing?.openMode ?: OpenMode.HOME,
             existing?.customOpenUrl ?: "")
@@ -751,6 +1173,11 @@ class AccountListPage(
             addView(noteCounter)
             addView(View(activity), LinearLayout.LayoutParams(
                 1, CfTheme.dp(activity, 12)))
+            addView(CfWidgets.fieldLabel(activity, p, "分组（可选）"))
+            addView(groupField)
+            addView(groupChips)
+            addView(View(activity), LinearLayout.LayoutParams(
+                1, CfTheme.dp(activity, 12)))
             addView(CfWidgets.fieldLabel(activity, p, "打开页面"))
             addView(openPage.view)
             addView(View(activity), LinearLayout.LayoutParams(
@@ -780,6 +1207,9 @@ class AccountListPage(
                         cfIdField.text.toString().trim(), colorValue,
                         note = noteField.text.toString().trim()
                             .take(NOTE_MAX_LENGTH).ifEmpty { null },
+                        group = Account.normalizeGroup(
+                            groupField.text.toString())
+                            .ifEmpty { null },
                         openMode = openPage.mode,
                         customOpenUrl = openPage.resolvedCustomUrl(
                             existing?.customOpenUrl))
@@ -790,15 +1220,18 @@ class AccountListPage(
 
     private fun saveAccount(existing: AccountUi?, name: String, email: String,
                             cfId: String, colorValue: Int, note: String?,
+                            group: String?,
                             openMode: OpenMode, customOpenUrl: String?) {
         try {
             if (existing == null) {
                 val created = gateway.add(name, colorValue,
                     email.ifEmpty { null }, cfId.ifEmpty { null })
-                // add() has no note/open-page params; persist them with
-                // an immediate update so a new account keeps them too.
+                // add() has no note/group/open-page params; persist
+                // them with an immediate update so a new account keeps
+                // them too.
                 gateway.update(created.copy(
                     note = note,
+                    group = group,
                     openMode = openMode,
                     customOpenUrl = customOpenUrl,
                 ))
@@ -815,6 +1248,7 @@ class AccountListPage(
                     emailHint = email.ifEmpty { null },
                     cfAccountId = cfId.ifEmpty { null },
                     note = note,
+                    group = group,
                     openMode = openMode,
                     customOpenUrl = customOpenUrl,
                 ))
@@ -990,6 +1424,18 @@ class AccountListPage(
         const val TAG_NOTE_COUNTER = "account-note-counter"
         const val TAG_CUSTOM_URL = "account-custom-open-url"
         const val TAG_CUSTOM_URL_ERROR = "account-custom-open-url-error"
+        const val TAG_GROUP = "account-group"
+        const val TAG_SORT_USAGE = "sort-usage-toggle"
         const val NOTE_MAX_LENGTH = 200
+        /** How long the tapped quota detail replaces the percent. */
+        const val QUOTA_DETAIL_MS = 3_000L
+        /**
+         * Collapsed-set key for the ungrouped section. Not "": core
+         * UiState.normalizeCollapsedGroups drops blanks, so an empty
+         * key could never persist. The private-use prefix survives
+         * Account.normalizeGroup and cannot be typed as a real group
+         * name from a keyboard.
+         */
+        const val UNGROUPED_KEY = "\uE000ungrouped"
     }
 }

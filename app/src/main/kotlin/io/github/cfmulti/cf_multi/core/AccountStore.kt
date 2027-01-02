@@ -58,6 +58,7 @@ class AccountStore(
         openMode: OpenMode = OpenMode.HOME,
         customOpenUrl: String = "",
         lastUrl: String = "",
+        group: String = "",
     ): Account {
         val cleanLabel = label.trim()
         require(cleanLabel.isNotEmpty()) { "label must not be empty" }
@@ -89,6 +90,7 @@ class AccountStore(
             openMode = openMode,
             customOpenUrl = customOpenUrl.trim().ifBlank { null },
             lastUrl = lastUrl.trim().ifBlank { null },
+            group = Account.normalizeGroup(group).ifBlank { null },
         )
         accountsList.add(account)
         return account
@@ -140,6 +142,9 @@ class AccountStore(
             openMode = edit.openMode,
             customOpenUrl = edit.customOpenUrl?.trim()?.ifBlank { null },
             lastUrl = edit.lastUrl?.trim()?.ifBlank { null } ?: existing.lastUrl,
+            // Group is user-editable like note: the edit wins
+            // (null/blank in the edit = ungrouped).
+            group = Account.normalizeGroup(edit.group ?: "").ifBlank { null },
         )
         return replace(edit.id) { merged }
     }
@@ -216,8 +221,9 @@ class AccountStore(
 
     /**
      * Case-insensitive substring search, scored by field priority
-     * (item 6): note > label > email > account id > tags. Lower score
-     * first; ties keep manual order. Empty query = all, manual order.
+     * (item 6): note > label > email > account id > group > tags.
+     * Lower score first; ties keep manual order. Empty query = all,
+     * manual order.
      */
     @Synchronized
     fun search(query: String): List<Account> {
@@ -229,7 +235,8 @@ class AccountStore(
             a.label.lowercase().contains(q) -> 1
             a.email?.lowercase()?.contains(q) == true -> 2
             a.cloudflareAccountId?.lowercase()?.contains(q) == true -> 3
-            a.tags.any { it.lowercase().contains(q) } -> 4
+            a.group?.lowercase()?.contains(q) == true -> 4
+            a.tags.any { it.lowercase().contains(q) } -> 5
             else -> Int.MAX_VALUE
         }
         return all
@@ -589,6 +596,7 @@ class PersistentAccountStore(
         openMode: OpenMode = OpenMode.HOME,
         customOpenUrl: String = "",
         lastUrl: String = "",
+        group: String = "",
     ): Account {
         val snapshot = core.accounts
         val created = core.add(
@@ -602,6 +610,7 @@ class PersistentAccountStore(
             openMode = openMode,
             customOpenUrl = customOpenUrl,
             lastUrl = lastUrl,
+            group = group,
         )
         commit(snapshot)
         return core.getById(created.id) ?: created

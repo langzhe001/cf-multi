@@ -201,12 +201,12 @@ class CoreJsonModelsTest {
         assertNull(store.activeAccountId)
         store.setActive("live")
         assertEquals(
-            """{"version":1,"activeAccountId":"live"}""",
+            """{"version":1,"activeAccountId":"live","sortByUsage":false,"collapsedGroups":[]}""",
             kv.read("ui-state.v1"),
         )
         store.setActive(null)
         assertEquals(
-            """{"version":1,"activeAccountId":null}""",
+            """{"version":1,"activeAccountId":null,"sortByUsage":false,"collapsedGroups":[]}""",
             kv.read("ui-state.v1"),
         )
     }
@@ -298,7 +298,7 @@ class CoreJsonModelsTest {
                 "id", "label", "email", "cloudflareAccountId", "tags",
                 "credentialKind", "colorValue", "loginState", "sortOrder",
                 "createdAt", "updatedAt", "lastVerifiedAt",
-                "note", "openMode", "customOpenUrl", "lastUrl",
+                "note", "openMode", "customOpenUrl", "lastUrl", "group",
             ),
             json.keys.toList(),
         )

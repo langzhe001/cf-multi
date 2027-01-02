@@ -21,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.cfmulti.cf_multi.ui.CfDialogs
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import java.util.concurrent.Executors
 
@@ -231,14 +232,11 @@ class ImportPage(
                     val names = accounts.map {
                         "${it.name}（${it.loginStateLabel}）"
                     }.toTypedArray()
-                    AlertDialog.Builder(activity)
-                        .setTitle("目标账号")
-                        .setItems(names) { _, which ->
-                            selectedAccountId = accounts[which].id
-                            fallbackNoticeShown = false
-                            rebuild()
-                        }
-                        .show()
+                    pickDialog("目标账号", names) { which ->
+                        selectedAccountId = accounts[which].id
+                        fallbackNoticeShown = false
+                        rebuild()
+                    }
                 }
             }
             row.addView(avatarDisc(selected.name))
@@ -679,12 +677,58 @@ class ImportPage(
             delivered = true
             onChosen(chosen)
         }
-        AlertDialog.Builder(activity)
-            .setTitle("选择 Cloudflare 账号")
-            .setItems(labels) { _, which -> deliver(accounts[which]) }
-            .setNegativeButton("取消") { _, _ -> deliver(null) }
-            .setOnCancelListener { deliver(null) }
-            .show()
+        pickDialog("选择 Cloudflare 账号", labels,
+            onCancel = { deliver(null) }) { which -> deliver(accounts[which]) }
+    }
+
+
+    /** Palette-following list picker (platform AlertDialog follows the
+     *  system theme, not the in-app palette). */
+    private fun pickDialog(title: String, items: Array<String>,
+                           onCancel: (() -> Unit)? = null,
+                           onPick: (Int) -> Unit) {
+        val list = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        var dialogRef: android.app.Dialog? = null
+        items.forEachIndexed { index, label ->
+            list.addView(TextView(activity).apply {
+                text = label
+                textSize = 15f
+                setTextColor(ink)
+                setPadding(dp(8), dp(12), dp(8), dp(12))
+                isClickable = true
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    onPick(index)
+                }
+            })
+        }
+        val actions = if (onCancel != null) listOf(
+            CfDialogs.Action("取消") { it.dismiss(); onCancel() }
+        ) else emptyList()
+        dialogRef = CfDialogs.show(activity, palette, title, list, actions)
+        if (onCancel != null) {
+            dialogRef?.setOnCancelListener { onCancel() }
+        }
+    }
+
+
+    private fun confirmDialog(title: String, message: String,
+                              positive: String, danger: Boolean = false,
+                              onCancel: (() -> Unit)? = null,
+                              onPositive: () -> Unit) {
+        val body = TextView(activity).apply {
+            text = message
+            textSize = 14f
+            setTextColor(inkMuted)
+        }
+        CfDialogs.show(activity, palette, title, body, listOf(
+            CfDialogs.Action("取消") { it.dismiss(); onCancel?.invoke() },
+            CfDialogs.Action(positive, primary = !danger, danger = danger) {
+                it.dismiss(); onPositive()
+            },
+        ))
     }
 
     private fun applyPrefillAsync(
@@ -754,22 +798,20 @@ class ImportPage(
 
     private fun confirmDeleteSavedToken(account: ImportAccountRef) {
         val store = tokenStore ?: return
-        AlertDialog.Builder(activity)
-            .setTitle("删除已保存 Token")
-            .setMessage(
-                "删除「${account.name}」已加密保存的 Token（tokens.v1）？" +
-                    "之后刷新资源需要重新输入 Token。账号与登录状态不受影响。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("删除") { _, _ ->
-                try {
-                    store.deleteToken(account.id)
-                    notice("已删除「${account.name}」保存的 Token")
-                } catch (e: Exception) {
-                    notice("删除失败，未删除已保存 Token")
-                }
-                rebuild()
+        confirmDialog(
+            "删除已保存 Token",
+            "删除「${account.name}」已加密保存的 Token（tokens.v1）？" +
+                "之后刷新资源需要重新输入 Token。账号与登录状态不受影响。",
+            "删除", danger = true,
+        ) {
+            try {
+                store.deleteToken(account.id)
+                notice("已删除「${account.name}」保存的 Token")
+            } catch (e: Exception) {
+                notice("删除失败，未删除已保存 Token")
             }
-            .show()
+            rebuild()
+        }
     }
 
     private fun pasteCookies() {
@@ -870,32 +912,30 @@ class ImportPage(
             importPassField?.setText("")
             return
         }
-        AlertDialog.Builder(activity)
-            .setTitle("导入将替换全部账号")
-            .setMessage(
-                "导入是整表替换：现有账号清单会被导入内容取代，" +
-                    "不在导入清单里的账号，其隔离浏览器空间（含 Cookie）会被删除。" +
-                    "同 ID 账号保留原有登录空间。确定继续吗？",
-            )
-            .setNegativeButton("取消") { _, _ ->
+        confirmDialog(
+            "导入将替换全部账号",
+            "导入是整表替换：现有账号清单会被导入内容取代，" +
+                "不在导入清单里的账号，其隔离浏览器空间（含 Cookie）会被删除。" +
+                "同 ID 账号保留原有登录空间。确定继续吗？",
+            "确定导入", danger = true,
+            onCancel = {
                 // Cancelled: passphrase does not linger; payload stays.
                 importPassField?.setText("")
-            }
-            .setPositiveButton("确定导入") { _, _ ->
-                runAsync(
-                    action = {
-                        h.importMetadataEncrypted(payload, passphrase)
-                        "元数据导入完成"
-                    },
-                    after = {
-                        metadataField?.setText("")
-                        importPassField?.setText("")
-                        selectedAccountId = null
-                        onDone()
-                    },
-                )
-            }
-            .show()
+            },
+        ) {
+            runAsync(
+                action = {
+                    h.importMetadataEncrypted(payload, passphrase)
+                    "元数据导入完成"
+                },
+                after = {
+                    metadataField?.setText("")
+                    importPassField?.setText("")
+                    selectedAccountId = null
+                    onDone()
+                },
+            )
+        }
     }
 
     // --- small view helpers -------------------------------------------------------

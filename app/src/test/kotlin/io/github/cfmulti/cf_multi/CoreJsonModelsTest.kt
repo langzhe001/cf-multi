@@ -201,12 +201,12 @@ class CoreJsonModelsTest {
         assertNull(store.activeAccountId)
         store.setActive("live")
         assertEquals(
-            """{"version":1,"activeAccountId":"live","sortByUsage":false,"collapsedGroups":[]}""",
+            """{"version":1,"activeAccountId":"live","sortByUsage":false,"collapsedGroups":[],"loginExpiredAccountIds":[]}""",
             kv.read("ui-state.v1"),
         )
         store.setActive(null)
         assertEquals(
-            """{"version":1,"activeAccountId":null,"sortByUsage":false,"collapsedGroups":[]}""",
+            """{"version":1,"activeAccountId":null,"sortByUsage":false,"collapsedGroups":[],"loginExpiredAccountIds":[]}""",
             kv.read("ui-state.v1"),
         )
     }

@@ -238,7 +238,7 @@ class CoreAccountStoreTest {
                 "id", "label", "email", "cloudflareAccountId", "tags",
                 "credentialKind", "colorValue", "loginState", "sortOrder",
                 "createdAt", "updatedAt", "lastVerifiedAt",
-                "note", "openMode", "customOpenUrl", "lastUrl",
+                "note", "openMode", "customOpenUrl", "lastUrl", "group",
             ),
             entry.keys.toList(),
         )

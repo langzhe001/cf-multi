@@ -181,7 +181,7 @@ class ResourcesPage(
     }
     private val body = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(0, 0, 0, CfTheme.dp(activity, 120))
+        setPadding(0, 0, 0, CfTheme.dp(activity, CfTheme.BOTTOM_BAR_CLEARANCE_DP))
     }
     private val scrollView = ScrollView(activity).apply {
         tag = TAG_SCROLL

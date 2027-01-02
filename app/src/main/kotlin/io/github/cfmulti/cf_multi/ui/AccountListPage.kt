@@ -152,7 +152,7 @@ class AccountListPage(
         listColumn = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(CfTheme.dp(activity, CfTheme.GUTTER), 0,
-                CfTheme.dp(activity, CfTheme.GUTTER), CfTheme.dp(activity, 120))
+                CfTheme.dp(activity, CfTheme.GUTTER), CfTheme.dp(activity, CfTheme.BOTTOM_BAR_CLEARANCE_DP))
         }
         scrollView = ScrollView(activity).apply {
             isFillViewport = true

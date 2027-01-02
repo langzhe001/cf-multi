@@ -1,7 +1,6 @@
 package io.github.cfmulti.cf_multi.importing
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -22,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.cfmulti.cf_multi.ui.CfTheme
 import java.util.concurrent.Executors
 
 /**
@@ -75,6 +75,9 @@ class ImportPage(
     private val passphraseCrypto: PassphraseCrypto? = null,
     private val tokenStore: ImportTokenStore? = null,
     private val httpGet: TokenHttpGet = CloudflareApiHttpClient,
+    /** App palette (in-app theme mode wins over system night);
+     *  null follows the system, for standalone/test construction. */
+    private val paletteProvider: (() -> CfTheme.Palette)? = null,
 ) : ScrollView(activity) {
 
     private val handlers: ImportHandlers? =
@@ -82,17 +85,20 @@ class ImportPage(
             ImportHandlers(accountStore, profileSink, passphraseCrypto, httpGet)
         } else null
 
-    private val dark: Boolean =
-        (activity.resources.configuration.uiMode and
-            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-
-    // Mist-blue tokens (lib/theme.dart CfTokens), self-contained so this
-    // shard does not guess shard B's helper signatures.
-    private val ink = if (dark) 0xFFE8EAF2.toInt() else 0xFF1E232E.toInt()
-    private val inkMuted = if (dark) 0xFFB9BECB.toInt() else 0xFF4F5562.toInt()
-    private val cardBg = if (dark) 0xFF1D212B.toInt() else 0xFFFBFCFF.toInt()
-    private val fieldBg = if (dark) 0xFF262B38.toInt() else 0xFFF0F4FD.toInt()
-    private val accent = 0xFF4B67B4.toInt()
+    // Palette re-read per access so a rebuilt page follows the
+    // in-app theme mode; the old system-uiMode-only read left this
+    // page light under an in-app dark theme (and vice versa).
+    private val palette: CfTheme.Palette
+        get() = paletteProvider?.invoke() ?: CfTheme.palette(
+            (activity.resources.configuration.uiMode and
+                Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES)
+    private val ink: Int get() = palette.onSurface
+    private val inkMuted: Int get() = palette.onSurfaceVariant
+    private val cardBg: Int get() = palette.surfaceLowest
+    private val fieldBg: Int get() = palette.surfaceContainer
+    private val accent: Int get() = palette.primary
+    private val onAccent: Int get() = palette.onPrimary
 
     private var selectedAccountId: String? = null
     private var fallbackNoticeShown = false
@@ -121,7 +127,7 @@ class ImportPage(
 
     init {
         isFillViewport = true
-        setBackgroundColor(if (dark) 0xFF14171F.toInt() else 0xFFF0F4FD.toInt())
+        setBackgroundColor(palette.surface)
         rebuild()
     }
 
@@ -172,7 +178,7 @@ class ImportPage(
         removeAllViews()
         root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(120))
+            setPadding(0, 0, 0, dp(CfTheme.BOTTOM_BAR_CLEARANCE_DP))
         }
         addView(root, LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1009,7 +1015,7 @@ class ImportPage(
         text = name.trim().take(1)
         textSize = 13f
         gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
+        setTextColor(onAccent)
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(accent)
@@ -1048,7 +1054,7 @@ class ImportPage(
                 gravity = Gravity.CENTER
                 maxLines = 1
                 setPadding(dp(4), dp(8), dp(4), dp(8))
-                setTextColor(if (i == selectedIndex) Color.WHITE else inkMuted)
+                setTextColor(if (i == selectedIndex) onAccent else inkMuted)
                 if (i == selectedIndex) {
                     background = GradientDrawable().apply {
                         cornerRadius = dp(9).toFloat()
@@ -1108,10 +1114,10 @@ class ImportPage(
     ): Button = Button(activity).apply {
         text = label
         isEnabled = enabled
-        setTextColor(Color.WHITE)
+        setTextColor(onAccent)
         background = GradientDrawable().apply {
             cornerRadius = dp(999).toFloat()
-            setColor(if (enabled) accent else 0xFF9AA7C4.toInt())
+            setColor(if (enabled) accent else palette.surfaceHighest)
         }
         setOnClickListener { onClick() }
     }

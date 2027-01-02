@@ -1,7 +1,6 @@
 package io.github.cfmulti.cf_multi.web
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -33,6 +32,7 @@ import io.github.cfmulti.cf_multi.core.OpenMode
 import io.github.cfmulti.cf_multi.core.VaultAutofill
 import io.github.cfmulti.cf_multi.ui.CfSheet
 import io.github.cfmulti.cf_multi.ui.CfTheme
+import io.github.cfmulti.cf_multi.ui.CfDialogs
 import io.github.cfmulti.cf_multi.ui.CfWidgets
 
 /**
@@ -1087,27 +1087,29 @@ class DashboardPage(
     }
 
     private fun editCustomOpenUrl() {
-        val field = EditText(activity).apply {
-            hint = "https://dash.cloudflare.com/"
-            setText(account.customOpenUrl ?: "")
+        // CfDialogs, not platform AlertDialog: the platform dialog
+        // follows the system theme, so in-app dark over system
+        // light showed a light dialog (same class as the bar bug).
+        val field = CfWidgets.input(activity, palette,
+            "https://dash.cloudflare.com/",
+            initial = account.customOpenUrl ?: "",
             inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true
-            setSelection(text.length)
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("自定义打开地址")
-            .setView(field)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                val url = field.text.toString().trim()
-                if (!WebNavPolicy.isAllowedDashboardUrl(url, extraAllowedHosts)) {
-                    notice("只允许 https 的 cloudflare.com 域名地址")
-                    return@setPositiveButton
-                }
-                saveOpenPage(OpenMode.CUSTOM, url)
-            }
-            .show()
+                InputType.TYPE_TEXT_VARIATION_URI)
+        field.setSelection(field.text.length)
+        CfDialogs.show(activity, palette, "自定义打开地址", field,
+            listOf(
+                CfDialogs.Action("取消") { it.dismiss() },
+                CfDialogs.Action("保存", primary = true) { dialog ->
+                    val url = field.text.toString().trim()
+                    dialog.dismiss()
+                    if (!WebNavPolicy.isAllowedDashboardUrl(
+                            url, extraAllowedHosts)) {
+                        notice("只允许 https 的 cloudflare.com 域名地址")
+                    } else {
+                        saveOpenPage(OpenMode.CUSTOM, url)
+                    }
+                },
+            ))
     }
 
     private fun switchTo(picked: Account) {
@@ -1137,30 +1139,32 @@ class DashboardPage(
     internal fun handleThirdPartyLogin(provider: String): Boolean {
         if (idpDialogShown) return false
         idpDialogShown = true
-        AlertDialog.Builder(activity)
-            .setTitle("第三方登录")
-            .setMessage(
+        CfDialogs.show(activity, palette, "第三方登录",
+            CfTheme.text(activity,
                 "检测到 $provider 登录。$provider 等第三方登录会拦截" +
                     "应用内置浏览器（disallowed_useragent），在这里" +
                     "继续大概率会被拒绝。\n\n" +
                     "建议打开系统浏览器登录 Cloudflare，完成后返回" +
                     "本应用，到「导入」页用 Cookie 导入接续当前账号。" +
                     "也可以改用邮箱密码在本页登录。",
-            )
-            .setPositiveButton("打开浏览器") { _, _ ->
-                openSystemBrowserLogin()
-            }
-            .setNeutralButton("改用邮箱密码") { _, _ ->
-                // Stay in this account's isolated WebView, back at
-                // the Cloudflare email/password login page.
-                currentUrl = LOGIN_URL
-                if (!addressField.hasFocus()) {
-                    addressField.setText(LOGIN_URL)
-                }
-                webView?.loadUrl(LOGIN_URL)
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                14f, color = palette.onSurface),
+            listOf(
+                CfDialogs.Action("取消") { it.dismiss() },
+                CfDialogs.Action("改用邮箱密码") { dialog ->
+                    dialog.dismiss()
+                    // Stay in this account's isolated WebView, back
+                    // at the Cloudflare email/password login page.
+                    currentUrl = LOGIN_URL
+                    if (!addressField.hasFocus()) {
+                        addressField.setText(LOGIN_URL)
+                    }
+                    webView?.loadUrl(LOGIN_URL)
+                },
+                CfDialogs.Action("打开浏览器", primary = true) { dialog ->
+                    dialog.dismiss()
+                    openSystemBrowserLogin()
+                },
+            ))
         return true
     }
 
@@ -1188,9 +1192,8 @@ class DashboardPage(
         ensureTotpPolling()
         if (!pendingCookieImportHint) return
         pendingCookieImportHint = false
-        AlertDialog.Builder(activity)
-            .setTitle("导入 Cookie 接续登录")
-            .setMessage(
+        CfDialogs.show(activity, palette, "导入 Cookie 接续登录",
+            CfTheme.text(activity,
                 "已在系统浏览器登录 Cloudflare？按下面步骤把登录" +
                     "状态带回当前账号：\n\n" +
                     "1. 在浏览器里复制 dash.cloudflare.com 的 Cookie；\n" +
@@ -1198,24 +1201,28 @@ class DashboardPage(
                     "用 Cookie 导入；\n" +
                     "3. 导入成功后重新打开控制台，即为登录状态。\n\n" +
                     "Cookie 等同于登录凭据，请勿分享给他人。",
-            )
-            .setPositiveButton("知道了", null)
-            .show()
+                14f, color = palette.onSurface),
+            listOf(CfDialogs.Action("知道了", primary = true) {
+                it.dismiss()
+            }))
     }
 
     private fun confirmClearData() {
         // Snapshot the target: every step acts on THIS account even if
         // the hosted account changes while clearing.
         val target = account
-        AlertDialog.Builder(activity)
-            .setTitle("清除此账号数据")
-            .setMessage(
+        CfDialogs.show(activity, palette, "清除此账号数据",
+            CfTheme.text(activity,
                 "将清除「${target.displayName}」在本机保存的 Cookie、缓存与网页存储，" +
                     "登录状态会变为未登录。账号记录本身保留。",
-            )
-            .setNegativeButton("取消", null)
-            .setPositiveButton("清除") { _, _ -> clearData(target) }
-            .show()
+                14f, color = palette.onSurface),
+            listOf(
+                CfDialogs.Action("取消") { it.dismiss() },
+                CfDialogs.Action("清除", primary = true, danger = true) {
+                    it.dismiss()
+                    clearData(target)
+                },
+            ))
     }
 
     private fun clearData(target: Account) {

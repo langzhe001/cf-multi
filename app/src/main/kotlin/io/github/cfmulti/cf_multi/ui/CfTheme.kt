@@ -101,6 +101,28 @@ object CfTheme {
         0xFFD3F1E9.toInt(), // 薄荷
         0xFFD1F0F8.toInt(), // 湖青
     )
+    /** Dark identity pairs: deep tinted container + lifted glyph, so
+     *  icon discs do not glow pastel against the night surfaces. */
+    val IDENTITY_DARK = intArrayOf(
+        0xFF27405E.toInt(), // 晴蓝
+        0xFF38335C.toInt(), // 薰衣
+        0xFF4C2C46.toInt(), // 藕荷
+        0xFF552E2E.toInt(), // 珊瑚
+        0xFF4F3A1C.toInt(), // 麦黄
+        0xFF2C4224.toInt(), // 苔绿
+        0xFF1E443C.toInt(), // 薄荷
+        0xFF1E404E.toInt(), // 湖青
+    )
+    val ON_IDENTITY_DARK = intArrayOf(
+        0xFFA9CFF5.toInt(),
+        0xFFC6BFF2.toInt(),
+        0xFFF0BFE2.toInt(),
+        0xFFF5C0BC.toInt(),
+        0xFFF2D3A0.toInt(),
+        0xFFB9DCA6.toInt(),
+        0xFF9FE3D2.toInt(),
+        0xFF9ADCF0.toInt(),
+    )
     val ON_IDENTITY = intArrayOf(
         0xFF173F65.toInt(),
         0xFF3E3463.toInt(),
@@ -136,6 +158,12 @@ object CfTheme {
     const val GROUP_GAP = 24
     const val CARD_PADDING = 16
 
+    /** Bottom-bar clearance for scroll content: bar height (~66dp:
+     *  6+6 padding, 7+7 item padding, 22 icon, 2 gap, ~17 label)
+     *  + 16dp bottom margin + breathing room. The bar is opaque, so
+     *  this only guarantees the last row can scroll fully clear. */
+    const val BOTTOM_BAR_CLEARANCE_DP = 120
+
     // Settings row geometry (dsh SettingsMetrics).
     const val ICON_DISC_DP = 32
     const val ICON_GLYPH_DP = 18
@@ -170,7 +198,10 @@ object CfTheme {
         cardFill = Color.argb(0xB3, 0xFF, 0xFF, 0xFF),
         cardBorder = withAlpha(SHADOW_INK, 0.08f),
         inputFill = Color.argb(0x9E, 0xFF, 0xFF, 0xFF), // white 62%
-        navFill = Color.argb(0xD1, 0xFF, 0xFF, 0xFF), // white 82%
+        // Opaque (alpha FF): translucent nav let scrolled body text
+        // show through and overlap the labels (device feedback).
+        navFill = MIST_LOWEST,
+        navStroke = withAlpha(OUTLINE_LIGHT, 0.45f),
         snackFill = INK, snackText = PAPER,
         dialogFill = MIST_LOW,
     )
@@ -203,10 +234,20 @@ object CfTheme {
         cardFill = Color.argb(0x0F, 0xFF, 0xFF, 0xFF),
         cardBorder = Color.argb(0x1A, 0xFF, 0xFF, 0xFF),
         inputFill = Color.argb(0x0F, 0xFF, 0xFF, 0xFF),
-        navFill = withAlpha(NIGHT_LOW, 0.92f),
+        // Opaque dark base, one step above the night surface so the
+        // capsule reads as a raised bar, never a light-grey slab.
+        navFill = NIGHT_CONTAINER,
+        navStroke = withAlpha(OUTLINE_DARK, 0.55f),
         snackFill = PAPER, snackText = INK,
         dialogFill = NIGHT_LOW,
     )
+
+    /** Identity disc pair for [tint] in the palette's theme. */
+    fun identity(palette: Palette, tint: Int): Pair<Int, Int> {
+        val i = tint.mod(IDENTITY.size)
+        return if (palette.dark) IDENTITY_DARK[i] to ON_IDENTITY_DARK[i]
+        else IDENTITY[i] to ON_IDENTITY[i]
+    }
 
     fun withAlpha(color: Int, alpha: Float): Int =
         Color.argb((alpha * 255).toInt().coerceIn(0, 255),
@@ -232,7 +273,7 @@ object CfTheme {
         val warningContainer: Int, val onWarningContainer: Int,
         val outline: Int, val hairline: Int,
         val cardFill: Int, val cardBorder: Int,
-        val inputFill: Int, val navFill: Int,
+        val inputFill: Int, val navFill: Int, val navStroke: Int,
         val snackFill: Int, val snackText: Int,
         val dialogFill: Int,
     )

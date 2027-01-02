@@ -1,5 +1,8 @@
 package io.github.cfmulti.cf_multi.ui
 
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.graphics.Insets
 import android.view.ViewGroup
@@ -257,6 +260,56 @@ class UiMainActivityTest {
         UiTestSupport.findByTag(decor(activity), "nav-accounts")
             ?.performClick()
         UiTestSupport.layout(decor(activity))
+        assertNotNull(UiTestSupport.findText(decor(activity), "主账号"))
+    }
+
+    private fun barFill(activity: MainActivity): Int {
+        val bar = UiTestSupport.findByTag(decor(activity),
+            MainActivity.TAG_BOTTOM_BAR)!!
+        val bg = bar.background as GradientDrawable
+        return bg.color!!.defaultColor
+    }
+
+    @Test
+    fun bottomBarOpaqueAndFollowsInAppTheme() {
+        accounts.seed("主账号")
+        val activity = launch()
+        // Light default: opaque light base.
+        assertEquals(CfTheme.palette(false).navFill, barFill(activity))
+        assertEquals(0xFF, Color.alpha(barFill(activity)))
+        UiTestSupport.findByTag(decor(activity), "nav-settings")
+            ?.performClick()
+        UiTestSupport.layout(decor(activity))
+        UiTestSupport.findByTag(decor(activity), "segment-2")
+            ?.performClick()
+        UiTestSupport.layout(decor(activity))
+        // Dark: opaque dark base, not the light-grey capsule.
+        assertEquals(CfTheme.palette(true).navFill, barFill(activity))
+        assertEquals(0xFF, Color.alpha(barFill(activity)))
+        assertTrue(Color.red(barFill(activity)) < 0x60)
+        UiTestSupport.findByTag(decor(activity), "segment-1")
+            ?.performClick()
+        UiTestSupport.layout(decor(activity))
+        assertEquals(CfTheme.palette(false).navFill, barFill(activity))
+    }
+
+    @Test
+    fun systemNightToggleRebuildsShellInstantly() {
+        accounts.seed("主账号")
+        val activity = launch()
+        assertEquals(CfTheme.palette(false).navFill, barFill(activity))
+        // uiMode is in configChanges: the toggle arrives as
+        // onConfigurationChanged, not a recreate. Follow-system
+        // mode must re-palette the whole shell incl. the bar.
+        val night = Configuration(activity.resources.configuration)
+        night.uiMode = (night.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK.inv()) or
+            Configuration.UI_MODE_NIGHT_YES
+        activity.resources.updateConfiguration(night,
+            activity.resources.displayMetrics)
+        activity.onConfigurationChanged(night)
+        UiTestSupport.layout(decor(activity))
+        assertEquals(CfTheme.palette(true).navFill, barFill(activity))
         assertNotNull(UiTestSupport.findText(decor(activity), "主账号"))
     }
 

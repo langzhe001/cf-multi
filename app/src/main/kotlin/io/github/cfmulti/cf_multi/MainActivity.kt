@@ -54,6 +54,7 @@ import io.github.cfmulti.cf_multi.ui.AccountGateway
 import io.github.cfmulti.cf_multi.ui.AccountListPage
 import io.github.cfmulti.cf_multi.ui.AccountUi
 import io.github.cfmulti.cf_multi.ui.CfDialogs
+import io.github.cfmulti.cf_multi.ui.CfSnack
 import io.github.cfmulti.cf_multi.ui.CfTheme
 import io.github.cfmulti.cf_multi.ui.CfWidgets
 import io.github.cfmulti.cf_multi.ui.SettingsGateway
@@ -287,9 +288,28 @@ class MainActivity : Activity() {
 
     private fun palette(): CfTheme.Palette = CfTheme.palette(isDark())
 
+    /** Dark state the current shell was built with. */
+    private var appliedDark: Boolean? = null
+
+    /**
+     * Manifest keeps uiMode in configChanges (resident WebViews must
+     * not reload), so a system dark/light toggle arrives here
+     * instead of recreating the activity. Without this the shell —
+     * bottom bar included — kept the old palette while pages that
+     * refresh on tab switch re-paletted, leaving a light capsule
+     * over a dark UI (device screenshot). Rebuild instantly when
+     * the effective theme actually flips.
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (deps == null) return
+        if (appliedDark != null && appliedDark != isDark()) applyTheme()
+    }
+
     private fun buildShell() {
         val d = deps ?: return
         val p = palette()
+        appliedDark = p.dark
         val backdrop = CfWidgets.backdrop(this, p)
         root = backdrop
         pageHost = FrameLayout(this)
@@ -389,8 +409,10 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             tag = TAG_BOTTOM_BAR
+            // Opaque tokenized base (alpha FF both themes) + stroke;
+            // elevation supplies the shadow over scrolled content.
             background = CfTheme.rounded(p.navFill, 28f, this@MainActivity,
-                p.hairline)
+                p.navStroke)
             setPadding(CfTheme.dp(this@MainActivity, 6),
                 CfTheme.dp(this@MainActivity, 6),
                 CfTheme.dp(this@MainActivity, 6),
@@ -488,6 +510,14 @@ class MainActivity : Activity() {
      *  are dropped and rebuilt on next show (dashboard is never visible
      *  while settings is). */
     private fun applyTheme() {
+        // Dialogs/snack captured the old palette in separate
+        // windows; sheets are in-tree and die with the old shell.
+        CfDialogs.dismissAll()
+        CfSnack.clear(this)
+        // Overlay pages capture their palette at construction and
+        // would be re-added as-is by buildShell; close instead so
+        // nothing survives in the old theme.
+        closeOverlay()
         (importPage as? ImportPage)?.clearSecrets()
         importPage?.let { pageHost?.removeView(it) }
         importPage = null
@@ -1144,6 +1174,7 @@ class MainActivity : Activity() {
                     onOpenLogin = { accountId -> openDashboard(accountId) },
                     profileSink = profileSink,
                     passphraseCrypto = passphraseCrypto,
+                    paletteProvider = { palette() },
                     tokenStore = object : ImportTokenStore {
                         override fun hasSavedToken(accountId: String): Boolean =
                             try {

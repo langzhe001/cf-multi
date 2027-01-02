@@ -51,6 +51,43 @@ class UiThemeTest {
     }
 
     @Test
+    fun navFillOpaqueAndFollowsTheme() {
+        val light = CfTheme.palette(dark = false)
+        val dark = CfTheme.palette(dark = true)
+        // Alpha FF both themes: scrolled text must not show through.
+        assertEquals(0xFF, Color.alpha(light.navFill))
+        assertEquals(0xFF, Color.alpha(dark.navFill))
+        assertEquals(CfTheme.MIST_LOWEST, light.navFill)
+        assertEquals(CfTheme.NIGHT_CONTAINER, dark.navFill)
+        // Dark capsule is a dark base, selected pill stays readable.
+        assertTrue(Color.red(dark.navFill) < 0x60)
+        assertTrue(Color.red(dark.primaryContainer) < 0x60)
+        assertTrue(Color.red(dark.onPrimaryContainer) > 0xC0)
+        assertTrue(Color.red(light.navFill) > 0xE0)
+        assertEquals(120, CfTheme.BOTTOM_BAR_CLEARANCE_DP)
+    }
+
+    @Test
+    fun identityDiscsResolvePerTheme() {
+        val light = CfTheme.palette(dark = false)
+        val dark = CfTheme.palette(dark = true)
+        for (tint in 0 until 8) {
+            val (lBg, lFg) = CfTheme.identity(light, tint)
+            val (dBg, dFg) = CfTheme.identity(dark, tint)
+            assertEquals(CfTheme.IDENTITY[tint], lBg)
+            assertEquals(CfTheme.ON_IDENTITY[tint], lFg)
+            assertEquals(CfTheme.IDENTITY_DARK[tint], dBg)
+            assertEquals(CfTheme.ON_IDENTITY_DARK[tint], dFg)
+            // Dark container is deep, glyph is lifted.
+            assertTrue(Color.red(dBg) < 0x70)
+            assertTrue(Color.red(dFg) > 0x90)
+        }
+        // Tint wraps like the old mod indexing.
+        assertEquals(CfTheme.identity(light, 0),
+            CfTheme.identity(light, 8))
+    }
+
+    @Test
     fun loginChipsCarryExactLabels() {
         val activity = UiTestSupport.activity()
         val p = CfTheme.palette(false)

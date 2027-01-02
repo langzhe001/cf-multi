@@ -95,10 +95,9 @@ object CfWidgets {
     /** Round tinted icon disc, 32dp / 18dp glyph (CfIconDisc). */
     fun iconDisc(context: Context, palette: CfTheme.Palette, res: Int,
                  tint: Int = 0, danger: Boolean = false): FrameLayout {
-        val bg = if (danger) palette.errorContainer
-            else CfTheme.IDENTITY[tint.mod(CfTheme.IDENTITY.size)]
-        val fg = if (danger) palette.onErrorContainer
-            else CfTheme.ON_IDENTITY[tint.mod(CfTheme.ON_IDENTITY.size)]
+        val (identityBg, identityFg) = CfTheme.identity(palette, tint)
+        val bg = if (danger) palette.errorContainer else identityBg
+        val fg = if (danger) palette.onErrorContainer else identityFg
         return FrameLayout(context).apply {
             background = CfTheme.oval(bg)
             layoutParams = LinearLayout.LayoutParams(
@@ -381,9 +380,7 @@ class CfSwitch(context: Context, private val palette: CfTheme.Palette,
         private set
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-    }
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     init {
         isClickable = true
@@ -405,8 +402,13 @@ class CfSwitch(context: Context, private val palette: CfTheme.Palette,
     override fun onDraw(canvas: Canvas) {
         val h = height.toFloat()
         val r = h / 2f
-        trackPaint.color = if (isChecked) CfTheme.ACCENT
+        // Checked track/thumb follow the palette: light accent+white,
+        // dark lifted accent + deep-ink thumb (white on the lifted
+        // accent would wash out).
+        trackPaint.color = if (isChecked) palette.primary
             else palette.surfaceHighest
+        thumbPaint.color = if (isChecked) palette.onPrimary
+            else Color.WHITE
         canvas.drawRoundRect(0f, 0f, width.toFloat(), h, r, r, trackPaint)
         if (!isChecked) {
             trackPaint.style = Paint.Style.STROKE
@@ -430,6 +432,15 @@ object CfSnack {
     private const val TAG = "cf-snack"
     private val handler = Handler(Looper.getMainLooper())
     private var pending: Runnable? = null
+
+    /** Drop any visible snack (theme rebuild: it captured the old
+     *  palette and would float over the re-paletted shell). */
+    fun clear(activity: Activity) {
+        pending?.let { handler.removeCallbacks(it) }
+        pending = null
+        val decor = activity.window.decorView as ViewGroup
+        decor.findViewWithTag<View>(TAG)?.let { decor.removeView(it) }
+    }
 
     fun show(activity: Activity, palette: CfTheme.Palette, message: String) {
         val text = if (message.length > 140) {
@@ -490,6 +501,23 @@ object CfDialogs {
     data class Action(val label: String, val primary: Boolean = false,
                       val danger: Boolean = false,
                       val onClick: (Dialog) -> Unit)
+
+    // Open dialogs capture their palette at construction; a theme
+    // switch dismisses them rather than leaving a light dialog over
+    // a dark shell (or vice versa). Sheets are in-tree overlays and
+    // die with the old shell on rebuild.
+    private val openDialogs = mutableSetOf<Dialog>()
+
+    fun dismissAll() {
+        openDialogs.toList().forEach { runCatching { it.dismiss() } }
+        openDialogs.clear()
+    }
+
+    private fun track(dialog: Dialog): Dialog {
+        openDialogs.add(dialog)
+        dialog.setOnDismissListener { openDialogs.remove(dialog) }
+        return dialog
+    }
 
     const val TAG_DIALOG_SCROLL = "cf-dialog-scroll"
     const val TAG_DIALOG_TITLE = "cf-dialog-title"
@@ -579,7 +607,7 @@ object CfDialogs {
                 .toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
         }
         dialog.show()
-        return dialog
+        return track(dialog)
     }
 
     /** Bottom sheet: radius-xl top corners, drag handle, full width. */
@@ -638,6 +666,6 @@ object CfDialogs {
                 WindowManager.LayoutParams.WRAP_CONTENT)
         }
         dialog.show()
-        return dialog
+        return track(dialog)
     }
 }

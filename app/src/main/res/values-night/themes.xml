@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Night mirror of CfTheme night tokens (values/colors.xml), so the
+     pre-first-frame window matches the programmatic palette. The
+     in-app theme mode is applied at runtime by MainActivity. -->
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#161A22</item>
-        <item name="android:statusBarColor">#242C3B</item>
-        <item name="android:navigationBarColor">#161A22</item>
+        <item name="android:windowBackground">@color/night</item>
+        <item name="android:statusBarColor">@color/night_top</item>
+        <item name="android:navigationBarColor">@color/night_bottom</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:colorAccent">#7AA2F7</item>
+        <item name="android:colorAccent">@color/accent_dark</item>
         <item name="android:fontFamily">sans</item>
-        <item name="android:textColorPrimary">#E8EDF7</item>
-        <item name="android:textColorSecondary">#9AA7BD</item>
+        <item name="android:textColorPrimary">@color/paper</item>
+        <item name="android:textColorSecondary">@color/paper_muted</item>
     </style>
 </resources>

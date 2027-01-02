@@ -233,6 +233,7 @@ class TemplateHostTest {
             )
         } finally {
             page.destroy()
+        }
     }
 
     @Test

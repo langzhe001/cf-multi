@@ -292,6 +292,12 @@ class MainActivity : Activity() {
                 pageHost?.addView(v, matchParent())
                 v.visibility = View.VISIBLE; refreshBottomBar() } },
             onOpenTemplate = { showTemplateSettings() },
+            templateSummaryProvider = {
+                val st = deps?.templateManager?.state()
+                if (st == null || st.enabledId == "builtin")
+                    "内置模板 · 可拉取 HTML+CSS 主题"
+                else "自定义模板已启用 · ${st.enabledId}"
+            },
             onPoolCapChanged = { cap ->
                 val s = d.settingsGateway.settings()
                 d.settingsGateway.update(s.copy(webViewPoolCap = cap))

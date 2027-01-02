@@ -40,6 +40,8 @@ class SettingsPage(
     private val onPoolCapChanged: ((Int) -> Unit)? = null,
     private val onOpenMcp: (() -> Unit)? = null,
     private val onOpenTemplate: (() -> Unit)? = null,
+    private val templateSummaryProvider: () -> String =
+        { "内置模板 · 可拉取 HTML+CSS 主题" },
 ) : FrameLayout(activity) {
 
     private var clearing: Boolean = false
@@ -245,7 +247,7 @@ class SettingsPage(
             body.addView(group(listOf(
                 CfWidgets.row(activity, p, R.drawable.ic_bar_chart, tint = 2,
                     title = "HTML+CSS 模板",
-                    subtitle = "网络获取 · 零 JS 净化 · 预览后启用 · 可回滚内置") {
+                    subtitle = runCatching { templateSummaryProvider() }.getOrDefault("内置模板 · 可拉取 HTML+CSS 主题")) {
                     onOpenTemplate.invoke()
                 },
             )))

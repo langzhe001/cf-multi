@@ -1299,8 +1299,10 @@ class DashboardPage(
             val clipboard = activity.getSystemService(
                 Context.CLIPBOARD_SERVICE,
             ) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("url", currentUrl))
-            notice("已复制当前地址")
+            // Strip query/fragment: URLs can carry token parameters.
+            val safeUrl = currentUrl.substringBefore('?').substringBefore('#')
+            clipboard.setPrimaryClip(ClipData.newPlainText("url", safeUrl))
+            notice("已复制当前地址（不含参数）")
         } catch (e: Exception) {
             notice("复制失败：$e")
         }

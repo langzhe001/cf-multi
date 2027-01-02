@@ -959,9 +959,9 @@ class ImportPage(
                         val clipboard = activity.getSystemService(
                             Context.CLIPBOARD_SERVICE,
                         ) as ClipboardManager
-                        clipboard.setPrimaryClip(
-                            ClipData.newPlainText("cf-multi metadata", payload),
-                        )
+                        // Sensitive + 15s auto-clear (encrypted payload).
+                        io.github.cfmulti.cf_multi.ui.VaultClipboard
+                            .copySensitive(activity, "cf-multi metadata", payload)
                     }
                     "加密元数据已复制到剪贴板"
                 }

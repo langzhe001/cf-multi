@@ -86,7 +86,7 @@ data class VaultSettings(
     val autoLockMinutes: Int = DEFAULT_AUTO_LOCK_MINUTES,
     /** FLAG_SECURE on vault surfaces (anti screenshot / recents preview). */
     val flagSecure: Boolean = true,
-    /** Clear copied secrets from the clipboard after 30 seconds. */
+    /** Clear copied secrets from the clipboard after 15 seconds. */
     val clipboardAutoClear: Boolean = true,
     /** Submit the login form right after filling. Default off. */
     val autoSubmitAfterFill: Boolean = false,
@@ -136,6 +136,12 @@ class VaultImportPreview internal constructor(
 class VaultStore(
     private val kv: KvStore,
     private val clock: () -> Long = System::currentTimeMillis,
+    /** Non-secret hint/guard store (legacy master envelope). */
+    private val hintKv: KvStore? = null,
+    /** Bound-key migration seam; null in host tests / legacy wiring. */
+    private val keyMigration: VaultKeyMigration? = null,
+    /** Signature self-check; throws VaultIntegrityException to refuse. */
+    private val integrityCheck: (() -> Unit)? = null,
 ) {
     constructor(context: Context) : this(EncryptedFileKvStore(context))
 
@@ -158,17 +164,89 @@ class VaultStore(
                 // Unreadable vault: fail closed.
                 return false
             }
-            if (timeout == -1 || timeout == 0) return true
+            // -1 = never (still capped by the bound-key auth window
+            // once migrated). 0 = "lock on leave": a 60s hard window
+            // so paths without a page detach (Dashboard fill) cannot
+            // stay unlocked forever.
+            if (timeout == -1) return true
             val idleMillis = clock() - maxOf(unlockedAt, lastActivityMillis)
-            return idleMillis < timeout * 60_000L
+            val windowMillis = if (timeout == 0) 60_000L else timeout * 60_000L
+            return idleMillis < windowMillis
         }
 
-    /** Record a successful gate/passphrase unlock. */
+    /**
+     * Record a successful gate/passphrase unlock. Refuses (throws
+     * [VaultIntegrityException]) when the signing-certificate
+     * self-check fails; resets the failure throttle; then, on first
+     * unlock after upgrade, migrates the document to the auth-bound
+     * key (best-effort: failure leaves legacy ciphertext readable and
+     * retries next unlock, never loses data).
+     */
     @Synchronized
     fun markUnlocked() {
+        integrityCheck?.invoke()
         val now = clock()
         unlockedAtMillis = now
         lastActivityMillis = now
+        resetThrottle()
+        migrateToBoundKeyIfNeeded()
+    }
+
+    private fun migrateToBoundKeyIfNeeded() {
+        val migration = keyMigration ?: return
+        if (migration.isMigrated || !migration.canBind) return
+        try {
+            val doc = loadDocument()
+            migration.migrate(
+                reencrypt = { saveDocument(doc) },
+                verify = {
+                    // Read back: after migration the envelope decrypts
+                    // bound-only, so a successful load proves the new
+                    // ciphertext is usable under fresh authentication.
+                    try {
+                        loadDocument().entries.size == doc.entries.size
+                    } catch (e: Exception) {
+                        false
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            // Migration is opportunistic; legacy path remains valid.
+        }
+    }
+
+    // -- unlock-failure throttle (persisted in hint/guard store) -------
+
+    @Synchronized
+    fun throttleRemainingMillis(): Long {
+        val state = loadThrottle()
+        return UnlockThrottle.remainingMillis(state, clock())
+    }
+
+    /** Record a failed gate attempt (biometric/credential/passphrase). */
+    @Synchronized
+    fun recordUnlockFailure() {
+        val next = UnlockThrottle.onFailure(loadThrottle(), clock())
+        saveThrottle(next)
+    }
+
+    private fun resetThrottle() {
+        saveThrottle(UnlockThrottle.onSuccess(clock()))
+    }
+
+    private fun loadThrottle(): UnlockThrottleState = try {
+        UnlockThrottleState.decode(hintKv?.read(GUARD_KEY))
+    } catch (e: Exception) {
+        UnlockThrottleState()
+    }
+
+    private fun saveThrottle(state: UnlockThrottleState) {
+        try {
+            hintKv?.write(GUARD_KEY, state.encode())
+        } catch (e: Exception) {
+            // Throttle persistence is best-effort; in-process gate
+            // lockout (platform) still applies.
+        }
     }
 
     /** Lock immediately and drop the in-memory unlock state. */
@@ -194,7 +272,12 @@ class VaultStore(
     // -- settings (no secrets; readable while locked for page setup) ----
 
     @Synchronized
-    fun settings(): VaultSettings = loadDocument().settings
+    fun settings(): VaultSettings = try {
+        loadDocument().settings
+    } catch (e: VaultAuthRequiredException) {
+        // Bound key needs fresh auth while locked: non-secret hint.
+        loadHint()?.settings ?: VaultSettings()
+    }
 
     /** Change security settings. Requires an unlocked vault. */
     @Synchronized
@@ -207,7 +290,11 @@ class VaultStore(
 
     /** True when an app-passphrase verifier is stored. */
     @Synchronized
-    fun hasPassphrase(): Boolean = loadDocument().passphraseVerifier != null
+    fun hasPassphrase(): Boolean = try {
+        loadDocument().passphraseVerifier != null
+    } catch (e: VaultAuthRequiredException) {
+        loadHint()?.hasPassphrase ?: false
+    }
 
     /**
      * First-run state: no entries and no passphrase yet. The UI may offer
@@ -215,9 +302,12 @@ class VaultStore(
      * that could never succeed on a device without biometrics/credential.
      */
     @Synchronized
-    fun needsSetup(): Boolean {
+    fun needsSetup(): Boolean = try {
         val doc = loadDocument()
-        return doc.entries.isEmpty() && doc.passphraseVerifier == null
+        doc.entries.isEmpty() && doc.passphraseVerifier == null
+    } catch (e: VaultAuthRequiredException) {
+        val hint = loadHint()
+        hint == null || (hint.entryIds.isEmpty() && !hint.hasPassphrase)
     }
 
     // -- entries (unlocked only) -----------------------------------------
@@ -242,6 +332,8 @@ class VaultStore(
     @Synchronized
     fun hasEntry(accountId: String): Boolean = try {
         loadDocument().entries.any { it.accountId == accountId }
+    } catch (e: VaultAuthRequiredException) {
+        loadHint()?.entryIds?.contains(accountId) ?: false
     } catch (e: Exception) {
         false
     }
@@ -254,6 +346,8 @@ class VaultStore(
     @Synchronized
     fun hasTotpEntry(accountId: String): Boolean = try {
         loadDocument().entries.any { it.accountId == accountId && it.hasTotp }
+    } catch (e: VaultAuthRequiredException) {
+        loadHint()?.totpEntryIds?.contains(accountId) ?: false
     } catch (e: Exception) {
         false
     }
@@ -292,6 +386,7 @@ class VaultStore(
     @Synchronized
     fun clear() {
         requireUnlocked()
+        try { hintKv?.delete(HINT_KEY) } catch (e: Exception) { }
         kv.delete(VAULT_KEY)
         lock()
     }
@@ -320,18 +415,26 @@ class VaultStore(
         touch()
     }
 
-    /** Constant-time verifier check. False when no passphrase is set. */
+    /**
+     * Constant-time verifier check. False when no passphrase is set.
+     * Throws [VaultThrottledException] inside a failure-throttle
+     * window; failures are recorded persistently, success resets.
+     */
     @Synchronized
     fun verifyPassphrase(passphrase: String): Boolean {
+        val remaining = throttleRemainingMillis()
+        if (remaining > 0) throw VaultThrottledException(remaining)
         val verifier = loadDocument().passphraseVerifier ?: return false
         val candidate = PassphraseEnvelope.deriveKey(
             passphrase, verifier.salt, verifier.iterations,
         )
-        return try {
+        val ok = try {
             MessageDigest.isEqual(candidate, verifier.hash)
         } finally {
-            candidate.fill(0)
+            Wipe.bytes(candidate)
         }
+        if (ok) resetThrottle() else recordUnlockFailure()
+        return ok
     }
 
     /**
@@ -591,6 +694,73 @@ class VaultStore(
             "entries" to doc.entries.map { entryToJson(it) },
         )
         kv.write(VAULT_KEY, MiniJson.stringify(root))
+        saveHint(doc)
+    }
+
+    // -- non-secret hint (locked-state metadata only) ------------------
+    // Settings, passphrase existence, and entry accountIds (already
+    // present in accounts.v1) so the locked page and fill affordance
+    // work while the bound key awaits fresh authentication. Contains
+    // NO password/TOTP/verifier material; stored under the legacy
+    // master envelope like other metadata.
+
+    private data class VaultHint(
+        val settings: VaultSettings,
+        val hasPassphrase: Boolean,
+        val entryIds: Set<String>,
+        val totpEntryIds: Set<String>,
+    )
+
+    private fun saveHint(doc: VaultDocument) {
+        val store = hintKv ?: return
+        try {
+            val root = linkedMapOf<String, Any?>(
+                "v" to 1,
+                "autoLockMinutes" to doc.settings.autoLockMinutes,
+                "flagSecure" to doc.settings.flagSecure,
+                "clipboardAutoClear" to doc.settings.clipboardAutoClear,
+                "autoSubmitAfterFill" to doc.settings.autoSubmitAfterFill,
+                "hasPassphrase" to (doc.passphraseVerifier != null),
+                "entryIds" to doc.entries.map { it.accountId },
+                "totpEntryIds" to doc.entries.filter { it.hasTotp }
+                    .map { it.accountId },
+            )
+            store.write(HINT_KEY, MiniJson.stringify(root))
+        } catch (e: Exception) {
+            // Hint is an availability aid, never a correctness input
+            // for secret-bearing operations.
+        }
+    }
+
+    private fun loadHint(): VaultHint? {
+        val raw = try {
+            hintKv?.read(HINT_KEY)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return try {
+            val root = MiniJson.parseObject(raw)
+            fun ids(key: String): Set<String> =
+                (root[key] as? List<*>)?.filterIsInstance<String>()
+                    ?.take(MAX_ENTRIES)?.toSet() ?: emptySet()
+            VaultHint(
+                settings = VaultSettings(
+                    autoLockMinutes = ((root["autoLockMinutes"] as? Long)
+                        ?.toInt()?.takeIf { it in VaultSettings.AUTO_LOCK_CHOICES }
+                        ?: VaultSettings.DEFAULT_AUTO_LOCK_MINUTES),
+                    flagSecure = root["flagSecure"] as? Boolean ?: true,
+                    clipboardAutoClear =
+                        root["clipboardAutoClear"] as? Boolean ?: true,
+                    autoSubmitAfterFill =
+                        root["autoSubmitAfterFill"] as? Boolean ?: false,
+                ),
+                hasPassphrase = root["hasPassphrase"] as? Boolean ?: false,
+                entryIds = ids("entryIds"),
+                totpEntryIds = ids("totpEntryIds"),
+            )
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun entryToJson(entry: VaultEntry): Map<String, Any?> =
@@ -680,6 +850,8 @@ class VaultStore(
     companion object {
         /** Encrypted KV key; separate from `accounts.v1` metadata. */
         const val VAULT_KEY = "vault.v1"
+        const val HINT_KEY = "vault-hint.v1"
+        const val GUARD_KEY = "vault-guard.v1"
         const val DOCUMENT_VERSION = 1
 
         /** PQ-ready KEM slot value. "none" = NOT post-quantum today. */

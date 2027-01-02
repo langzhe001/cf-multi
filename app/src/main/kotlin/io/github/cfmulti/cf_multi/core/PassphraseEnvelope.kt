@@ -155,7 +155,7 @@ object PassphraseEnvelope {
                 "passphrase encryption failed",
             )
         } finally {
-            key.fill(0)
+            Wipe.bytes(key)
         }
     }
 
@@ -184,7 +184,7 @@ object PassphraseEnvelope {
                 "passphrase decryption failed",
             )
         } finally {
-            key.fill(0)
+            Wipe.bytes(key)
         }
     }
 
@@ -215,8 +215,43 @@ object PassphraseEnvelope {
      * block suffices. Password bytes are the passphrase's UTF-8 encoding.
      * Public so host tests can pin it against published test vectors.
      */
+    fun enforcePassphrasePolicy(passphrase: CharArray) {
+        if (passphrase.size < MIN_PASSPHRASE_LENGTH) {
+            throw NativeCryptoException(
+                NativeCryptoException.BAD_ARGS,
+                "passphrase must be at least $MIN_PASSPHRASE_LENGTH characters",
+            )
+        }
+        if (passphrase.all { it == passphrase[0] }) {
+            throw NativeCryptoException(
+                NativeCryptoException.BAD_ARGS,
+                "passphrase must not be a single repeated character",
+            )
+        }
+    }
+
+    /**
+     * CharArray variant: UTF-8 encodes without materializing a String
+     * copy; the byte buffer is wiped in [deriveKeyBytes]. Caller wipes
+     * the CharArray itself.
+     */
+    fun deriveKey(passphrase: CharArray, salt: ByteArray, iterations: Int): ByteArray {
+        val buffer = Charsets.UTF_8.encode(java.nio.CharBuffer.wrap(passphrase))
+        val passwordBytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+        if (buffer.hasArray()) buffer.array().fill(0)
+        return deriveKeyBytes(passwordBytes, salt, iterations)
+    }
+
     fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
         val passwordBytes = passphrase.toByteArray(Charsets.UTF_8)
+        return deriveKeyBytes(passwordBytes, salt, iterations)
+    }
+
+    private fun deriveKeyBytes(
+        passwordBytes: ByteArray,
+        salt: ByteArray,
+        iterations: Int,
+    ): ByteArray {
         try {
             val mac = Mac.getInstance("HmacSHA256")
             mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
@@ -230,7 +265,7 @@ object PassphraseEnvelope {
                     t[i] = (t[i].toInt() xor u[i].toInt()).toByte()
                 }
             }
-            u.fill(0)
+            Wipe.bytes(u)
             return t
         } catch (e: Exception) {
             throw NativeCryptoException(
@@ -238,7 +273,7 @@ object PassphraseEnvelope {
                 "key derivation unavailable",
             )
         } finally {
-            passwordBytes.fill(0)
+            Wipe.bytes(passwordBytes)
         }
     }
 

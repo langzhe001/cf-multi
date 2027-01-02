@@ -206,7 +206,7 @@ object CfWidgets {
     /** Filled input, radius-md, hairline border, primary focus border. */
     fun input(context: Context, palette: CfTheme.Palette, hint: String,
               initial: String = "", inputType: Int = InputType.TYPE_CLASS_TEXT,
-              singleLine: Boolean = true): EditText =
+              singleLine: Boolean = true, sensitive: Boolean = false): EditText =
         EditText(context).apply {
             setText(initial)
             this.hint = hint
@@ -225,6 +225,16 @@ object CfWidgets {
                     CfTheme.RADIUS_MD, context,
                     if (hasFocus) palette.primary else palette.hairline,
                     if (hasFocus) 1.5f else 1f)
+            }
+            // Password-type inputs are sensitive by construction:
+            // anti-overlay touch filter + no accessibility/autofill read.
+            val variation = inputType and InputType.TYPE_MASK_VARIATION
+            if (sensitive ||
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            ) {
+                SensitiveViews.harden(this)
             }
         }
 

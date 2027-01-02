@@ -190,7 +190,7 @@ class ToolsPage(
         }
         body.addView(CfTheme.text(activity,
             "离开工具页、返回列表或切换主题时，输入与输出都会被清除；" +
-                "复制的内容 30 秒后自动从剪贴板清除。",
+                "复制的内容 15 秒后自动从剪贴板清除。",
             12f, color = p.faint).apply {
             setPadding(CfTheme.dp(activity, CfTheme.GUTTER),
                 CfTheme.dp(activity, 20),
@@ -358,7 +358,7 @@ class ToolsPage(
         }
         VaultClipboard.copySensitive(activity, label, value,
             autoClear = true)
-        CfSnack.show(activity, palette, "已复制 · 30 秒后自动清除")
+        CfSnack.show(activity, palette, "已复制 · 15 秒后自动清除")
     }
 
     /** One copyable result line: mono value + copy icon. */

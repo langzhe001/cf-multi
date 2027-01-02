@@ -39,6 +39,10 @@ import io.github.cfmulti.cf_multi.core.FingerprintStore
 import io.github.cfmulti.cf_multi.core.ResourcesStore
 import io.github.cfmulti.cf_multi.core.StoredCredentialKind
 import io.github.cfmulti.cf_multi.core.VaultAutofill
+import io.github.cfmulti.cf_multi.core.MigratingVaultEnvelope
+import io.github.cfmulti.cf_multi.core.SignatureGuard
+import io.github.cfmulti.cf_multi.core.VaultAuthRequiredException
+import io.github.cfmulti.cf_multi.core.VaultIntegrityException
 import io.github.cfmulti.cf_multi.core.VaultStore
 import io.github.cfmulti.cf_multi.core.VaultUnlockGate
 import io.github.cfmulti.cf_multi.core.IsoTime
@@ -1498,11 +1502,22 @@ class MainActivity : Activity() {
 
     private fun buildProductionDependencies(): Dependencies {
         val kv = EncryptedFileKvStore(applicationContext)
+        // Vault document lives under its own auth-bound key envelope
+        // (legacy master until first-unlock migration). Backup routes
+        // vault.v1 through it; hint/guard/pin records stay device-local
+        // in the legacy store and are never backed up.
+        val vaultEnvelope = MigratingVaultEnvelope(applicationContext)
+        val vaultKv = EncryptedFileKvStore(applicationContext, vaultEnvelope)
         val backupKv = object : BackupRawKv {
-            override fun read(key: String): String? = kv.read(key)
+            override fun read(key: String): String? =
+                if (key == VaultStore.VAULT_KEY) vaultKv.read(key)
+                else kv.read(key)
             override fun write(key: String, value: String) =
-                kv.write(key, value)
-            override fun delete(key: String) = kv.delete(key)
+                if (key == VaultStore.VAULT_KEY) vaultKv.write(key, value)
+                else kv.write(key, value)
+            override fun delete(key: String) =
+                if (key == VaultStore.VAULT_KEY) vaultKv.delete(key)
+                else kv.delete(key)
         }
         // Interrupted backup import (process death mid-apply):
         // restore the pre-import snapshot before any store loads.
@@ -1530,7 +1545,13 @@ class MainActivity : Activity() {
         val settingsStore = SettingsStore(kv)
         accountStore.load()
         settingsStore.load()
-        val vaultStore = VaultStore(kv)
+        val signatureGuard = SignatureGuard(applicationContext, kv)
+        val vaultStore = VaultStore(
+            vaultKv,
+            hintKv = kv,
+            keyMigration = vaultEnvelope,
+            integrityCheck = { signatureGuard.verifyOrPin() },
+        )
         val resourcesStore = ResourcesStore(kv)
         val templateManager = io.github.cfmulti.cf_multi.ui.template.TemplateManager(
             io.github.cfmulti.cf_multi.ui.template.TemplateStore(kv))
@@ -1796,6 +1817,10 @@ class MainActivity : Activity() {
                 callback: (List<io.github.cfmulti.cf_multi.core
                     .BackupInventoryRow>?, String?) -> Unit,
             ) {
+                if (!vaultStore.isUnlocked) {
+                    callback(null, "请先在密码库页解锁，再备份/恢复（含全部凭据）")
+                    return
+                }
                 Thread {
                     val rows = try {
                         BackupEngine.inventory(backupKv)
@@ -1817,6 +1842,11 @@ class MainActivity : Activity() {
                 passphrase: CharArray,
                 callback: (String?) -> Unit,
             ) {
+                if (!vaultStore.isUnlocked) {
+                    passphrase.fill('\u0000')
+                    callback("请先在密码库页解锁，再导出备份（含全部凭据）")
+                    return
+                }
                 Thread {
                     var bytes: ByteArray? = null
                     var error: String? = null
@@ -1881,6 +1911,10 @@ class MainActivity : Activity() {
                 mode: BackupMode,
                 callback: (String?) -> Unit,
             ) {
+                if (!vaultStore.isUnlocked) {
+                    callback("请先在密码库页解锁，再导入备份（将覆盖凭据）")
+                    return
+                }
                 val payload = pendingBackupPayload
                 pendingBackupPayload = null
                 if (payload == null) {
@@ -2084,6 +2118,7 @@ class MainActivity : Activity() {
                     onImportVaultFile = { onText ->
                         launchVaultImport(onText)
                     },
+                    bindingStatusProvider = { vaultEnvelope.bindingStatus() },
                 )
             },
             overlayFactory = { kind, account ->
@@ -2304,6 +2339,12 @@ class MainActivity : Activity() {
             return
         }
         fun doFill() {
+            // Re-check the LIVE url at inject time (gate prompt / async
+            // gaps may have let the page navigate away).
+            if (!VaultAutofill.isAllowedFillUrl(webView.url)) {
+                toast("页面已跳转，已拒绝填充")
+                return
+            }
             val entry = try { vault.entryFor(account.id) }
                 catch (e: Exception) { null }
             if (entry == null) { toast("密码库暂无此账号凭据"); return }
@@ -2322,8 +2363,10 @@ class MainActivity : Activity() {
         }
         if (vault.isUnlocked) doFill()
         else gate.authenticate(this, "解锁密码库", "填充登录凭据") { ok, _ ->
-            if (ok) { vault.markUnlocked(); doFill() }
-            else toast("未解锁，已取消填充（可在密码库用口令解锁）")
+            if (ok) {
+                try { vault.markUnlocked(); doFill() }
+                catch (e: VaultIntegrityException) { toast(e.message ?: "完整性校验失败") }
+            } else toast("未解锁，已取消填充（可在密码库用口令解锁）")
         }
     }
 
@@ -2348,6 +2391,10 @@ class MainActivity : Activity() {
             return
         }
         fun doFill() {
+            if (!VaultAutofill.isAllowedTotpHostUrl(webView.url)) {
+                toast("页面已跳转，已拒绝填充验证码")
+                return
+            }
             val entry = try { vault.entryFor(account.id) }
                 catch (e: Exception) { null }
             if (entry == null || !entry.hasTotp) {
@@ -2358,7 +2405,7 @@ class MainActivity : Activity() {
             // the fill bar was shown.
             webView.evaluateJavascript(
                 VaultAutofill.buildTotpProbeScript()) { probe ->
-                if (VaultAutofill.totpDetection(url, probe) !=
+                if (VaultAutofill.totpDetection(webView.url, probe) !=
                     VaultAutofill.TotpDetection.CONFIDENT
                 ) {
                     toast("未能确认验证码输入框，请到密码库手动复制验证码")
@@ -2385,8 +2432,10 @@ class MainActivity : Activity() {
         }
         if (vault.isUnlocked) doFill()
         else gate.authenticate(this, "解锁密码库", "填充验证码") { ok, _ ->
-            if (ok) { vault.markUnlocked(); doFill() }
-            else toast("未解锁，已取消填充验证码（可在密码库用口令解锁）")
+            if (ok) {
+                try { vault.markUnlocked(); doFill() }
+                catch (e: VaultIntegrityException) { toast(e.message ?: "完整性校验失败") }
+            } else toast("未解锁，已取消填充验证码（可在密码库用口令解锁）")
         }
     }
 

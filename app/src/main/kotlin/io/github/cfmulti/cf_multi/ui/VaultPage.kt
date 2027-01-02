@@ -22,6 +22,9 @@ import android.widget.TextView
 import io.github.cfmulti.cf_multi.R
 import io.github.cfmulti.cf_multi.core.Account
 import io.github.cfmulti.cf_multi.core.AndroidVaultUnlockGate
+import io.github.cfmulti.cf_multi.core.ClipboardPolicy
+import io.github.cfmulti.cf_multi.core.VaultIntegrityException
+import io.github.cfmulti.cf_multi.core.VaultThrottledException
 import io.github.cfmulti.cf_multi.core.Totp
 import io.github.cfmulti.cf_multi.core.TotpAlgorithm
 import io.github.cfmulti.cf_multi.core.VaultEntry
@@ -35,12 +38,12 @@ import io.github.cfmulti.cf_multi.core.VaultUnlockGate
 /**
  * Sensitive clipboard copy: marks the clip sensitive on API 33+
  * (`ClipDescription.EXTRA_IS_SENSITIVE`, hides it from clipboard previews)
- * and auto-clears after 30 seconds when enabled — but only if the
+ * and auto-clears after 15 seconds when enabled — but only if the
  * clipboard still holds the value we put there, so a later user copy is
  * never wiped. The value itself is never logged.
  */
 object VaultClipboard {
-    const val AUTO_CLEAR_MILLIS = 30_000L
+    const val AUTO_CLEAR_MILLIS = ClipboardPolicy.AUTO_CLEAR_MILLIS
 
     private val handler = Handler(Looper.getMainLooper())
     private var pendingClear: Runnable? = null
@@ -115,6 +118,8 @@ class VaultPage(
     private val onExportVault: ((String) -> Unit)? = null,
     /** Pick a backup file and deliver its text; null = paste only. */
     private val onImportVaultFile: (((String) -> Unit) -> Unit)? = null,
+    /** Bound-key status line for 安全设置; null = legacy wiring. */
+    private val bindingStatusProvider: (() -> String)? = null,
 ) : FrameLayout(activity) {
 
     private val palette: CfTheme.Palette get() = paletteProvider()
@@ -361,7 +366,7 @@ class VaultPage(
             },
             switchRow(R.drawable.ic_cleaning, tint = 3,
                 title = "剪贴板自动清除",
-                subtitle = "复制密码 / 验证码后 30 秒自动清除剪贴板",
+                subtitle = "复制密码 / 验证码后 15 秒自动清除剪贴板（敏感标记）",
                 checked = settings.clipboardAutoClear) { value ->
                 updateSettings(settings.copy(clipboardAutoClear = value))
             },
@@ -373,6 +378,12 @@ class VaultPage(
                 if (value) confirmAutoSubmit(settings)
                 else updateSettings(settings.copy(autoSubmitAfterFill = false))
             },
+            CfWidgets.row(activity, p, R.drawable.ic_lock, tint = 0,
+                title = "密钥绑定",
+                subtitle = (bindingStatusProvider?.invoke()
+                    ?: "旧版主密钥（未接线绑定状态）") +
+                    "。解锁会话最长 15 分钟（绑定密钥认证窗口）；" +
+                    "签名变更将拒绝解锁。") { },
             CfWidgets.row(activity, p, R.drawable.ic_key, tint = 5,
                 title = "应用口令",
                 subtitle = if (vault.hasPassphrase()) {
@@ -596,12 +607,23 @@ class VaultPage(
 
     /** Start the platform unlock gate (biometric / device credential). */
     fun requestUnlock() {
+        val remaining = vault.throttleRemainingMillis()
+        if (remaining > 0) {
+            CfSnack.show(activity, palette,
+                "解锁失败次数过多，请 ${(remaining + 999) / 1000} 秒后再试")
+            return
+        }
         unlockGate.authenticate(activity, "解锁密码库",
             "验证身份后查看 Cloudflare 凭据") { success, error ->
             when {
                 success -> {
-                    vault.markUnlocked()
-                    refresh()
+                    try {
+                        vault.markUnlocked()
+                        refresh()
+                    } catch (e: VaultIntegrityException) {
+                        CfSnack.show(activity, palette,
+                            e.message ?: "完整性校验失败，已拒绝解锁")
+                    }
                 }
                 error == VaultUnlockGate.ERROR_PASSPHRASE_FALLBACK -> {
                     if (vault.hasPassphrase()) {
@@ -614,6 +636,7 @@ class VaultPage(
                     }
                 }
                 else -> {
+                    vault.recordUnlockFailure()
                     if (vault.hasPassphrase()) {
                         showPassphraseUnlockDialog()
                     } else {
@@ -632,12 +655,18 @@ class VaultPage(
             confirmLabel = "解锁",
             requireConfirm = false,
         ) { passphrase ->
-            if (vault.verifyPassphrase(passphrase)) {
-                vault.markUnlocked()
-                refresh()
-                null
-            } else {
-                "口令不正确"
+            try {
+                if (vault.verifyPassphrase(passphrase)) {
+                    vault.markUnlocked()
+                    refresh()
+                    null
+                } else {
+                    "口令不正确"
+                }
+            } catch (e: VaultThrottledException) {
+                "失败次数过多，请 ${(e.remainingMillis + 999) / 1000} 秒后再试"
+            } catch (e: VaultIntegrityException) {
+                e.message ?: "完整性校验失败，已拒绝解锁"
             }
         }
     }
@@ -1214,7 +1243,7 @@ class VaultPage(
         vault.touch()
         CfSnack.show(activity, palette,
             if (settings.clipboardAutoClear) {
-                "已复制，30 秒后自动清除剪贴板"
+                "已复制，15 秒后自动清除剪贴板"
             } else {
                 "已复制到剪贴板"
             })
